@@ -860,8 +860,15 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
                 var downloadUrl = urlProp.GetString() ?? string.Empty;
                 var changelog = root.TryGetProperty("body", out var bodyProp) ? bodyProp.GetString() : string.Empty;
 
-                var versionStr = tag.TrimStart('v', 'V');
-                var remoteVersion = new Version(versionStr);
+                var versionStr = tag.TrimStart('v', 'V').Split('-')[0];
+                if (!Version.TryParse(versionStr, out var remoteVersion))
+                {
+                    if (!isStartup)
+                    {
+                        await ShowMessageAsync("Update Check Failed", $"Unrecognized release version tag: {tag}");
+                    }
+                    return;
+                }
                 var currentVersion = GetCurrentVersion();
 
                 var relMajor = remoteVersion.Major;
@@ -926,14 +933,15 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         {
             var context = global::Android.App.Application.Context;
             var packageInfo = context.PackageManager?.GetPackageInfo(context.PackageName!, 0);
-            if (packageInfo?.VersionName != null)
+            if (!string.IsNullOrWhiteSpace(packageInfo?.VersionName) &&
+                Version.TryParse(packageInfo.VersionName.TrimStart('v', 'V').Split('-')[0], out var androidVersion))
             {
-                return new Version(packageInfo.VersionName);
+                return androidVersion;
             }
         }
         catch { }
 #endif
-        return typeof(MainViewModel).Assembly.GetName().Version ?? new Version(1, 1, 0);
+        return typeof(MainViewModel).Assembly.GetName().Version ?? new Version(1, 2, 0);
     }
 
     private void OpenUrl(string url)
@@ -1724,6 +1732,12 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
                     IsVpnActive = false;
                     successfulConn.RefreshVpnButtonText();
                     MozUtil.Logger.Log($"[SimpleMode TUN] Error: {ex.Message}");
+                    if (App.VpnManager is Services.DesktopVpnServiceManager)
+                    {
+                        SelectedConnection = successfulConn;
+                        SimpleStatusMessage = $"TUN Error: {ex.Message}";
+                        return;
+                    }
                 }
             }
 
