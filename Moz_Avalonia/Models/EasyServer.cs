@@ -1,0 +1,95 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Moz_Avalonia.Models;
+
+/// <summary>One user-facing server/protocol pair from Resources/EasyServers.json.</summary>
+public sealed class EasyServer
+{
+    [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
+    [JsonPropertyName("url")] public string Url { get; set; } = string.Empty;
+    [JsonPropertyName("protocol")] public string Protocol { get; set; } = "Reliable";
+    [JsonPropertyName("maxChannels")] public int MaxChannels { get; set; } = 32;
+    [JsonPropertyName("stun")] public string Stun { get; set; } = "Auto";
+    [JsonPropertyName("skipStun")] public bool SkipStun { get; set; }
+    [JsonPropertyName("forceSymmetric")] public bool ForceSymmetric { get; set; }
+    [JsonPropertyName("roamSeed")] public string? RoamSeed { get; set; }
+    [JsonPropertyName("roamPorts")] public int RoamPorts { get; set; } = 10;
+    [JsonPropertyName("roamIntervalSeconds")] public int RoamIntervalSeconds { get; set; } = 10;
+    [JsonPropertyName("httpProxy")] public string? HttpProxy { get; set; }
+    [JsonPropertyName("stunSpoofLocalAddr")] public string? StunSpoofLocalAddr { get; set; }
+    [JsonPropertyName("stunSpoofPublicAddr")] public string? StunSpoofPublicAddr { get; set; }
+    [JsonPropertyName("stunSpoofNatType")] public string? StunSpoofNatType { get; set; }
+
+    /// <summary>Stable identity used for persisted timing statistics and the user's pick.</summary>
+    [JsonIgnore] public string Key => $"{Protocol}|{Url.Trim().TrimEnd('/')}";
+
+    [JsonIgnore] public string ProtocolLabel => Protocol switch
+    {
+        "Reliable" => "UDP",
+        "MZRoam" => "Roam",
+        _ => Protocol
+    };
+
+    public ConnectionProfile ToProfile() => new()
+    {
+        Name = $"{Name} ({ProtocolLabel})",
+        ServerAddress = Url,
+        Transport = Protocol,
+        MaxChannels = Math.Clamp(MaxChannels, 1, 64),
+        StunServer = string.IsNullOrWhiteSpace(Stun) ? "Auto" : Stun,
+        SkipStun = SkipStun,
+        ForceSymmetric = ForceSymmetric,
+        RoamSeed = RoamSeed ?? string.Empty,
+        RoamPortCount = Math.Clamp(RoamPorts, 1, 256),
+        RoamIntervalSeconds = Math.Clamp(RoamIntervalSeconds, 1, 3600),
+        HttpProxy = HttpProxy ?? string.Empty,
+        UseHttpProxy = !string.IsNullOrWhiteSpace(HttpProxy),
+        StunSpoofLocalAddr = StunSpoofLocalAddr,
+        StunSpoofPublicAddr = StunSpoofPublicAddr,
+        StunSpoofNatType = StunSpoofNatType
+    };
+}
+
+internal sealed class EasyServerCatalogFile
+{
+    [JsonPropertyName("servers")] public List<EasyServer> Servers { get; set; } = [];
+}
+
+// Source-generated so the catalogue survives trimming and NativeAOT (Android Release).
+[JsonSourceGenerationOptions(ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)]
+[JsonSerializable(typeof(EasyServerCatalogFile))]
+internal partial class EasyServerJsonContext : JsonSerializerContext
+{
+}
+
+public static class EasyServerCatalog
+{
+
+    private static readonly string[] KnownProtocols = ["Reliable", "MZRoam", "TCP", "Unreliable", "BALETUN"];
+
+    public static IReadOnlyList<EasyServer> Load()
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        var name = assembly.GetManifestResourceNames().SingleOrDefault(x => x.EndsWith("EasyServers.json", StringComparison.Ordinal));
+        if (name is null) return [];
+        using var stream = assembly.GetManifestResourceStream(name)!;
+        return Parse(stream);
+    }
+
+    public static IReadOnlyList<EasyServer> Parse(Stream json)
+    {
+        var file = JsonSerializer.Deserialize(json, EasyServerJsonContext.Default.EasyServerCatalogFile);
+        return (file?.Servers ?? [])
+            .Where(x => !string.IsNullOrWhiteSpace(x.Name) && !string.IsNullOrWhiteSpace(x.Url))
+            .Where(x => KnownProtocols.Contains(x.Protocol, StringComparer.Ordinal))
+            .GroupBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(x => x.First())
+            .ToArray();
+    }
+}

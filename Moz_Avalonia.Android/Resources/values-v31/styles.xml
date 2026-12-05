@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<resources>
+  <!-- Android 12+ system splash screen. -->
+  <style name="AvaloniaTheme" parent="Theme.AppCompat.NoActionBar">
+    <item name="android:windowBackground">@drawable/splash_screen</item>
+    <item name="android:statusBarColor">@color/moz_splash_background</item>
+    <item name="android:navigationBarColor">@color/moz_splash_background</item>
+    <item name="android:windowSplashScreenBackground">@color/moz_splash_background</item>
+    <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_duck</item>
+  </style>
+</resources>

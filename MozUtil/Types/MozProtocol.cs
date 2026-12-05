@@ -6,6 +6,11 @@ namespace MozUtil.Types
    public enum MozProtocolCapabilities : uint
    {
       None = 0,
+      /// <summary>
+      /// Retired. Early v2 servers used this bit to send their end-of-stream close on the reliable-unordered
+      /// lane, where it overtook the stream's still-in-flight ordered data (truncated responses followed by an
+      /// orphan-data storm). Clients no longer advertise it and servers ignore it; the bit stays reserved.
+      /// </summary>
       ReliableUnorderedStreamClose = 1 << 0,
       OrphanFloodProtection = 1 << 1,
       StreamCloseAcknowledgement = 1 << 2,
@@ -23,11 +28,9 @@ namespace MozUtil.Types
       public const int HelloPayloadLength = 8;
 
       public const MozProtocolCapabilities ClientCapabilities =
-         MozProtocolCapabilities.ReliableUnorderedStreamClose |
          MozProtocolCapabilities.OrphanFloodProtection;
 
       public const MozProtocolCapabilities ServerCapabilities =
-         MozProtocolCapabilities.ReliableUnorderedStreamClose |
          MozProtocolCapabilities.StreamCloseAcknowledgement;
 
       public static byte[] BuildHello(ushort command, MozProtocolCapabilities capabilities)

@@ -57,14 +57,14 @@ namespace MozUtil.Types
             str.Desthostname = new String(str.Desthostname.ToCharArray().Reverse().ToArray());
             str._isStringUpright = false;
          }
-         int size = Marshal.SizeOf(str);
+         int size = Marshal.SizeOf<UdpRelayRequestInfo>();
          byte[] arr = new byte[size];
 
          IntPtr ptr = IntPtr.Zero;
          try
          {
             ptr = Marshal.AllocHGlobal(size);
-            Marshal.StructureToPtr(str, ptr, true);
+            Marshal.StructureToPtr(str, ptr, false);
             Marshal.Copy(ptr, arr, 0, size);
          }
          finally
@@ -77,7 +77,7 @@ namespace MozUtil.Types
       {
          UdpRelayRequestInfo str = new UdpRelayRequestInfo();
 
-         int size = Marshal.SizeOf(str);
+         int size = Marshal.SizeOf<UdpRelayRequestInfo>();
          IntPtr ptr = IntPtr.Zero;
          try
          {
@@ -85,7 +85,7 @@ namespace MozUtil.Types
 
             Marshal.Copy(arr, 0, ptr, size);
 
-            str = (UdpRelayRequestInfo)Marshal.PtrToStructure(ptr, str.GetType());
+            str = Marshal.PtrToStructure<UdpRelayRequestInfo>(ptr);
          }
          finally
          {

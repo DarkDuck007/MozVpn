@@ -5,27 +5,26 @@
              xmlns:services="using:Moz_Avalonia.Services"
              xmlns:controls="using:Moz_Avalonia.Controls"
              xmlns:moz="using:MozUtil"
-             xmlns:dialogHost="clr-namespace:DialogHostAvalonia;assembly=DialogHost.Avalonia"
+             xmlns:views="using:Moz_Avalonia.Views"
              x:Class="Moz_Avalonia.Views.MobileMainView"
              x:Name="Root"
              x:DataType="vm:MainViewModel"
              Background="#09131D">
-  <dialogHost:DialogHost Identifier="MobileDialogHost"
-                         HorizontalAlignment="Stretch"
-                         VerticalAlignment="Stretch">
     <Grid RowDefinitions="Auto,*,Auto">
     <!-- Top Header -->
     <Border Grid.Row="0" Background="#101D29" BorderBrush="#223548" BorderThickness="0,0,0,1" Padding="14,10">
-      <Grid ColumnDefinitions="*,Auto">
+      <Grid ColumnDefinitions="*,Auto,Auto">
         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <Button Classes="logo" Command="{Binding ToggleViewCommand}" AutomationProperties.Name="Switch mode">
           <StackPanel Orientation="Horizontal" Spacing="8">
-            <Border Width="28" Height="28" CornerRadius="4" Background="#000000" ClipToBounds="True">
-              <Image Source="/Assets/avalonia-logo.ico" Stretch="Uniform" />
+            <Border Width="28" Height="28" CornerRadius="6" Background="#13263A" ClipToBounds="True" Padding="2">
+              <Image Source="{StaticResource MozDuckImage}" Stretch="Uniform" />
             </Border>
             <TextBlock Text="MOZ VPN" FontWeight="Bold" FontSize="16" VerticalAlignment="Center" />
           </StackPanel>
+          </Button>
         </StackPanel>
-        <TextBlock Grid.Column="1" Text="{Binding StatusMessage}" FontSize="12" Foreground="#B8CAD9" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="160" />
+        <TextBlock Grid.Column="1" Text="{Binding StatusMessage}" FontSize="12" Foreground="#B8CAD9" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="120" IsVisible="{Binding !IsSimpleMode}" />
       </Grid>
     </Border>
 
@@ -94,11 +93,11 @@
                   <StackPanel Spacing="12">
                     <!-- Back navigation header -->
                     <Grid ColumnDefinitions="Auto,*,Auto" Margin="0,0,0,4">
-                      <Button Content="← Profiles" Command="{ReflectionBinding DataContext.DeselectConnectionCommand, ElementName=Root}" Padding="6,4" />
+                      <Button Content="← Profiles" Command="{Binding #Root.((vm:MainViewModel)DataContext).DeselectConnectionCommand}" Padding="6,4" />
                       <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="Bold" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center" />
                       <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4">
-                        <Button Content="Edit" Command="{ReflectionBinding DataContext.EditConnectionCommand, ElementName=Root}" CommandParameter="{Binding}" Padding="6,4" />
-                        <Button Content="Del" Classes="danger" Command="{ReflectionBinding DataContext.RemoveConnectionCommand, ElementName=Root}" CommandParameter="{Binding}" Padding="6,4" />
+                        <Button Content="Edit" Command="{Binding #Root.((vm:MainViewModel)DataContext).EditConnectionCommand}" CommandParameter="{Binding}" Padding="6,4" />
+                        <Button Content="Del" Classes="danger" Command="{Binding #Root.((vm:MainViewModel)DataContext).RemoveConnectionCommand}" CommandParameter="{Binding}" Padding="6,4" />
                       </StackPanel>
                     </Grid>
 
@@ -195,7 +194,7 @@
                                     <TextBlock Text="{Binding DestinationHostName}" TextTrimming="CharacterEllipsis" FontSize="11" VerticalAlignment="Center"/>
                                     <TextBlock Grid.Column="1" Text="{Binding Type}" FontSize="11" VerticalAlignment="Center"/>
                                     <TextBlock Grid.Column="2" Text="{Binding Status}" FontSize="11" VerticalAlignment="Center"/>
-                                    <Button Grid.Column="3" Content="Retry" Command="{ReflectionBinding $parent[ItemsControl].DataContext.ReconnectRelayCommand}" CommandParameter="{Binding}" Padding="4" FontSize="10"/>
+                                    <Button Grid.Column="3" Content="Retry" Command="{Binding $parent[ItemsControl].((vm:ConnectionViewModel)DataContext).ReconnectRelayCommand}" CommandParameter="{Binding}" Padding="4" FontSize="10"/>
                                   </Grid>
                                 </Border>
                               </DataTemplate>
@@ -322,43 +321,8 @@
       </TabItem>
     </TabControl>
 
-    <!-- Simple Mode UI -->
-    <Grid Grid.Row="1" IsVisible="{Binding IsSimpleMode}" RowDefinitions="*,Auto,*" Margin="16">
-      <StackPanel Grid.Row="0" VerticalAlignment="Bottom" HorizontalAlignment="Center" Spacing="8">
-        <TextBlock Text="Simple Connection" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" Foreground="White" />
-        <TextBlock Text="{Binding SimpleStatusMessage}" FontSize="13" Foreground="#B8CAD9" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="320" />
-      </StackPanel>
-
-      <!-- Big Connect Button -->
-      <Grid Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,20">
-        <Button Width="150" Height="150" CornerRadius="75" 
-                Command="{Binding ToggleSimpleConnectCommand}"
-                IsEnabled="{Binding SimpleCanConnect}"
-                Background="{Binding SimpleButtonBackground}"
-                BorderBrush="{Binding SimpleButtonBorder}"
-                BorderThickness="3"
-                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                Cursor="Hand">
-          <Button.Styles>
-            <Style Selector="Button">
-              <Setter Property="Transitions">
-                <Transitions>
-                  <BrushTransition Property="Background" Duration="0:0:0.25" />
-                  <BrushTransition Property="BorderBrush" Duration="0:0:0.25" />
-                </Transitions>
-              </Setter>
-            </Style>
-          </Button.Styles>
-          <StackPanel Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center">
-            <TextBlock Text="{Binding SimpleButtonText}" FontWeight="Bold" FontSize="16" Foreground="White" HorizontalAlignment="Center" />
-          </StackPanel>
-        </Button>
-      </Grid>
-
-      <StackPanel Grid.Row="2" VerticalAlignment="Top" HorizontalAlignment="Center" Margin="0,10,0,0">
-        <TextBlock Text="Traffic is encrypted and routed locally via SOCKS/HTTP proxy core." Classes="muted" FontSize="11" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="260" />
-      </StackPanel>
-    </Grid>
+    <!-- Easy mode (default interface) -->
+    <views:EasyModeView Grid.Row="1" IsVisible="{Binding IsSimpleMode}" />
 
     <!-- Footer -->
     <Border Grid.Row="2" Background="#101D29" BorderBrush="#223548" BorderThickness="0,1,0,0" Padding="10,6">
@@ -369,5 +333,4 @@
       </Grid>
     </Border>
   </Grid>
-  </dialogHost:DialogHost>
 </UserControl>

@@ -9,6 +9,23 @@ public static class PortAllocator
     private static readonly HashSet<int> Reserved = [];
     private static readonly object Gate = new();
 
+    public static (int Socks, int Http) ReserveProfilePorts(int ordinal)
+    {
+        lock (Gate)
+        {
+            var socks = FindAvailable(6375 + ordinal * 20);
+            try
+            {
+                return (socks, FindAvailable(6385 + ordinal * 20));
+            }
+            catch
+            {
+                Release(socks);
+                throw;
+            }
+        }
+    }
+
     public static int FindAvailable(int preferred)
     {
         lock (Gate)

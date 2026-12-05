@@ -1,28 +1,17 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="Moz_Avalonia.App"
-             xmlns:local="using:Moz_Avalonia"
              xmlns:dialogHost="clr-namespace:DialogHostAvalonia;assembly=DialogHost.Avalonia"
              RequestedThemeVariant="Dark">
              <!-- "Default" ThemeVariant follows system theme variant. "Dark" or "Light" are other available options. -->
 
-    <Application.DataTemplates>
-        <local:ViewLocator />
-    </Application.DataTemplates>
-
-    <TrayIcon.Icons>
-        <TrayIcons>
-            <TrayIcon Icon="/Assets/tray-icon.png" ToolTipText="Moz VPN" Clicked="TrayIconClicked">
-                <TrayIcon.Menu>
-                    <NativeMenu>
-                        <NativeMenuItem Header="Show Window" Click="OpenMenuClicked" />
-                        <NativeMenuItemSeparator />
-                        <NativeMenuItem Header="Exit" Click="ExitMenuClicked" />
-                    </NativeMenu>
-                </TrayIcon.Menu>
-            </TrayIcon>
-        </TrayIcons>
-    </TrayIcon.Icons>
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceInclude Source="avares://Moz_Avalonia/Styles/MozArt.axaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
 
     <Application.Styles>
         <FluentTheme />
@@ -58,6 +47,19 @@
         </Style>
         <Style Selector="TextBlock.muted">
             <Setter Property="Foreground" Value="#8FA4B7" />
+        </Style>
+        <!-- Header logo: a flat button that opens the advanced view. -->
+        <Style Selector="Button.logo">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style Selector="Button.logo:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.logo:pressed /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
+        <Style Selector="Button.logo:pressed">
+            <Setter Property="Opacity" Value="0.75" />
         </Style>
         <Style Selector="Button.accent">
             <Setter Property="Background" Value="#2962FF" />

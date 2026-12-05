@@ -33,19 +33,39 @@ The server integration in `MozASPServer` is intentionally conditional:
 3. Check `MozProtocol.IsCompatible`; reject only when the local and remote version ranges do not overlap.
 4. Gate every future v2-only operation on its advertised capability bit. Do not infer support merely from a version.
 
-The current server advertises `ReliableUnorderedStreamClose` and `StreamCloseAcknowledgement`. It accepts clients
-without either header or hello as legacy v1 clients. The HTTP response repeats the server's version range and
-capability mask, while the UDP hello is sent only in response to a client hello so an old client never receives a
-new command unexpectedly.
+The current server advertises `StreamCloseAcknowledgement`. It accepts clients without either header or hello as
+legacy v1 clients. The HTTP response repeats the server's version range and capability mask, while the UDP hello is
+sent only in response to a client hello so an old client never receives a new command unexpectedly.
 
-Stream-close frames retain their existing four-byte `[0, 0, connection-id]` layout. Version 2 clients send them on
-the reliable-unordered control lane so they are not blocked behind reliable-ordered stream data. Servers must accept
-the close frame on either reliable lane so version 1 clients remain supported.
+Stream-close frames retain their existing four-byte `[0, 0, connection-id]` layout. Clients send their own close
+(a cancellation) on the reliable-unordered control lane so it is not blocked behind reliable-ordered stream data.
+Servers must accept the close frame on either reliable lane so version 1 clients remain supported.
 
-For server-to-client close frames, the server must preserve reliable-ordered delivery for a legacy peer. It may use
-reliable-unordered delivery only after that peer advertises `ReliableUnorderedStreamClose`. Likewise, it must not echo
-a close acknowledgement unless that peer advertises `StreamCloseAcknowledgement`; unsolicited acknowledgements are
-not legacy-safe.
+Server-to-client close frames mean end-of-stream and are always sent reliable-ordered on the stream's channel, for
+every client version. They must never overtake the stream's data.
+
+### Retired: `ReliableUnorderedStreamClose` (bit 0)
+
+Early v2 servers sent their end-of-stream close reliable-unordered to clients that advertised bit 0. Under any
+latency or loss, that close overtook data still in flight on the ordered lane:
+
+1. The client closed the local socket early, so responses were truncated.
+2. The rest of the stream then arrived for a connection the client no longer knew (orphan traffic).
+3. The client answered with close requests, and its orphan-flood guard stopped the tunnel. The server's idle guard
+   could also disconnect the peer because it saw megabytes sent "with zero proxy connections".
+
+The symptom was a tunnel that worked briefly and then degraded into close/ACK chatter, which looked like a
+LiteNetLib window mismatch.
+
+Current clients no longer advertise bit 0, so an unpatched v2 server falls back to ordered closes. Current servers
+ignore the bit, so already-shipped clients that still advertise it are fixed by updating the server. The bit stays
+reserved and must not be reused.
+
+Both flood guards also give a 15 second drain grace after a stream closes, because the reliable window can still
+hold several megabytes of legitimate data:
+
+- the client's orphan-traffic guard;
+- the server's idle-transport guard.
 
 Capabilities are opt-in. A server must not require `StreamCloseAcknowledgement` or `PerStreamFlowControl` until the
 client advertises the corresponding flag. Unsupported protocol ranges should be rejected during HTTP initialization

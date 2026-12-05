@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Concurrent;
 using System.Linq;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Media;
@@ -26,7 +25,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     private readonly Action<string, string> _notify;
     private readonly ConcurrentQueue<string> _deferredLogs = new();
     private readonly CancellationTokenSource _lifetime = new();
-    private readonly Task _telemetryTask;
+    private Task? _telemetryTask;
     private MozManager? _manager;
     public MozManager? Manager => _manager;
     private ulong _lastBytesIn;
@@ -37,7 +36,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
 
     public ConnectionViewModel(ConnectionProfile profile, int ordinal, Func<Task<string>> resolveStun,
         Func<ConnectionViewModel, Task> clearSystemProxy, Func<bool> isUiVisible,
-        Action<string, string> notify)
+        Action<string, string> notify, (int Socks, int Http)? reservedPorts = null)
     {
         Profile = profile;
         if (!Guid.TryParseExact(Profile.BrowserProfileId, "N", out _))
@@ -47,13 +46,17 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         _isUiVisible = isUiVisible;
         _notify = notify;
         Name = string.IsNullOrWhiteSpace(profile.Name) ? $"Connection {ordinal + 1}" : profile.Name;
-        SocksPort = PortAllocator.FindAvailable(6375 + ordinal * 20);
-        HttpPort = PortAllocator.FindAvailable(6385 + ordinal * 20);
-        _telemetryTask = RunTelemetryLoopAsync(_lifetime.Token);
+        (SocksPort, HttpPort) = reservedPorts ?? PortAllocator.ReserveProfilePorts(ordinal);
         RefreshVpnButtonText();
     }
 
     public ConnectionProfile Profile { get; }
+
+    /// <summary>
+    /// Set for easy-mode race candidates: they stay silent (no desktop notifications, no Android
+    /// VPN-notification text) until one of them wins and becomes the user's connection.
+    /// </summary>
+    public bool IsBackgroundAttempt { get; set; }
     public string ServerAddress => Profile.ServerAddress;
     public string Transport => Profile.Transport;
     public int SocksPort { get; }
@@ -120,6 +123,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     [RelayCommand(CanExecute = nameof(CanConnect))]
     private async Task ConnectAsync()
     {
+        _telemetryTask ??= RunTelemetryLoopAsync(_lifetime.Token);
         IsBusy = true;
         ErrorMessage = string.Empty;
         ConnectCommand.NotifyCanExecuteChanged();
@@ -307,7 +311,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                 _connectedAt ??= DateTimeOffset.UtcNow;
                 if (!wasConnected)
                 {
-                    _notify($"{Name} connected", "The UDP tunnel is ready.");
+                    Notify($"{Name} connected", "The UDP tunnel is ready.");
                     if (_manager is not null && !Profile.Transport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase))
                     {
                         var stunSrv = _manager.StunServerAddress;
@@ -345,32 +349,32 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                         });
                     }
                 }
-                App.VpnManager?.UpdateNotificationStatus("Connected");
+                UpdateVpnNotification(true);
                 break;
             case StatusResult.UDPConnecting:
             case StatusResult.UDPReconnecting:
                 UdpStatus = status == StatusResult.UDPReconnecting ? "Reconnecting…" : "Connecting…";
                 StatusBrush = Brushes.Orange;
                 if (status == StatusResult.UDPReconnecting)
-                    _notify($"{Name} interrupted", "The tunnel is trying to reconnect.");
-                App.VpnManager?.UpdateNotificationStatus(UdpStatus);
+                    Notify($"{Name} interrupted", "The tunnel is trying to reconnect.");
+                UpdateVpnNotification(false);
                 break;
             case StatusResult.SendingStun: UdpStatus = "Testing STUN…"; StatusBrush = Brushes.Orange; break;
             case StatusResult.StunSuccess: UdpStatus = "STUN succeeded"; break;
             case StatusResult.StunFailed:
                 UdpStatus = "STUN failed"; StatusBrush = Brushes.IndianRed;
-                _notify($"{Name}: STUN failed", "The public endpoint could not be discovered.");
-                App.VpnManager?.UpdateNotificationStatus("STUN Failed");
+                Notify($"{Name}: STUN failed", "The public endpoint could not be discovered.");
+                UpdateVpnNotification(false);
                 break;
             case StatusResult.UDPError:
                 UdpStatus = "Connection failed"; StatusBrush = Brushes.IndianRed;
-                _notify($"{Name} failed", "The UDP tunnel encountered an error.");
-                App.VpnManager?.UpdateNotificationStatus("Connection Error");
+                Notify($"{Name} failed", "The UDP tunnel encountered an error.");
+                UpdateVpnNotification(false);
                 break;
             case StatusResult.UDPDisconnected:
                 UdpStatus = "Disconnected"; IsConnected = false; StatusBrush = Brushes.IndianRed;
-                if (wasConnected) _notify($"{Name} disconnected", "The UDP tunnel is no longer connected.");
-                App.VpnManager?.UpdateNotificationStatus("Disconnected");
+                if (wasConnected) Notify($"{Name} disconnected", "The UDP tunnel is no longer connected.");
+                UpdateVpnNotification(false);
                 _ = DisconnectCoreAsync(); break;
             case StatusResult.HTTPConnected: HttpStatus = "Connected"; break;
             case StatusResult.HTTPConnecting: HttpStatus = "Connecting…"; break;
@@ -397,6 +401,26 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         });
     }
 
+    private void Notify(string title, string message)
+    {
+        if (!IsBackgroundAttempt) _notify(title, message);
+    }
+
+    /// <summary>Name used in the Android VPN notification. Easy mode sets the server name; otherwise the profile name.</summary>
+    public string? NotificationName { get; set; }
+
+    public string VpnNotificationText(bool connected) =>
+        connected ? $"Connected to {NotificationName ?? Name}" : "Disconnected";
+
+    private void UpdateVpnNotification(bool connected)
+    {
+        if (IsBackgroundAttempt) return;
+        var vpn = App.VpnManager;
+        // Only the connection that owns the system tunnel may change its notification.
+        if (vpn is null || !string.Equals(vpn.ActiveProfileName, Name, StringComparison.Ordinal)) return;
+        vpn.UpdateNotificationStatus(VpnNotificationText(connected));
+    }
+
     private void OnLog(object? sender, string message) => Dispatcher.UIThread.Post(() => AppendLog(message));
     private void OnSubTunCreated(object? sender, SubTunInfo relay) => Dispatcher.UIThread.Post(() =>
     {
@@ -408,17 +432,37 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         if (!_isUiVisible()) return;
         Dispatcher.UIThread.Post(() =>
         {
-        ServerStatsStatus = data.Uptime == -1 ? "Rejected" : "Enabled";
-        foreach (var property in typeof(ServerStatusInformation).GetProperties(BindingFlags.Instance | BindingFlags.Public))
-        {
-            var raw = property.GetValue(data);
-            var value = property.Name == nameof(ServerStatusInformation.Uptime) && raw is long ticks && ticks >= 0
-                ? TimeSpan.FromTicks(ticks).ToString()
-                : raw?.ToString() ?? "null";
-            var item = ServerStats.FirstOrDefault(x => x.Name == property.Name);
-            if (item is null) ServerStats.Add(new StatItem(property.Name, value, raw));
-            else item.Update(value, raw);
-        }
+            ServerStatsStatus = data.Uptime == -1 ? "Rejected" : "Enabled";
+            UpdateStat(nameof(data.LastTcpSocketCreationLatency), data.LastTcpSocketCreationLatency);
+            UpdateStat(nameof(data.AverageTcpSocketCreationLatency), data.AverageTcpSocketCreationLatency);
+            UpdateStat(nameof(data.TotalTcpSocketCreations), data.TotalTcpSocketCreations);
+            UpdateStat(nameof(data.ActiveTcpSockets), data.ActiveTcpSockets);
+            UpdateStat(nameof(data.TotalLNServers), data.TotalLNServers);
+            UpdateStat(nameof(data.TotalThreads), data.TotalThreads);
+            UpdateStat(nameof(data.GCTotalMemory), data.GCTotalMemory);
+            UpdateStat(nameof(data.GCMemoryLoadBytes), data.GCMemoryLoadBytes);
+            UpdateStat(nameof(data.GCHeapSizeBytes), data.GCHeapSizeBytes);
+            UpdateStat(nameof(data.GCTotalCommittedBytes), data.GCTotalCommittedBytes);
+            UpdateStat(nameof(data.TotalUpstreamBytes), data.TotalUpstreamBytes);
+            UpdateStat(nameof(data.TotalDownstreamBytes), data.TotalDownstreamBytes);
+            UpdateStat(nameof(data.Uptime), data.Uptime);
+            UpdateStat(nameof(data.TotalKeepAliveHttpConnections), data.TotalKeepAliveHttpConnections);
+            UpdateStat(nameof(data.CurrentClientChannelsCount), data.CurrentClientChannelsCount);
+            UpdateStat(nameof(data.CurrentClientConnectionsCount), data.CurrentClientConnectionsCount);
+            UpdateStat(nameof(data.CurrentClientTotalUpstream), data.CurrentClientTotalUpstream);
+            UpdateStat(nameof(data.CurrentClientTotalDownstream), data.CurrentClientTotalDownstream);
+            UpdateStat(nameof(data.CurrentClientPacketLossPercent), data.CurrentClientPacketLossPercent);
+            UpdateStat(nameof(data.CurrentClientLatencyMiliseconds), data.CurrentClientLatencyMiliseconds);
+
+            void UpdateStat(string name, object raw)
+            {
+                var value = name == nameof(data.Uptime) && raw is long ticks && ticks >= 0
+                    ? TimeSpan.FromTicks(ticks).ToString()
+                    : raw.ToString() ?? "null";
+                var item = ServerStats.FirstOrDefault(x => x.Name == name);
+                if (item is null) ServerStats.Add(new StatItem(name, value, raw));
+                else item.Update(value, raw);
+            }
         });
     }
 
@@ -508,7 +552,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     {
         _lifetime.Cancel();
         await DisconnectCoreAsync();
-        await _telemetryTask;
+        if (_telemetryTask is not null) await _telemetryTask;
         PortAllocator.Release(SocksPort);
         PortAllocator.Release(HttpPort);
         _lifetime.Dispose();

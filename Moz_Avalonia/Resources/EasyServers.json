@@ -1,0 +1,26 @@
+{
+  "$comment": [
+    "Easy-mode server catalogue. The order below is the initial priority; once the app has measured",
+    "connection times it sorts servers fastest-first on its own.",
+    "Fields: name (shown to users), url, protocol (Reliable | MZRoam | TCP | Unreliable), and optional",
+    "maxChannels, stun (\"Auto\" or host:port), skipStun, forceSymmetric, roamSeed, roamPorts,",
+    "roamIntervalSeconds, httpProxy, stunSpoofLocalAddr, stunSpoofPublicAddr, stunSpoofNatType.",
+    "Each name+protocol pair must be unique.",
+    "MZRoam is UDP-only, so it is only listed for servers reachable directly by IP."
+  ],
+  "servers": [
+    { "name": "JP-Mirai-R", "url": "http://27.133.128.207:6889/", "protocol": "Reliable" },
+    { "name": "JP-Oracle-R", "url": "http://168.110.52.213:6889/", "protocol": "Reliable" },
+    { "name": "LA-R", "url": "http://107.174.42.106:6889/", "protocol": "Reliable" },
+    { "name": "Ionos-R", "url": "http://194.164.49.233:80/", "protocol": "Reliable" },
+    { "name": "JP-Cloudflare-01", "url": "https://noisy-tree-58ff.topolly84.workers.dev/", "protocol": "Reliable" },
+    { "name": "JP-OC-Cloudflare-02", "url": "https://ocmz.topolly84.workers.dev/", "protocol": "Reliable" },
+    { "name": "LA-Cloudflare-03", "url": "https://lamz.topolly84.workers.dev/", "protocol": "Reliable" },
+    { "name": "Somee-01", "url": "http://dirtypx.somee.com/", "protocol": "Reliable" },
+    { "name": "Somee-02", "url": "http://www.dirtypx.somee.com/", "protocol": "Reliable" },
+    { "name": "JP-Mirai-MZR", "url": "http://27.133.128.207:6889/", "protocol": "MZRoam", "roamSeed": "mirai-roam-seed-27133", "roamPorts": 10, "roamIntervalSeconds": 10 },
+    { "name": "JP-Oracle-MZR", "url": "http://168.110.52.213:6889/", "protocol": "MZRoam", "roamSeed": "oracle-roam-seed-168110", "roamPorts": 10, "roamIntervalSeconds": 10 },
+    { "name": "LA-MZR", "url": "http://107.174.42.106:6889/", "protocol": "MZRoam", "roamSeed": "la-roam-seed-107174", "roamPorts": 10, "roamIntervalSeconds": 10 },
+    { "name": "Ionos-MZR", "url": "http://194.164.49.233:80/", "protocol": "MZRoam", "roamSeed": "ionos-roam-seed-194164", "roamPorts": 10, "roamIntervalSeconds": 10 }
+  ]
+}

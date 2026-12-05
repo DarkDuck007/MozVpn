@@ -48,15 +48,26 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             return false;
         };
 
-        foreach (var descriptor in ResourceCatalog.LoadServers())
+        foreach (var channel in Enumerable.Range(1, 64)) ChannelOptions.Add(channel);
+        Easy = new EasyModeViewModel(EasyServerCatalog.Load(), () => _settings, SaveAsync, ResolveAutoStunAsync,
+            ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus,
+            active => IsVpnActive = active);
+        if (!OperatingSystem.IsAndroid())
+        {
+            ApplyCatalogs(ResourceCatalog.LoadServers(), ResourceCatalog.Load("StunList.txt"));
+            foreach (var browser in _desktop.FindBrowsers()) Browsers.Add(browser);
+        }
+    }
+
+    private void ApplyCatalogs(IReadOnlyList<MozServerDescriptor> servers, IReadOnlyList<string> stunServers)
+    {
+        foreach (var descriptor in servers)
         {
             _builtinServers[NormalizeServer(descriptor.Address)] = descriptor;
             _builtinServers[descriptor.Address.Trim()] = descriptor;
             AddUnique(ServerOptions, descriptor.Address);
         }
-        foreach (var server in ResourceCatalog.Load("StunList.txt")) StunOptions.Add(server);
-        foreach (var channel in Enumerable.Range(1, 64)) ChannelOptions.Add(channel);
-        foreach (var browser in _desktop.FindBrowsers()) Browsers.Add(browser);
+        foreach (var server in stunServers) StunOptions.Add(server);
     }
 
     public ObservableCollection<string> ServerOptions { get; } = [];
@@ -173,7 +184,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
     public async Task InitializeAsync()
     {
+#if ANDROID
+        var catalogs = Task.Run(() => (ResourceCatalog.LoadServers(), ResourceCatalog.Load("StunList.txt")));
+        var settings = Task.Run(_settingsStore.LoadAsync);
+        await Task.WhenAll(settings, catalogs);
+        _settings = await settings;
+        var (servers, stunServers) = await catalogs;
+        ApplyCatalogs(servers, stunServers);
+#else
         _settings = await _settingsStore.LoadAsync();
+#endif
         ServerAddress = _settings.ServerAddress;
         StunServer = _settings.StunServer;
         HttpProxy = _settings.HttpProxy;
@@ -187,9 +207,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         AggressivePortScan = _settings.AggressivePortScan;
         SkipStun = _settings.SkipStun;
         IsEditorOpen = _settings.IsEditorOpen;
-        // Simple mode is currently disabled; always use Pro mode.
-        IsSimpleMode = false;
-        _settings.IsSimpleMode = false;
+        // Every launch opens the simple (one-button) view; the header logo switches to the advanced view.
+        IsSimpleMode = true;
+        Easy.Load();
         StunTestBatchSize = Math.Clamp(_settings.StunTestBatchSize, 1, 64);
         StunTestTimeoutMs = Math.Clamp(_settings.StunTestTimeoutMs, 250, 30000);
         foreach (var custom in _settings.CustomServers)
@@ -217,8 +237,12 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             _settings.AutoConnectSavedProfiles = false;
         }
 
+#if ANDROID
+        await RestoreAndroidProfilesAsync();
+#else
         foreach (var profile in _settings.SavedProfiles)
             AddProfile(profile);
+#endif
 
         SuccessfulStuns.Clear();
         if (_settings.SuccessfulStuns != null)
@@ -228,45 +252,103 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         _initialized = true;
         if (migratedGlobalStartup) await SaveAsync();
         var startupProfiles = Connections.Where(connection => connection.Profile.AutoConnectAtLaunch).ToArray();
+#if ANDROID
+        RestoreStatus();
+        App.ReportAndroidStartup("profiles-ready");
+        if (startupProfiles.Length > 0)
+            Dispatcher.UIThread.Post(() => _ = ConnectAndroidStartupProfilesAsync(startupProfiles), DispatcherPriority.Background);
+#else
         if (startupProfiles.Length > 0)
             await Task.WhenAll(startupProfiles.Select(connection => connection.ConnectCommand.ExecuteAsync(null)));
+        RestoreStatus();
+
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(2000);
+            await Dispatcher.UIThread.InvokeAsync(CheckForUpdatesSilentAsync);
+        });
+#endif
+    }
+
+    private void RestoreStatus() =>
         StatusMessage = Connections.Count == 0 ? "Create a connection profile to begin." : $"Restored {Connections.Count} connection profile(s).";
 
-        if (OperatingSystem.IsAndroid() && SuccessfulStuns.Count == 0)
+#if ANDROID
+    private async Task RestoreAndroidProfilesAsync()
+    {
+        var profiles = _settings.SavedProfiles.ToArray();
+        var ports = await Task.Run(() =>
         {
-            _ = Task.Run(async () =>
+            var reserved = new List<(int Socks, int Http)>(profiles.Length);
+            try
             {
-                await Task.Delay(1000);
-                await Dispatcher.UIThread.InvokeAsync(async () =>
-                {
-                    await ShowStartupStunDialogAsync();
-                    _ = CheckForUpdatesSilentAsync();
-                });
-            });
+                for (var ordinal = 0; ordinal < profiles.Length; ordinal++)
+                    reserved.Add(PortAllocator.ReserveProfilePorts(ordinal));
+                return reserved;
+            }
+            catch
+            {
+                foreach (var pair in reserved) ReleasePorts(pair);
+                throw;
+            }
+        });
+
+        var restored = 0;
+        try
+        {
+            for (; restored < profiles.Length; restored++)
+                AddProfile(profiles[restored], ports[restored]);
         }
-        else if (OperatingSystem.IsAndroid())
+        finally
         {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(1000);
-                await Dispatcher.UIThread.InvokeAsync(async () =>
-                {
-                    _ = CheckForUpdatesSilentAsync();
-                });
-            });
+            for (; restored < ports.Count; restored++)
+                ReleasePorts(ports[restored]);
         }
-        else
+
+        static void ReleasePorts((int Socks, int Http) pair)
         {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(2000);
-                await Dispatcher.UIThread.InvokeAsync(async () =>
-                {
-                    _ = CheckForUpdatesSilentAsync();
-                });
-            });
+            PortAllocator.Release(pair.Socks);
+            PortAllocator.Release(pair.Http);
         }
     }
+
+    private async Task ConnectAndroidStartupProfilesAsync(ConnectionViewModel[] profiles)
+    {
+        App.ReportAndroidStartup("auto-connect-started");
+        try
+        {
+            await Task.WhenAll(profiles
+                .Where(profile => Connections.Contains(profile) && profile.ConnectCommand.CanExecute(null))
+                .Select(profile => profile.ConnectCommand.ExecuteAsync(null)));
+        }
+        catch (Exception ex)
+        {
+            MozUtil.Logger.Log($"[App] Startup auto-connect failed: {ex}");
+        }
+        finally
+        {
+            App.ReportAndroidStartup("auto-connect-commands-finished");
+        }
+    }
+
+    internal async Task RunAndroidStartupDialogsAsync()
+    {
+        await Task.Delay(1000);
+        if (!_settings.AndroidTunRecoveryNoticeSeen &&
+            await ShowDialogAsync(
+                "TUN troubleshooting",
+                "If TUN still blocks internet access, save a copy of your connection settings first. Then clear MozVPN’s app data in Android Settings, uninstall MozVPN, and reinstall it. Clearing app data erases saved profiles.",
+                "OK",
+                showCancel: false))
+        {
+            _settings.AndroidTunRecoveryNoticeSeen = true;
+            await SaveSettingsAsync();
+        }
+        // The STUN recommendation belongs to the advanced view: the app starts in the simple view, where
+        // automatic server racing does not need it. It is offered once when the user opens the advanced view.
+        await CheckForUpdatesSilentAsync();
+    }
+#endif
 
     [RelayCommand]
     private async Task AddConnectionAsync()
@@ -400,7 +482,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             }
             else
             {
-                App.VpnManager.StartVpn(connection.Name, connection.SocksPort, connection.ServerAddress);
+                App.VpnManager.UpdateNotificationStatus(connection.VpnNotificationText(connection.IsConnected));
+                App.VpnManager.StartVpn(connection.Name, connection.Manager?.SocksPort ?? connection.SocksPort, connection.ServerAddress);
             }
 
             IsVpnActive = App.VpnManager.IsVpnRunning;
@@ -507,7 +590,10 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
                 return;
             }
             StatusMessage = await _desktop.SetSystemProxyAsync(connection.HttpPort, connection.SocksPort);
-            foreach (var item in Connections) item.IsSystemProxy = item == connection;
+            // The simple view's connection is not a saved profile, so flag it explicitly: its disconnect
+            // path clears the Windows proxy only when IsSystemProxy is set.
+            ClearSystemProxyFlags();
+            connection.IsSystemProxy = true;
         }
         catch (Exception ex) { StatusMessage = ex.Message; }
     }
@@ -1101,7 +1187,6 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         _settings.SkipStun = SkipStun;
         _settings.AutoConnectSavedProfiles = false;
         _settings.IsEditorOpen = IsEditorOpen;
-        _settings.IsSimpleMode = false;
         _settings.StunTestBatchSize = Math.Clamp(StunTestBatchSize, 1, 64);
         _settings.StunTestTimeoutMs = Math.Clamp(StunTestTimeoutMs, 250, 30000);
         _settings.PreferredBrowser = SelectedBrowser?.Executable ?? string.Empty;
@@ -1121,10 +1206,10 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         await SaveSettingsAsync();
     }
 
-    private ConnectionViewModel AddProfile(ConnectionProfile profile)
+    private ConnectionViewModel AddProfile(ConnectionProfile profile, (int Socks, int Http)? reservedPorts = null)
     {
         var connection = new ConnectionViewModel(profile, Connections.Count, ResolveAutoStunAsync,
-            ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus);
+            ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus, reservedPorts);
         Connections.Add(connection);
         SelectedConnection ??= connection;
         OnPropertyChanged(nameof(HasConnections));
@@ -1146,7 +1231,14 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     {
         if (!connection.IsSystemProxy) return;
         StatusMessage = await _desktop.ClearSystemProxyAsync();
+        ClearSystemProxyFlags();
+        connection.IsSystemProxy = false;
+    }
+
+    private void ClearSystemProxyFlags()
+    {
         foreach (var item in Connections) item.IsSystemProxy = false;
+        if (Easy.ActiveConnection is { } easy) easy.IsSystemProxy = false;
     }
 
     public void SetUiVisible(bool visible)
@@ -1280,64 +1372,13 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     private static void AddUnique(ObservableCollection<string> target, string value) { if (!target.Contains(value, StringComparer.OrdinalIgnoreCase)) target.Add(value); }
     private static void MergeOptions(ObservableCollection<string> target, IEnumerable<string> values) { foreach (var value in values) AddUnique(target, value); }
 
+    /// <summary>True for the one-button simple view (always the startup view); false for the advanced view.</summary>
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(UiModeText))]
-    private bool _isSimpleMode;
+    private bool _isSimpleMode = true;
 
-    public string UiModeText => IsSimpleMode ? "Auto" : "Pro";
+    /// <summary>One-button connection mode; the default interface.</summary>
+    public EasyModeViewModel Easy { get; }
 
-    [ObservableProperty]
-    private bool _isSimpleConnecting;
-
-    [ObservableProperty]
-    private string _simpleStatusMessage = "Ready";
-
-    public bool SimpleCanConnect => !IsSimpleConnecting;
-
-    public string SimpleButtonText
-    {
-        get
-        {
-            if (IsVpnActive) return "DISCONNECT";
-            if (IsSimpleConnecting) return "CONNECTING...";
-            return "CONNECT";
-        }
-    }
-
-    public string SimpleButtonBackground
-    {
-        get
-        {
-            if (IsVpnActive) return "#1F3D24"; // Soft green
-            if (IsSimpleConnecting) return "#3D2B1F"; // Soft orange
-            return "#122A3F"; // Soft blue/dark
-        }
-    }
-
-    public string SimpleButtonBorder
-    {
-        get
-        {
-            if (IsVpnActive) return "#34C759"; // Bright green
-            if (IsSimpleConnecting) return "#FF9500"; // Bright orange
-            return "#007AFF"; // Bright blue
-        }
-    }
-
-    partial void OnIsVpnActiveChanged(bool value)
-    {
-        OnPropertyChanged(nameof(SimpleButtonText));
-        OnPropertyChanged(nameof(SimpleButtonBackground));
-        OnPropertyChanged(nameof(SimpleButtonBorder));
-    }
-
-    partial void OnIsSimpleConnectingChanged(bool value)
-    {
-        OnPropertyChanged(nameof(SimpleButtonText));
-        OnPropertyChanged(nameof(SimpleButtonBackground));
-        OnPropertyChanged(nameof(SimpleButtonBorder));
-        OnPropertyChanged(nameof(SimpleCanConnect));
-    }
 
     partial void OnServerAddressChanged(string value)
     {
@@ -1408,511 +1449,55 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         });
     }
 
+    /// <summary>Header logo: switches between the simple and the advanced view.</summary>
     [RelayCommand]
-    private Task ToggleUiModeAsync()
+    private async Task ToggleViewAsync()
     {
+        if (!IsSimpleMode)
+        {
+            IsSimpleMode = true;
+            return;
+        }
+
+        // Easy-mode connections are not shown in the advanced view, so they must end before switching.
+        if (Easy.IsActive)
+        {
+            const string title = "Disconnect first?";
+            var message = Easy.IsConnected
+                ? $"You are connected to {Easy.ActiveServerName}. Disconnect before switching to Advanced mode."
+                : "A connection attempt is running. Stop it before switching to Advanced mode.";
+            const string accept = "Disconnect and switch";
+            var confirmed = OperatingSystem.IsAndroid()
+                ? await ShowDialogAsync(title, message, accept, showCancel: true)
+                : await ConfirmAsync(title, message, accept);
+            if (!confirmed) return;
+            await Easy.StopAsync();
+            if (Easy.IsActive) return;
+        }
+
         IsSimpleMode = false;
-        StatusMessage = "Simple mode is currently disabled.";
-        return Task.CompletedTask;
     }
 
-    [RelayCommand]
-    private async Task ToggleSimpleConnectAsync()
+    private bool _stunRecommendationOffered;
+
+    partial void OnIsSimpleModeChanged(bool value)
     {
-        if (IsVpnActive)
-        {
-            SimpleStatusMessage = "Disconnecting...";
-            if (App.VpnManager != null && App.VpnManager.IsVpnRunning)
-            {
-                App.VpnManager.StopVpn();
-            }
-            foreach (var conn in Connections)
-            {
-                if (conn.IsConnected)
-                {
-                    await conn.DisconnectCommand.ExecuteAsync(null);
-                }
-            }
-            IsVpnActive = false;
-            SelectedConnection = null;
-            SimpleStatusMessage = "Disconnected";
+        // Offer the STUN test at most once per session, and only after the user opens the advanced view.
+        if (value || _stunRecommendationOffered || !OperatingSystem.IsAndroid() || SuccessfulStuns.Count != 0)
             return;
-        }
-
-        IsSimpleConnecting = true;
-        SimpleStatusMessage = "Resolving STUN...";
-        try
+        _stunRecommendationOffered = true;
+        Dispatcher.UIThread.Post(async () =>
         {
-            string? activeStun = null;
-            lock (SuccessfulStuns)
-            {
-                activeStun = SuccessfulStuns.LastOrDefault();
-            }
-
-            var stunTestCts = new CancellationTokenSource();
-            Task<string>? stunTask = null;
-
-            if (string.IsNullOrEmpty(activeStun))
-            {
-                SimpleStatusMessage = "Finding working STUN server...";
-                var candidates = StunOptions.Where(StunProbeService.IsCandidate).ToArray();
-                if (candidates.Length == 0)
-                    throw new InvalidOperationException("No STUN servers configured.");
-
-                var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var timeout = Math.Clamp(StunTestTimeoutMs, 250, 30000);
-                var batchSize = Math.Clamp(StunTestBatchSize, 1, 64);
-
-                _ = Task.Run(async () =>
-                {
-                    using var gate = new SemaphoreSlim(batchSize);
-                    var tasks = candidates.Select(async server =>
-                    {
-                        await gate.WaitAsync();
-                        try
-                        {
-                            var outcome = await _stunProbe.ProbeAsync(server, timeout, stunTestCts.Token);
-                            if (outcome.Success)
-                            {
-                                await AddSuccessfulStunAsync(server);
-                                tcs.TrySetResult(server);
-                            }
-                        }
-                        catch {}
-                        finally { gate.Release(); }
-                    }).ToArray();
-
-                    await Task.WhenAll(tasks);
-                    tcs.TrySetResult(string.Empty);
-                });
-
-                activeStun = await tcs.Task;
-                if (string.IsNullOrEmpty(activeStun))
-                {
-                    throw new InvalidOperationException("No responding STUN servers found. Check your internet connection.");
-                }
-            }
-            else
-            {
-                var candidates = StunOptions.Where(StunProbeService.IsCandidate).ToArray();
-                if (candidates.Length > 0)
-                {
-                    var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    var timeout = Math.Clamp(StunTestTimeoutMs, 250, 30000);
-                    var batchSize = Math.Clamp(StunTestBatchSize, 1, 64);
-                    _ = Task.Run(async () =>
-                    {
-                        using var gate = new SemaphoreSlim(batchSize);
-                        var tasks = candidates.Select(async server =>
-                        {
-                            await gate.WaitAsync();
-                            try
-                            {
-                                var outcome = await _stunProbe.ProbeAsync(server, timeout, stunTestCts.Token);
-                                if (outcome.Success)
-                                {
-                                    await AddSuccessfulStunAsync(server);
-                                    tcs.TrySetResult(server);
-                                }
-                            }
-                            catch {}
-                            finally { gate.Release(); }
-                        }).ToArray();
-
-                        await Task.WhenAll(tasks);
-                        tcs.TrySetResult(string.Empty);
-                    });
-                    
-                    stunTask = tcs.Task;
-                }
-            }
-
-            var activeStunLocal = activeStun;
-
-            if (stunTask != null)
-            {
-                _ = Task.Run(async () =>
-                {
-                    var updatedStun = await stunTask;
-                    if (!string.IsNullOrEmpty(updatedStun))
-                    {
-                        activeStunLocal = updatedStun;
-                        MozUtil.Logger.Log($"Simple Mode updated active STUN to: {updatedStun}");
-                    }
-                });
-            }
-
-            // ----------------------------------------------------
-            // Single STUN Query Procedure
-            // ----------------------------------------------------
-            SimpleStatusMessage = "Querying STUN server...";
-            MozUtil.Logger.Log($"[SimpleMode] Performing STUN query on {activeStunLocal}...");
-
-            string? spoofL = null;
-            string? spoofP = null;
-            string? spoofN = null;
-
             try
             {
-                using var stunClient = new System.Net.Sockets.UdpClient(System.Net.Sockets.AddressFamily.InterNetwork);
-                var timeout = Math.Clamp(StunTestTimeoutMs, 250, 30000);
-                var stunQueryTask = Task.Run(() => MozUtil.NatUtils.MozStun.GetStunResult(stunClient.Client, activeStunLocal, timeout));
-
-                if (await Task.WhenAny(stunQueryTask, Task.Delay(timeout)) == stunQueryTask)
-                {
-                    var result = await stunQueryTask;
-                    if (result.QueryError == STUN.STUNQueryError.Success)
-                    {
-                        spoofL = result.LocalEndPoint?.Address?.ToString();
-                        spoofP = result.PublicEndPoint?.Address?.ToString();
-                        spoofN = result.NATType.ToString();
-                        MozUtil.Logger.Log($"[SimpleMode] Pre-resolved STUN query succeeded. Local: {spoofL}, Public: {spoofP}, NATType: {spoofN}");
-                    }
-                    else
-                    {
-                        MozUtil.Logger.Log($"[SimpleMode] STUN query error: {result.QueryError}");
-                    }
-                }
-                else
-                {
-                    MozUtil.Logger.Log("[SimpleMode] STUN query timed out.");
-                }
+                if (!DialogHostAvalonia.DialogHost.IsDialogOpen("MobileDialogHost"))
+                    await ShowStartupStunDialogAsync();
             }
             catch (Exception ex)
             {
-                MozUtil.Logger.Log($"[SimpleMode] STUN query exception: {ex.Message}");
+                MozUtil.Logger.Log($"STUN recommendation dialog failed: {ex.Message}");
             }
-
-            SimpleStatusMessage = "Testing server locations...";
-            MozUtil.Logger.Log("[SimpleMode] Beginning concurrent server connection tests...");
-            var servers = ServerOptions.ToArray();
-            if (servers.Length == 0)
-            {
-                MozUtil.Logger.Log("[SimpleMode] Error: No servers configured in options.");
-                throw new InvalidOperationException("No servers configured.");
-            }
-
-            ConnectionViewModel? successfulConn = null;
-
-            // Batch size is 3 to run concurrently
-            for (int i = 0; i < servers.Length; i += 3)
-            {
-                if (IsVpnActive || !IsSimpleConnecting)
-                {
-                    MozUtil.Logger.Log($"[SimpleMode] Queue execution cancelled or disconnected. IsVpnActive={IsVpnActive}, IsSimpleConnecting={IsSimpleConnecting}");
-                    break;
-                }
-
-                var batchServers = servers.Skip(i).Take(3).ToList();
-                SimpleStatusMessage = $"Testing batch: {string.Join(", ", batchServers.Select(s => s.Split('/').Skip(2).FirstOrDefault() ?? s))}";
-                MozUtil.Logger.Log($"[SimpleMode] Processing batch {i / 3 + 1}: {string.Join(", ", batchServers)}");
-
-                if (batchServers.Count == 0) break;
-
-                // Launch all servers in the batch concurrently, bypassing STUN query overhead by reusing pre-resolved results
-                var batchTasks = batchServers.Select(async server =>
-                {
-                    MozUtil.Logger.Log($"[SimpleMode] Creating connection profile for: {server}");
-                    var profile = new ConnectionProfile
-                    {
-                        Name = "Simple Connection Temp",
-                        ServerAddress = server,
-                        StunServer = activeStunLocal,
-                        Transport = SelectedTransport,
-                        MaxChannels = MaxChannels,
-                        UseHttpProxy = UseHttpProxy,
-                        ForceSymmetric = ForceSymmetric,
-                        AggressivePortScan = AggressivePortScan,
-                        
-                        // Spoof STUN results to skip testing
-                        SkipStun = !string.IsNullOrEmpty(spoofL),
-                        StunSpoofLocalAddr = spoofL,
-                        StunSpoofPublicAddr = spoofP,
-                        StunSpoofNatType = spoofN
-                    };
-
-                    ConnectionViewModel? tempConn = null;
-                    await Dispatcher.UIThread.InvokeAsync(() => {
-                        tempConn = AddProfile(profile);
-                    });
-
-                    if (tempConn != null)
-                    {
-                        MozUtil.Logger.Log($"[SimpleMode] Starting connection handshake for: {server} (SkipStun={profile.SkipStun})");
-                        _ = tempConn.ConnectCommand.ExecuteAsync(null);
-                        
-                        var ok = await WaitForConnectionResultAsync(tempConn, 12000);
-                        MozUtil.Logger.Log($"[SimpleMode] Connection handshake result for {server}: {ok}");
-                        return (Connection: tempConn, Success: ok);
-                    }
-
-                    return (Connection: null!, Success: false);
-                }).ToArray();
-
-                var results = await Task.WhenAll(batchTasks);
-                var winner = results.FirstOrDefault(r => r.Success && r.Connection != null).Connection;
-
-                if (winner != null)
-                {
-                    successfulConn = winner;
-                    MozUtil.Logger.Log($"[SimpleMode] Successful winner connected: {winner.ServerAddress}");
-                    
-                    // Clean up/disconnect all other connection attempts in this batch
-                    foreach (var res in results)
-                    {
-                        if (res.Connection != null && res.Connection != winner)
-                        {
-                            var connToAbort = res.Connection;
-                            MozUtil.Logger.Log($"[SimpleMode] Aborting non-winning concurrent connection: {connToAbort.ServerAddress}");
-                            _ = Task.Run(async () =>
-                            {
-                                try
-                                {
-                                    await connToAbort.DisconnectCommand.ExecuteAsync(null);
-                                    await Dispatcher.UIThread.InvokeAsync(async () =>
-                                    {
-                                        await connToAbort.DisposeAsync();
-                                        Connections.Remove(connToAbort);
-                                    });
-                                }
-                                catch (Exception ex)
-                                {
-                                    MozUtil.Logger.Log($"[SimpleMode] Exception aborting {connToAbort.ServerAddress}: {ex.Message}");
-                                }
-                            });
-                        }
-                    }
-                    break;
-                }
-                else
-                {
-                    MozUtil.Logger.Log("[SimpleMode] All connection attempts in this batch failed. Cleaning up profiles.");
-                    // Clean up failed connections in this batch
-                    foreach (var res in results)
-                    {
-                        if (res.Connection != null)
-                        {
-                            var connToClean = res.Connection;
-                            await Dispatcher.UIThread.InvokeAsync(async () =>
-                            {
-                                await connToClean.DisposeAsync();
-                                Connections.Remove(connToClean);
-                            });
-                        }
-                    }
-                }
-            }
-
-            if (successfulConn == null)
-            {
-                MozUtil.Logger.Log("[SimpleMode] Simple connection failed: No VPN servers responded.");
-                throw new InvalidOperationException("No responsive VPN servers could establish a connection.");
-            }
-
-            SimpleStatusMessage = $"Enabling VPN tunnel for {successfulConn.ServerAddress}...";
-            MozUtil.Logger.Log($"[SimpleMode] Connection established. Activating local VPN manager proxy binding.");
-
-            if (App.VpnManager != null)
-            {
-                try
-                {
-                    if (App.VpnManager is Services.DesktopVpnServiceManager desktopVpn)
-                    {
-                        await desktopVpn.StartVpnAsync(successfulConn.Name, successfulConn.SocksPort, successfulConn.ServerAddress);
-                    }
-                    else
-                    {
-                        App.VpnManager.StartVpn(successfulConn.Name, successfulConn.SocksPort, successfulConn.ServerAddress);
-                    }
-                    IsVpnActive = App.VpnManager.IsVpnRunning;
-                    successfulConn.RefreshVpnButtonText();
-                }
-                catch (Exception ex)
-                {
-                    IsVpnActive = false;
-                    successfulConn.RefreshVpnButtonText();
-                    MozUtil.Logger.Log($"[SimpleMode TUN] Error: {ex.Message}");
-                    if (App.VpnManager is Services.DesktopVpnServiceManager)
-                    {
-                        SelectedConnection = successfulConn;
-                        SimpleStatusMessage = $"TUN Error: {ex.Message}";
-                        return;
-                    }
-                }
-            }
-
-            SelectedConnection = successfulConn;
-
-            SimpleStatusMessage = "Resolving location...";
-            MozUtil.Logger.Log("[SimpleMode] Starting country location lookup...");
-
-            string? aliasName = null;
-            try
-            {
-                using var client = new System.Net.Http.HttpClient();
-                client.Timeout = TimeSpan.FromMilliseconds(1500);
-                var response = await client.GetAsync(successfulConn.ServerAddress.TrimEnd('/') + "/alias");
-                if (response.IsSuccessStatusCode)
-                {
-                    aliasName = (await response.Content.ReadAsStringAsync()).Trim();
-                    MozUtil.Logger.Log($"[SimpleMode] Server alias resolved over HTTP endpoint: {aliasName}");
-                }
-            }
-            catch (Exception ex)
-            {
-                MozUtil.Logger.Log($"[SimpleMode] Server alias query failed: {ex.Message}");
-            }
-
-            if (string.IsNullOrWhiteSpace(aliasName))
-            {
-                SimpleStatusMessage = "Lookup country via proxy...";
-                MozUtil.Logger.Log("[SimpleMode] Performing SOCKS proxy IP geolocation country lookup...");
-                aliasName = await PerformIpLookupAsync(successfulConn.HttpPort);
-            }
-
-            if (!string.IsNullOrWhiteSpace(aliasName))
-            {
-                MozUtil.Logger.Log($"[SimpleMode] Final server name and alias resolved: {aliasName}");
-                successfulConn.Profile.ServerAlias = aliasName;
-                successfulConn.Profile.Name = aliasName;
-                successfulConn.Name = aliasName;
-                await SaveAsync();
-                SimpleStatusMessage = $"Connected: {aliasName}";
-            }
-            else
-            {
-                MozUtil.Logger.Log("[SimpleMode] Server alias and country lookup failed. Displaying location unknown.");
-                SimpleStatusMessage = "Connected (Location Unknown)";
-            }
-        }
-        catch (Exception ex)
-        {
-            MozUtil.Logger.Log($"[SimpleMode] Exception in ToggleSimpleConnectAsync: {ex.Message}");
-            SimpleStatusMessage = $"Error: {ex.Message}";
-            await ShowMessageAsync("Simple Connection Failed", ex.Message);
-        }
-        finally
-        {
-            IsSimpleConnecting = false;
-        }
-    }
-
-    private async Task<bool> WaitForConnectionResultAsync(ConnectionViewModel connection, int timeoutMs)
-    {
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        
-        System.ComponentModel.PropertyChangedEventHandler handler = (s, e) =>
-        {
-            if (e.PropertyName == nameof(ConnectionViewModel.IsConnected))
-            {
-                MozUtil.Logger.Log($"[SimpleMode] WaitForConnectionResult PropertyChanged: IsConnected={connection.IsConnected} for {connection.ServerAddress}");
-                if (connection.IsConnected)
-                {
-                    tcs.TrySetResult(true);
-                }
-            }
-            else if (e.PropertyName == nameof(ConnectionViewModel.UdpStatus))
-            {
-                MozUtil.Logger.Log($"[SimpleMode] WaitForConnectionResult PropertyChanged: UdpStatus='{connection.UdpStatus}' for {connection.ServerAddress}");
-                if (connection.UdpStatus == "Connection failed" || connection.UdpStatus == "Disconnected")
-                {
-                    tcs.TrySetResult(false);
-                }
-            }
-        };
-
-        connection.PropertyChanged += handler;
-        
-        if (connection.IsConnected)
-        {
-            connection.PropertyChanged -= handler;
-            MozUtil.Logger.Log($"[SimpleMode] WaitForConnectionResult: Already connected to {connection.ServerAddress}");
-            return true;
-        }
-        if (connection.UdpStatus == "Connection failed")
-        {
-            connection.PropertyChanged -= handler;
-            MozUtil.Logger.Log($"[SimpleMode] WaitForConnectionResult: Connection already failed to {connection.ServerAddress}");
-            return false;
-        }
-
-        var cts = new CancellationTokenSource(timeoutMs);
-        cts.Token.Register(() => {
-            MozUtil.Logger.Log($"[SimpleMode] WaitForConnectionResult: Timeout hit ({timeoutMs}ms) for {connection.ServerAddress}");
-            tcs.TrySetResult(false);
         });
-
-        try
-        {
-            return await tcs.Task;
-        }
-        finally
-        {
-            connection.PropertyChanged -= handler;
-            cts.Dispose();
-        }
-    }
-
-    private async Task WaitForStunResolutionAsync(ConnectionViewModel connection, int timeoutMs)
-    {
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        
-        System.ComponentModel.PropertyChangedEventHandler handler = (s, e) =>
-        {
-            if (e.PropertyName == nameof(ConnectionViewModel.UdpStatus))
-            {
-                if (connection.UdpStatus != "Testing STUN…" && connection.UdpStatus != "Disconnected")
-                {
-                    tcs.TrySetResult(true);
-                }
-            }
-        };
-
-        connection.PropertyChanged += handler;
-        
-        if (connection.UdpStatus != "Testing STUN…" && connection.UdpStatus != "Disconnected")
-        {
-            connection.PropertyChanged -= handler;
-            return;
-        }
-
-        var cts = new CancellationTokenSource(timeoutMs);
-        cts.Token.Register(() => tcs.TrySetResult(false));
-
-        try
-        {
-            await tcs.Task;
-        }
-        finally
-        {
-            connection.PropertyChanged -= handler;
-            cts.Dispose();
-        }
-    }
-
-    private async Task<string?> PerformIpLookupAsync(int httpPort)
-    {
-        try
-        {
-            var handler = new System.Net.Http.HttpClientHandler
-            {
-                Proxy = new System.Net.WebProxy($"http://127.0.0.1:{httpPort}"),
-                UseProxy = true
-            };
-            using var client = new System.Net.Http.HttpClient(handler);
-            client.Timeout = TimeSpan.FromMilliseconds(4000);
-            var json = await client.GetStringAsync("https://ipapi.co/json/");
-            using var doc = System.Text.Json.JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("country_name", out var countryProp))
-            {
-                return countryProp.GetString();
-            }
-        }
-        catch (Exception ex)
-        {
-            MozUtil.Logger.Log($"IP Geolocation lookup failed: {ex.Message}");
-        }
-        return null;
     }
 
     public async ValueTask DisposeAsync()
@@ -1940,13 +1525,14 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         {
             StatusMessage = $"Could not clear system proxy: {ex.Message}";
         }
-        foreach (var connection in Connections) connection.IsSystemProxy = false;
+        ClearSystemProxyFlags();
 
         _stunTestCts?.Cancel();
         if (_stunTestTask is not null)
             try { await _stunTestTask; } catch (OperationCanceledException) { }
         _stunTestCts?.Dispose();
         await SaveAsync();
+        await Easy.DisposeAsync();
         foreach (var connection in Connections.ToArray()) await connection.DisposeAsync();
     }
 }

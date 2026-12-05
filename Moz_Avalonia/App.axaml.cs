@@ -13,6 +13,11 @@ public partial class App : Application
 {
     private MainViewModel? _mainViewModel;
     public static IVpnServiceManager? VpnManager { get; set; }
+#if ANDROID
+    public static event Action<string>? AndroidStartupProgress;
+
+    internal static void ReportAndroidStartup(string stage) => AndroidStartupProgress?.Invoke(stage);
+#endif
 
     public override void Initialize()
     {
@@ -23,9 +28,19 @@ public partial class App : Application
     {
         _mainViewModel = new MainViewModel();
 
+#if ANDROID
+        if (ApplicationLifetime is ISingleViewApplicationLifetime singleViewPlatform)
+        {
+            singleViewPlatform.MainView = new MainContainerView
+            {
+                DataContext = _mainViewModel
+            };
+        }
+#else
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             VpnManager = new DesktopVpnServiceManager();
+            ConfigureTray();
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             desktop.Exit += (_, _) =>
             {
@@ -56,13 +71,28 @@ public partial class App : Application
         }
 
         _ = _mainViewModel.InitializeAsync();
+#endif
 
         base.OnFrameworkInitializationCompleted();
     }
 
-    private void TrayIconClicked(object? sender, EventArgs e) => ShowMainWindow();
-
-    private void OpenMenuClicked(object? sender, EventArgs e) => ShowMainWindow();
+#if !ANDROID
+    private void ConfigureTray()
+    {
+        var open = new NativeMenuItem { Header = "Show Window" };
+        open.Click += (_, _) => ShowMainWindow();
+        var exit = new NativeMenuItem { Header = "Exit" };
+        exit.Click += ExitMenuClicked;
+        using var image = Avalonia.Platform.AssetLoader.Open(new Uri("avares://Moz_Avalonia/Assets/tray-icon.png"));
+        var icon = new TrayIcon
+        {
+            Icon = new WindowIcon(image),
+            ToolTipText = "Moz VPN",
+            Menu = new NativeMenu { Items = { open, new NativeMenuItemSeparator(), exit } }
+        };
+        icon.Clicked += (_, _) => ShowMainWindow();
+        TrayIcon.SetIcons(this, new TrayIcons { icon });
+    }
 
     private void ShowMainWindow()
     {
@@ -91,4 +121,5 @@ public partial class App : Application
             desktop.Shutdown();
         }
     }
+#endif
 }

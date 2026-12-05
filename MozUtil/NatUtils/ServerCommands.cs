@@ -32,14 +32,14 @@ namespace MozUtil.NatUtils
 
       public static byte[] BuildServerStatusInformation(ServerStatusInformation ServerStatusInfo, int offset = 0)
       {
-         int size = Marshal.SizeOf(ServerStatusInfo);
+         int size = Marshal.SizeOf<ServerStatusInformation>();
          byte[] arr = new byte[size + offset];
 
          IntPtr ptr = IntPtr.Zero;
          try
          {
             ptr = Marshal.AllocHGlobal(size);
-            Marshal.StructureToPtr(ServerStatusInfo, ptr, true);
+            Marshal.StructureToPtr(ServerStatusInfo, ptr, false);
             Marshal.Copy(ptr, arr, offset, size);
          }
          finally
@@ -52,7 +52,7 @@ namespace MozUtil.NatUtils
       public static ServerStatusInformation ServerStatusInformationFromBytes(byte[] ByteData, int Offset)
       {
          ServerStatusInformation str = new ServerStatusInformation();
-         int size = Marshal.SizeOf(str);
+         int size = Marshal.SizeOf<ServerStatusInformation>();
          IntPtr ptr = IntPtr.Zero;
          try
          {
@@ -60,7 +60,7 @@ namespace MozUtil.NatUtils
 
             Marshal.Copy(ByteData, Offset, ptr, size);
 
-            str = (ServerStatusInformation)Marshal.PtrToStructure(ptr, str.GetType());
+            str = Marshal.PtrToStructure<ServerStatusInformation>(ptr);
          }
          finally
          {

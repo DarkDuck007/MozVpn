@@ -28,7 +28,14 @@ public sealed class AppSettings
     public List<string> CustomHttpProxies { get; set; } = [];
     public List<ConnectionProfile> SavedProfiles { get; set; } = [];
     public List<string> SuccessfulStuns { get; set; } = [];
+    // Legacy: the app now always opens in the simple view, so this is no longer read or written.
     public bool? IsSimpleMode { get; set; }
+    // Easy mode: null = automatic (fastest-first race), otherwise the EasyServer.Key the user picked.
+    public string? EasySelectedServerKey { get; set; }
+    // Desktop only: route the whole system through TUN after an easy-mode connect (needs admin rights).
+    public bool EasyUseTun { get; set; }
+    public Dictionary<string, EasyServerStats> EasyServerStats { get; set; } = new();
+    public bool AndroidTunRecoveryNoticeSeen { get; set; }
 }
 
 public sealed class ConnectionProfile
@@ -52,4 +59,16 @@ public sealed class ConnectionProfile
     public string? StunSpoofLocalAddr { get; set; }
     public string? StunSpoofPublicAddr { get; set; }
     public string? StunSpoofNatType { get; set; }
+}
+
+public sealed class EasyServerStats
+{
+    public int Successes { get; set; }
+    public int Failures { get; set; }
+    public int ConsecutiveFailures { get; set; }
+    // Exponentially weighted moving average of time-to-connected, in milliseconds.
+    public double AverageConnectMs { get; set; }
+    public double LastConnectMs { get; set; }
+    public DateTimeOffset? LastSuccessUtc { get; set; }
+    public DateTimeOffset? LastFailureUtc { get; set; }
 }

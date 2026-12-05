@@ -5,7 +5,7 @@
         x:Class="Moz_Avalonia.Views.MainWindow"
         x:Name="Root"
         x:DataType="vm:MainViewModel"
-        Icon="/Assets/avalonia-logo.ico"
+        Icon="/Assets/moz-icon.ico"
         Title="Moz VPN"
         Width="1220" Height="820" MinWidth="360" MinHeight="500"
         Background="#09131D">

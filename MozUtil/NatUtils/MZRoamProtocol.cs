@@ -35,6 +35,26 @@ namespace MozUtil.NatUtils
         private const int HelloFixedLength = 33; // 1(type) + 8(nonce) + 8(bucket) + 2(ver) + 2(minVer) + 4(caps) + 8(hmac)
         private const int HelloAckMinLength = 22; // 1(type) + 8(nonce) + 4(sessionId) + 1(keyLen) + key + 8(hmac)
 
+        /// <summary>LiteNet's own socket buffer size; relay sockets carry the same traffic and need the same headroom.</summary>
+        public const int RelaySocketBufferSize = 1024 * 1024;
+
+        /// <summary>
+        /// Prepares a UDP socket that relays LiteNet traffic. LiteNet discovers its MTU by sending full-size probes and
+        /// relies on DontFragment to make oversize probes fail. The relay endpoints are on loopback (64 KiB MTU), so
+        /// without DontFragment here the kernel fragmented the 9000-byte probe, it got through, and LiteNet switched to
+        /// ~8 KiB packets (six IP fragments each): any lost fragment lost the whole packet and throughput collapsed.
+        /// </summary>
+        public static void ConfigureRelaySocket(System.Net.Sockets.Socket socket, bool internetFacing)
+        {
+            try { socket.ReceiveBufferSize = RelaySocketBufferSize; } catch (System.Net.Sockets.SocketException) { }
+            try { socket.SendBufferSize = RelaySocketBufferSize; } catch (System.Net.Sockets.SocketException) { }
+            if (internetFacing && socket.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                !System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX))
+            {
+                try { socket.DontFragment = true; } catch (System.Net.Sockets.SocketException) { }
+            }
+        }
+
         public static void DeriveSeedMasks(string seed, out byte typeMask, out uint sessionMask, out byte[] hmacKey)
         {
             hmacKey = Encoding.UTF8.GetBytes(seed ?? string.Empty);

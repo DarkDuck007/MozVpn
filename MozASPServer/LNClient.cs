@@ -1,4 +1,4 @@
-using LiteNetLib;
+﻿using LiteNetLib;
 using LiteNetLib.Utils;
 using Microsoft.AspNetCore.Hosting.Server;
 using MozUtil;
@@ -29,12 +29,12 @@ namespace DirtySocksASP
       private byte MaxChannels = 64;
       NetManager? _Server;
       public NetManager? LiteNetManager { get { return _Server; } }
-      volatile List<NetPeer> _Peers = new List<NetPeer>();
+      readonly List<NetPeer> _Peers = new List<NetPeer>();
       HttpContext? _context;
       STUNQueryResult? _StunResult;
       string? LNConnectionKey;
       public string? ConnectionKey { get { return LNConnectionKey; } }
-      volatile Dictionary<int, int> PeerLatencies = new Dictionary<int, int>();
+      readonly Dictionary<int, int> PeerLatencies = new Dictionary<int, int>();
       volatile Dictionary<ushort, LNConnection?> connections = new Dictionary<ushort, LNConnection?>();
       System.Timers.Timer ServerStatsUpdateTimer = new System.Timers.Timer();
       readonly System.Timers.Timer IdleTransportGuardTimer = new(5000) { AutoReset = true };
@@ -49,6 +49,10 @@ namespace DirtySocksASP
       long _lastTransportBytesSent;
       long _idleTransportBytesSent;
       int _idleTransportGuardRunning;
+      long _lastStreamClosedTicks;
+      // After a stream closes, LiteNet may still be draining its reliable window (up to thousands of packets).
+      // That traffic is legitimate and must not trip the idle-flood guard.
+      static readonly TimeSpan IdleGuardDrainGrace = TimeSpan.FromSeconds(15);
       const long MinSuspiciousIdleBytesPerSample = 64L * 1024;
       const long MaxIdleTransportBytesPerSample = 2L * 1024 * 1024;
       const long MaxIdleTransportBytesTotal = 4L * 1024 * 1024;
@@ -56,6 +60,39 @@ namespace DirtySocksASP
       public int LocalListenPort => SrvLocalPort;
       public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
       public event EventHandler? Disposed;
+      readonly CancellationTokenSource _disposeCts = new();
+      // UTC ticks since which this client has had no connected LiteNet peer; 0 while one is connected.
+      long _noPeerSinceTicks = DateTime.UtcNow.Ticks;
+
+      int PeerCount
+      {
+         get { lock (_Peers) return _Peers.Count; }
+      }
+
+      /// <summary>
+      /// True when the transport is gone or no peer has been connected for longer than <paramref name="grace"/>.
+      /// Uses the NetManager's own peer count rather than <see cref="_Peers"/>, which can hold stale entries.
+      /// </summary>
+      public bool IsAbandoned(long nowTicks, TimeSpan grace)
+      {
+         if (IsDisposed)
+            return true;
+         NetManager? server = _Server;
+         if (server != null && !server.IsRunning)
+            return true;
+         if (server != null && server.ConnectedPeersCount > 0)
+         {
+            Interlocked.Exchange(ref _noPeerSinceTicks, 0);
+            return false;
+         }
+         long since = Interlocked.Read(ref _noPeerSinceTicks);
+         if (since == 0)
+         {
+            Interlocked.CompareExchange(ref _noPeerSinceTicks, nowTicks, 0);
+            return false;
+         }
+         return nowTicks - since > grace.Ticks;
+      }
 
       public LNClient(HttpContext context)
       {
@@ -143,7 +180,9 @@ namespace DirtySocksASP
 
             long bytesSent = server.Statistics.BytesSent;
             long delta = Math.Max(0, bytesSent - Interlocked.Exchange(ref _lastTransportBytesSent, bytesSent));
-            if (connections.Count != 0 || delta < MinSuspiciousIdleBytesPerSample)
+            bool draining = DateTime.UtcNow.Ticks - Interlocked.Read(ref _lastStreamClosedTicks) <
+                            IdleGuardDrainGrace.Ticks;
+            if (connections.Count != 0 || draining || delta < MinSuspiciousIdleBytesPerSample)
             {
                // Do not accumulate normal transport keep-alives forever. Only consecutive
                // samples containing meaningful idle traffic contribute to the guard.
@@ -226,7 +265,7 @@ namespace DirtySocksASP
                   TempEP = new IPEndPoint(PeerInfo.ipAddress, i);
                   _Server.SendUnconnectedMessage(PunchPacket, TempEP);
                }
-               if (_Peers.Count == 0)
+               if (PeerCount == 0 && !IsDisposed)
                {
                   await Task.Delay(100);
                }
@@ -244,7 +283,7 @@ namespace DirtySocksASP
                {
                   _Server.SendUnconnectedMessage(PunchPacket, ClientEndpoint);
                }
-               if (_Peers.Count == 0)
+               if (PeerCount == 0 && !IsDisposed)
                {
                   await Task.Delay(100);
                }
@@ -288,14 +327,13 @@ namespace DirtySocksASP
                SSI.CurrentClientTotalUpstream = Peer.NetManager.Statistics.BytesSent;
                SSI.CurrentClientTotalDownstream = Peer.NetManager.Statistics.BytesReceived;
                SSI.CurrentClientPacketLossPercent = Peer.NetManager.Statistics.PacketLossPercent;
-               if (PeerLatencies.ContainsKey(Peer.Id))
+               int latencyMs;
+               lock (PeerLatencies)
                {
-                  SSI.CurrentClientLatencyMiliseconds = PeerLatencies[Peer.Id];
+                  if (!PeerLatencies.TryGetValue(Peer.Id, out latencyMs))
+                     latencyMs = -999;
                }
-               else
-               {
-                  SSI.CurrentClientLatencyMiliseconds = -999;
-               }
+               SSI.CurrentClientLatencyMiliseconds = latencyMs;
                byte[] Packet = ServerCommandUtils.BuildServerStatusInformation(SSI, 6);
                byte[] ServerCommandBytes = BitConverter.GetBytes((ushort)ServerCommands.ServerStatusUpdate);
                Array.Copy(ServerCommandBytes, 0, Packet, 4, ServerCommandBytes.Length);
@@ -491,33 +529,33 @@ namespace DirtySocksASP
                if (res != null)
                   return (DisconnectionReason)res;
             }
+            // Wait at least 2 s, and for a late peer up to 30 s, but never forever: the old `||` condition
+            // spun until a peer appeared, so a client that gave up during hole punching left this request
+            // and its registered NetManager (receive + 1 ms logic threads) alive for the life of the process.
             int LooperI = 0;
-            while (_Peers.Count == 0 || LooperI < 40)
+            CancellationToken requestAborted = _context.RequestAborted;
+            while (((PeerCount == 0 && LooperI < 600) || LooperI < 40) &&
+                   !IsDisposed && !requestAborted.IsCancellationRequested)
             {
                LooperI++;
                await Task.Delay(50);
             }
-            Logger.Log($"Peers = {_Peers.Count}");
-            if (_Peers.Count != 0)
+            NetPeer[] peers;
+            lock (_Peers) peers = _Peers.ToArray();
+            Logger.Log($"Peers = {peers.Length}");
+            if (peers.Length != 0 && !IsDisposed)
             {
-               int ConnectedPeerID = 0;
-               for (int i = 0; i < _Peers.Count(); i++)
+               NetPeer connectedPeer = peers.FirstOrDefault(p => p.ConnectionState == ConnectionState.Connected) ?? peers[0];
+               if (connectedPeer.ConnectionState == ConnectionState.Connected)
                {
-                  if (_Peers[i].ConnectionState == ConnectionState.Connected)
-                  {
-                     ConnectedPeerID = i; break;
-                  }
-               }
-               if (_Peers[ConnectedPeerID].ConnectionState == ConnectionState.Connected)
-               {
-                  Logger.Log($"PeerStatus: {_Peers[ConnectedPeerID].ConnectionState.ToString()}, Keeping alive...");
+                  Logger.Log($"PeerStatus: {connectedPeer.ConnectionState.ToString()}, Keeping alive...");
                   if (_context.Request.Headers.ContainsKey("KeepAlive"))
                   {
                      if (_context.Request.Headers["KeepAlive"] == "true")
                      {
                         await KeepAliveAsync();
 
-                        Logger.Log($"PeerStatus: {_Peers[ConnectedPeerID].ConnectionState.ToString()}, KeepAlive loop broke.");
+                        Logger.Log($"PeerStatus: {connectedPeer.ConnectionState.ToString()}, KeepAlive loop broke.");
                      }
                      else
                      {
@@ -529,14 +567,14 @@ namespace DirtySocksASP
                      //await _context.Response.Body.WriteAsync(new byte[4096].ToArray());
                   }
 
-                  Logger.Log($"PeerStatus: {_Peers[ConnectedPeerID].ConnectionState.ToString()}, KeepAlive was disabled.");
+                  Logger.Log($"PeerStatus: {connectedPeer.ConnectionState.ToString()}, KeepAlive was disabled.");
                }
             }
-            else
+            else if (!IsDisposed)
             {
                _ = Task.Run(async () =>
                {
-                  while (IdlingTImer >= 0)
+                  while (IdlingTImer >= 0 && !IsDisposed)
                   {
                      IdlingTImer++;
                      if (IdlingTImer > 30)
@@ -565,6 +603,7 @@ namespace DirtySocksASP
          {
             try
             {
+               _disposeCts.Cancel();
                _Server?.Stop();
                IdleTransportGuardTimer.Stop();
                ServerStatsUpdateTimer.Stop();
@@ -581,7 +620,8 @@ namespace DirtySocksASP
             }
             finally
             {
-               ClientManager.RemoveReliableClient(SrvLocalPort);
+               ClientManager.RemoveReliableClient(SrvLocalPort, this);
+               lock (_Peers) _Peers.Clear();
                IdleTransportGuardTimer.Dispose();
                ServerStatsUpdateTimer.Dispose();
                try { Disposed?.Invoke(this, EventArgs.Empty); } catch { }
@@ -593,7 +633,13 @@ namespace DirtySocksASP
       {
          Logger.Log("Connection request received.");
          var peer = request.AcceptIfKey(LNConnectionKey);
-         if (peer != null) _Peers.Add(peer);
+         if (peer == null)
+            return;
+         lock (_Peers)
+         {
+            if (!_Peers.Contains(peer))
+               _Peers.Add(peer);
+         }
       }
 
       public void OnNetworkError(IPEndPoint endPoint, SocketError socketError)
@@ -603,14 +649,7 @@ namespace DirtySocksASP
 
       public void OnNetworkLatencyUpdate(NetPeer peer, int latency)
       {
-         if (PeerLatencies.ContainsKey(peer.Id))
-         {
-            PeerLatencies[peer.Id] = latency * 2;
-         }
-         else
-         {
-            PeerLatencies.Add(peer.Id, latency * 2);
-         }
+         lock (PeerLatencies) PeerLatencies[peer.Id] = latency * 2;
          if (!_isRoamSession && (DateTime.UtcNow - StaticData.ServerStartDateTime).Minutes % 5 == 0)
          {
             if (StaticData.HttpKeepAliveConnectionsCount == 0)
@@ -995,11 +1034,10 @@ namespace DirtySocksASP
          bool isClose = e.Length == 4 && BitConverter.ToUInt16(e.RawData, e.StartIndex) == 0;
          if (isClose)
          {
-            DeliveryMethod closeDelivery = PeerSupports(e.PeerID,
-               MozProtocolCapabilities.ReliableUnorderedStreamClose)
-               ? DeliveryMethod.ReliableUnordered
-               : DeliveryMethod.ReliableOrdered;
-            peer.Send(e.RawData, e.StartIndex, e.Length, e.ChannelID, closeDelivery);
+            // End-of-stream must stay behind the stream's data on the same ordered lane. Sending it
+            // reliable-unordered (the retired ReliableUnorderedStreamClose behaviour) let it overtake
+            // in-flight data: the client truncated the response and then received the tail as orphan traffic.
+            peer.Send(e.RawData, e.StartIndex, e.Length, e.ChannelID, DeliveryMethod.ReliableOrdered);
             return;
          }
 
@@ -1011,6 +1049,7 @@ namespace DirtySocksASP
 
       private void Con_ConnectionClosed(object? sender, ushort e)
       {
+         Interlocked.Exchange(ref _lastStreamClosedTicks, DateTime.UtcNow.Ticks);
          try
          {
             if (connections.ContainsKey(e))
@@ -1044,13 +1083,22 @@ namespace DirtySocksASP
          //if (peer == _Peer)
          //{
          IdlingTImer = -60;
+         Interlocked.Exchange(ref _noPeerSinceTicks, 0);
          Logger.Log("LN Peer connected.");
          //}
       }
       public void OnPeerDisconnected(NetPeer peer, DisconnectInfo disconnectInfo)
       {
-         _Peers.Remove(peer);
-         PeerLatencies.Remove(peer.Id);
+         int remainingPeers;
+         lock (_Peers)
+         {
+            // RemoveAll: a duplicate entry used to keep the count above zero forever, so the client was never disposed.
+            _Peers.RemoveAll(p => ReferenceEquals(p, peer) || p.ConnectionState == ConnectionState.Disconnected);
+            remainingPeers = _Peers.Count;
+         }
+         if (remainingPeers == 0)
+            Interlocked.CompareExchange(ref _noPeerSinceTicks, DateTime.UtcNow.Ticks, 0);
+         lock (PeerLatencies) PeerLatencies.Remove(peer.Id);
          PeerProtocols.TryRemove(peer.Id, out _);
          if (!_isRoamSession)
          {
@@ -1058,18 +1106,26 @@ namespace DirtySocksASP
             {
                byte[] PunchPacket = new byte[2] { 255, 255 };
                IPEndPoint PeerEndpoint = peer.EndPoint;
-               for (int i = 0; i < 20 * 20; i++)//20 20-second Recon attempts?
+               try
                {
-                  _Server.SendUnconnectedMessage(PunchPacket, PeerEndpoint);
-                  await Task.Delay(1000);
-                  if (_Server.ConnectedPeerList.Where(x => x.EndPoint.Equals(PeerEndpoint) && x.ConnectionState == ConnectionState.Connected).Count() > 0)
+                  for (int i = 0; i < 20 * 20 && !IsDisposed; i++)//20 20-second Recon attempts?
                   {
-                     break;
+                     NetManager? server = _Server;
+                     if (server == null || !server.IsRunning)
+                        break;
+                     server.SendUnconnectedMessage(PunchPacket, PeerEndpoint);
+                     await Task.Delay(1000, _disposeCts.Token);
+                     if (server.ConnectedPeerList.Any(x => x.EndPoint.Equals(PeerEndpoint) && x.ConnectionState == ConnectionState.Connected))
+                     {
+                        break;
+                     }
                   }
                }
+               catch (OperationCanceledException) { }
+               catch (ObjectDisposedException) { }
             });
          }
-         if (_Peers.Count == 0)
+         if (remainingPeers == 0 && !IsDisposed)
          {
             IdlingTImer = 0;
             if (disconnectInfo.Reason == DisconnectReason.DisconnectPeerCalled)
@@ -1080,7 +1136,7 @@ namespace DirtySocksASP
             {
                _ = Task.Run(async () =>
                {
-                  while (IdlingTImer >= 0)
+                  while (IdlingTImer >= 0 && !IsDisposed)
                   {
                      IdlingTImer++;
                      if (IdlingTImer > 45)
@@ -1102,17 +1158,27 @@ namespace DirtySocksASP
          {
             return DisconnectionReason.ServerException;
          }
-         bool Aborted = false;
-         _context.RequestAborted.Register(() =>
+         // Was Thread.Sleep(30000): that parked a thread-pool thread per connected client and never noticed disposal.
+         CancellationToken disposeToken;
+         try
          {
-            Aborted = true;
-         });
-         while (!Aborted)
+            disposeToken = _disposeCts.Token;
+         }
+         catch (ObjectDisposedException)
+         {
+            return DisconnectionReason.UserDisconnected;
+         }
+         using var stop = CancellationTokenSource.CreateLinkedTokenSource(_context.RequestAborted, disposeToken);
+         while (!stop.IsCancellationRequested)
          {
             try
             {
                await BodyWriter.WriteStringAsync(_context.Response.Body, "KAP");
-               System.Threading.Thread.Sleep(30000);
+               await Task.Delay(30000, stop.Token);
+            }
+            catch (OperationCanceledException)
+            {
+               break;
             }
             catch (Exception)
             {

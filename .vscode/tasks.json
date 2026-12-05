@@ -9,9 +9,10 @@
                 "build",
                 "${workspaceFolder}/Moz_Avalonia/Moz_Avalonia.csproj",
                 "-f",
-                "net10.0",
+                "net11.0",
                 "-c",
                 "Debug",
+                "-p:EnableAndroidTarget=false",
                 "/property:GenerateFullPaths=true",
                 "/consoleloggerparameters:NoSummary"
             ],
@@ -29,13 +30,108 @@
                 "build",
                 "${workspaceFolder}/Moz_Avalonia/Moz_Avalonia.csproj",
                 "-f",
-                "net10.0",
+                "net11.0",
                 "-c",
                 "Release",
+                "-p:EnableAndroidTarget=false",
                 "/property:GenerateFullPaths=true",
                 "/consoleloggerparameters:NoSummary"
             ],
             "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "build-server",
+            "command": "dotnet",
+            "type": "process",
+            "args": [
+                "build",
+                "${workspaceFolder}/MozASPServer/MozASPServer.csproj",
+                "-c",
+                "Debug",
+                "/property:GenerateFullPaths=true",
+                "/consoleloggerparameters:NoSummary"
+            ],
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "publish-linux-x64",
+            "command": "dotnet",
+            "type": "process",
+            "args": [
+                "publish",
+                "${workspaceFolder}/Moz_Avalonia/Moz_Avalonia.csproj",
+                "-c",
+                "Release",
+                "-f",
+                "net11.0",
+                "-r",
+                "linux-x64",
+                "--self-contained",
+                "true",
+                "--artifacts-path",
+                "${workspaceFolder}/artifacts/Moz_Avalonia/build-linux-x64",
+                "-o",
+                "${workspaceFolder}/artifacts/Moz_Avalonia/linux-x64"
+            ],
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "publish-win-x64",
+            "command": "dotnet",
+            "type": "process",
+            "args": [
+                "publish",
+                "${workspaceFolder}/Moz_Avalonia/Moz_Avalonia.csproj",
+                "-c",
+                "Release",
+                "-f",
+                "net11.0",
+                "-r",
+                "win-x64",
+                "--self-contained",
+                "true",
+                "--artifacts-path",
+                "${workspaceFolder}/artifacts/Moz_Avalonia/build-win-x64",
+                "-o",
+                "${workspaceFolder}/artifacts/Moz_Avalonia/win-x64"
+            ],
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "android: deploy Debug (arm64)",
+            "detail": "Debug build with logging, installed and launched on the adb device",
+            "type": "shell",
+            "command": "${workspaceFolder}/tools/android/deploy.sh debug",
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "android: deploy Release NativeAOT (arm64)",
+            "detail": "Release, NativeAOT, fully trimmed, R8, release-signed",
+            "type": "shell",
+            "command": "${workspaceFolder}/tools/android/deploy.sh aot",
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "android: deploy Release ReadyToRun",
+            "detail": "Release, CoreCLR ReadyToRun, all ABIs, release-signed",
+            "type": "shell",
+            "command": "${workspaceFolder}/tools/android/deploy.sh r2r",
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "android: logcat",
+            "detail": "Follow the app's log (MozVpn tags, .NET output and crashes)",
+            "type": "shell",
+            "command": "adb logcat -c; adb logcat -v time -s MozVpnStartup MozVpnTun MozVpn DOTNET mono-stdout AndroidRuntime libc",
+            "isBackground": true,
+            "problemMatcher": []
+        },
+        {
+            "label": "android: device tests",
+            "detail": "Run the automated on-device test suite against the installed build",
+            "type": "shell",
+            "command": "python3 -u ${workspaceFolder}/tools/android/device_test.py",
+            "problemMatcher": []
         },
         {
             "label": "clean",
@@ -49,4 +145,3 @@
         }
     ]
 }
-

@@ -35,6 +35,10 @@ namespace MozUtil.Clients
 
         private readonly object _orphanTrafficLock = new object();
         private readonly Dictionary<ushort, long> _lastOrphanCloseRequest = new Dictionary<ushort, long>();
+        // Streams closed locally (or by the server) keep receiving whatever was already in flight in the
+        // reliable window. That tail is expected and must not count as a server-side flood.
+        private readonly Dictionary<ushort, long> _recentlyClosedStreams = new Dictionary<ushort, long>();
+        private static readonly TimeSpan OrphanDrainGrace = TimeSpan.FromSeconds(15);
         private DateTime _orphanTrafficWindowStart = DateTime.UtcNow;
         private long _orphanTrafficBytes;
         private int _orphanFloodStopped;
@@ -375,7 +379,11 @@ namespace MozUtil.Clients
                     _orphanTrafficBytes = 0;
                 }
 
-                _orphanTrafficBytes += Math.Max(0, payloadBytes);
+                PruneOrphanBookkeeping(nowTicks);
+                bool draining = _recentlyClosedStreams.TryGetValue(connectionId, out var closedAt) &&
+                                nowTicks - closedAt < OrphanDrainGrace.Ticks;
+                if (!draining)
+                    _orphanTrafficBytes += Math.Max(0, payloadBytes);
                 windowBytes = _orphanTrafficBytes;
 
                 if (!_lastOrphanCloseRequest.TryGetValue(connectionId, out var lastRequest) ||
@@ -420,6 +428,24 @@ namespace MozUtil.Clients
                 }
             });
         }
+        private void PruneOrphanBookkeeping(long nowTicks)
+        {
+            // Caller holds _orphanTrafficLock.
+            if (_recentlyClosedStreams.Count > 256)
+            {
+                foreach (var key in _recentlyClosedStreams.Where(x => nowTicks - x.Value >= OrphanDrainGrace.Ticks)
+                             .Select(x => x.Key).ToList())
+                    _recentlyClosedStreams.Remove(key);
+            }
+
+            if (_lastOrphanCloseRequest.Count > 256)
+            {
+                foreach (var key in _lastOrphanCloseRequest.Where(x => nowTicks - x.Value >= OrphanDrainGrace.Ticks)
+                             .Select(x => x.Key).ToList())
+                    _lastOrphanCloseRequest.Remove(key);
+            }
+        }
+
         public async void AttemptReconnect(udpConnectionInfo ReconInfo, STUNNATType NatType)
         {
             if (LiteNetManager.ConnectedPeersCount == 0) StatusUpdate?.Invoke(this, StatusResult.UDPReconnecting);
@@ -1058,6 +1084,13 @@ namespace MozUtil.Clients
             lock (Connections)
             {
                 Connections.Remove(e);
+            }
+
+            lock (_orphanTrafficLock)
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                _recentlyClosedStreams[e] = nowTicks;
+                PruneOrphanBookkeeping(nowTicks);
             }
 
             lock (ChannelConnectionCount)

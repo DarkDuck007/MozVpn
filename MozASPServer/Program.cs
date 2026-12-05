@@ -16,50 +16,6 @@ namespace DirtySocksASP
 {
    public class Program
    {
-      private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> StunStats = new();
-      private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> NatStats = new();
-      private static readonly object StunFileLock = new();
-      private static readonly object NatFileLock = new();
-
-      private static void LoadCsv(string filepath, System.Collections.Concurrent.ConcurrentDictionary<string, int> target)
-      {
-         try
-         {
-            if (File.Exists(filepath))
-            {
-               var lines = File.ReadAllLines(filepath);
-               foreach (var line in lines)
-               {
-                  var parts = line.Split(',');
-                  if (parts.Length == 2 && int.TryParse(parts[1], out int count))
-                  {
-                     target[parts[0]] = count;
-                  }
-               }
-            }
-         }
-         catch (Exception ex)
-         {
-            Console.WriteLine($"Error reading {filepath}: {ex.Message}");
-         }
-      }
-
-      private static void SaveCsv(string filepath, System.Collections.Concurrent.ConcurrentDictionary<string, int> source, object fileLock)
-      {
-         lock (fileLock)
-         {
-            try
-            {
-               var lines = source.Select(kvp => $"{kvp.Key},{kvp.Value}");
-               File.WriteAllLines(filepath, lines);
-            }
-            catch (Exception ex)
-            {
-               Console.WriteLine($"Error writing {filepath}: {ex.Message}");
-            }
-         }
-      }
-
       public static void Main(string[] args)
       {
          var builder = WebApplication.CreateBuilder(args);
@@ -68,8 +24,7 @@ namespace DirtySocksASP
          //builder.Services.AddDirectoryBrowser();
          var app = builder.Build();
          StaticData.ServerStartDateTime = DateTime.UtcNow;
-         LoadCsv("stun_success_stats.csv", StunStats);
-         LoadCsv("nat_type_stats.csv", NatStats);
+         ClientManager.StartReaper();
          var roamService = MZRoamServerService.TryStartFromEnvironment();
          if (roamService != null)
          {
@@ -182,55 +137,83 @@ namespace DirtySocksASP
              }
           });
 
-          app.MapPost("/report/stunsuccess", async context =>
+          // Telemetry. POST bodies, field names, replies and the /getreport CSVs are unchanged for existing clients.
+          app.MapPost("/report/{category}", async (HttpContext context, string category) =>
           {
-             var form = await context.Request.ReadFormAsync();
-             var stun = form["stun"].ToString();
-             if (!string.IsNullOrWhiteSpace(stun))
+             ReportStore.Category? cat = ReportStore.Find(category);
+             if (cat == null)
              {
-                StunStats.AddOrUpdate(stun, 1, (_, count) => count + 1);
-                SaveCsv("stun_success_stats.csv", StunStats, StunFileLock);
+                context.Response.StatusCode = 404;
+                await context.Response.WriteAsync("Unknown report category");
+                return;
+             }
+             if (!context.Request.HasFormContentType)
+             {
+                context.Response.StatusCode = 400;
+                await context.Response.WriteAsync($"Missing {cat.Field} parameter");
+                return;
+             }
+             var form = await context.Request.ReadFormAsync();
+             var value = form[cat.Field].ToString();
+             if (!string.IsNullOrWhiteSpace(value))
+             {
+                ReportStore.Record(cat, value);
                 context.Response.StatusCode = 200;
                 await context.Response.WriteAsync("Success");
              }
              else
              {
                 context.Response.StatusCode = 400;
-                await context.Response.WriteAsync("Missing stun parameter");
+                await context.Response.WriteAsync($"Missing {cat.Field} parameter");
              }
           });
 
-          app.MapGet("/getreport/stunsuccess", async context =>
+          app.MapGet("/getreport/{category}", async (HttpContext context, string category) =>
           {
+             ReportStore.Category? cat = ReportStore.Find(category);
+             if (cat == null)
+             {
+                context.Response.StatusCode = 404;
+                return;
+             }
              context.Response.ContentType = "text/csv; charset=utf-8";
-             var lines = StunStats.Select(kvp => $"{kvp.Key},{kvp.Value}");
-             await context.Response.WriteAsync(string.Join("\n", lines));
+             await context.Response.WriteAsync(ReportStore.ToCsv(cat));
           });
 
-          app.MapPost("/report/nattypes", async context =>
+          // Aggregated page: every category under /report. /report/{category} shows one; ?format=json|csv for machines.
+          static async Task WriteReportAsync(HttpContext context, IReadOnlyList<ReportStore.Category> categories)
           {
-             var form = await context.Request.ReadFormAsync();
-             var nat = form["nat"].ToString();
-             if (!string.IsNullOrWhiteSpace(nat))
+             context.Response.Headers.CacheControl = "no-store";
+             string format = context.Request.Query["format"].ToString().ToLowerInvariant();
+             if (format == "json")
              {
-                NatStats.AddOrUpdate(nat, 1, (_, count) => count + 1);
-                SaveCsv("nat_type_stats.csv", NatStats, NatFileLock);
-                context.Response.StatusCode = 200;
-                await context.Response.WriteAsync("Success");
+                context.Response.ContentType = "application/json; charset=utf-8";
+                await context.Response.WriteAsync(ReportStore.ToJson(categories));
+             }
+             else if (format == "csv" && categories.Count == 1)
+             {
+                context.Response.ContentType = "text/csv; charset=utf-8";
+                await context.Response.WriteAsync(ReportStore.ToCsv(categories[0]));
              }
              else
              {
-                context.Response.StatusCode = 400;
-                await context.Response.WriteAsync("Missing nat parameter");
+                context.Response.ContentType = "text/html; charset=utf-8";
+                await context.Response.WriteAsync(ReportStore.ToHtml(categories));
              }
-          });
-
-          app.MapGet("/getreport/nattypes", async context =>
+          }
+          app.MapGet("/report", (HttpContext context) => WriteReportAsync(context, ReportStore.Categories));
+          app.MapGet("/report/{category}", async (HttpContext context, string category) =>
           {
-             context.Response.ContentType = "text/csv; charset=utf-8";
-             var lines = NatStats.Select(kvp => $"{kvp.Key},{kvp.Value}");
-             await context.Response.WriteAsync(string.Join("\n", lines));
+             ReportStore.Category? cat = ReportStore.Find(category);
+             if (cat == null)
+             {
+                context.Response.StatusCode = 404;
+                await context.Response.WriteAsync("Unknown report category");
+                return;
+             }
+             await WriteReportAsync(context, new[] { cat });
           });
+          app.MapGet("/version", () => ReportStore.ServerVersion);
 
          app.MapPost("/ReconLN", async context =>
          {

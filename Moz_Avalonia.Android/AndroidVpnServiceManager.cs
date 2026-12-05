@@ -1,95 +1,74 @@
 using Android.App;
 using Android.Content;
-using Android.Net;
 using Moz_Avalonia.Services;
 
 namespace Moz_Avalonia.Android;
 
-public class AndroidVpnServiceManager : IVpnServiceManager
+public class AndroidVpnServiceManager(Activity activity) : IVpnServiceManager
 {
-    private readonly Activity _activity;
-    
-    public bool IsVpnRunning { get; private set; }
-    public string? ActiveProfileName { get; private set; }
-    public int ActiveSocksPort { get; private set; }
+    // A TUN and its SOCKS listener belong to this process. Android backups and
+    // in-place updates cannot restore either from a saved "running" flag.
+    private sealed record Session(string Id, string ProfileName, int SocksPort);
+    private static Session? _session;
 
-    public AndroidVpnServiceManager(Activity activity)
-    {
-        _activity = activity;
-        var prefs = _activity.GetSharedPreferences("vpn_prefs", FileCreationMode.Private);
-        if (prefs != null)
-        {
-            IsVpnRunning = prefs.GetBoolean("is_running", false);
-            ActiveProfileName = prefs.GetString("active_profile", null);
-            ActiveSocksPort = prefs.GetInt("active_socks_port", 0);
-        }
-    }
+    public bool IsVpnRunning => Volatile.Read(ref _session) is not null;
+    public string? ActiveProfileName => Volatile.Read(ref _session)?.ProfileName;
+    public int ActiveSocksPort => Volatile.Read(ref _session)?.SocksPort ?? 0;
 
     public void StartVpn(string profileName, int socksPort, string? serverAddress = null)
     {
-        if (IsVpnRunning && ActiveSocksPort == socksPort)
-        {
-            ActiveProfileName = profileName;
-            var prefs = _activity.GetSharedPreferences("vpn_prefs", FileCreationMode.Private);
-            prefs?.Edit().PutString("active_profile", profileName).Commit();
-            return;
-        }
-
-        if (_activity is MainActivity mainActivity)
-        {
+        if (TryRenameSession(profileName, socksPort)) return;
+        if (activity is MainActivity mainActivity)
             mainActivity.StartVpnWithPermission(profileName, socksPort);
-        }
     }
 
     public void StartServiceDirectly(string profileName, int socksPort)
     {
-        var prefs = _activity.GetSharedPreferences("vpn_prefs", FileCreationMode.Private);
-        if (IsVpnRunning && ActiveSocksPort == socksPort)
+        if (TryRenameSession(profileName, socksPort)) return;
+
+        var session = new Session(Guid.NewGuid().ToString("N"), profileName, socksPort);
+        var intent = new Intent(activity, typeof(MozVpnService));
+        intent.PutExtra("SESSION_ID", session.Id);
+        intent.PutExtra("SOCKS_PORT", socksPort);
+        var previous = Interlocked.Exchange(ref _session, session);
+        try
         {
-            ActiveProfileName = profileName;
-            prefs?.Edit().PutString("active_profile", profileName).Commit();
-            return;
+            activity.StartForegroundService(intent);
         }
-
-        var serviceIntent = new Intent(_activity, typeof(MozVpnService));
-        serviceIntent.PutExtra("SOCKS_PORT", socksPort);
-        serviceIntent.PutExtra("PROFILE_NAME", profileName);
-        
-        if (global::Android.OS.Build.VERSION.SdkInt >= global::Android.OS.Build.VERSION.SdkInt)
+        catch
         {
-            if (global::Android.OS.Build.VERSION.SdkInt >= global::Android.OS.BuildVersionCodes.O)
-            {
-                _activity.StartForegroundService(serviceIntent);
-            }
-            else
-            {
-                _activity.StartService(serviceIntent);
-            }
+            Interlocked.CompareExchange(ref _session, previous, session);
+            throw;
         }
-
-        IsVpnRunning = true;
-        ActiveProfileName = profileName;
-        ActiveSocksPort = socksPort;
-
-        prefs?.Edit().PutBoolean("is_running", true).PutString("active_profile", profileName).PutInt("active_socks_port", socksPort).Commit();
     }
 
     public void StopVpn()
     {
-        var serviceIntent = new Intent(_activity, typeof(MozVpnService));
-        serviceIntent.SetAction("STOP_VPN");
-        _activity.StartService(serviceIntent);
-
-        IsVpnRunning = false;
-        ActiveProfileName = null;
-        ActiveSocksPort = 0;
-
-        var prefs = _activity.GetSharedPreferences("vpn_prefs", FileCreationMode.Private);
-        prefs?.Edit().PutBoolean("is_running", false).PutString("active_profile", null).PutInt("active_socks_port", 0).Commit();
+        Interlocked.Exchange(ref _session, null);
+        // The running service must close its own TUN; StopService cannot destroy a bound VpnService.
+        if (!MozVpnService.RequestStop())
+            activity.StopService(new Intent(activity, typeof(MozVpnService)));
     }
 
-    public void UpdateNotificationStatus(string status)
+    internal static bool IsRequested(string sessionId) => Volatile.Read(ref _session)?.Id == sessionId;
+
+    internal static void ForgetSession(string? sessionId)
     {
-        MozVpnService.UpdateNotificationStatus(status);
+        var current = Volatile.Read(ref _session);
+        while (current is not null && current.Id == sessionId)
+        {
+            var previous = Interlocked.CompareExchange(ref _session, null, current);
+            if (ReferenceEquals(previous, current)) return;
+            current = previous;
+        }
     }
+
+    private static bool TryRenameSession(string profileName, int socksPort)
+    {
+        var current = Volatile.Read(ref _session);
+        return current is not null && current.SocksPort == socksPort &&
+            ReferenceEquals(Interlocked.CompareExchange(ref _session, current with { ProfileName = profileName }, current), current);
+    }
+
+    public void UpdateNotificationStatus(string status) => MozVpnService.UpdateNotificationStatus(status);
 }

@@ -72,10 +72,12 @@ namespace MozUtil.Clients
             AddressFamily remoteFamily = _serverIp.AddressFamily;
 
             _localSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            MZRoamProtocol.ConfigureRelaySocket(_localSocket, internetFacing: false);
             _localSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             LocalRelayEndPoint = (IPEndPoint)_localSocket.LocalEndPoint!;
 
             _remoteSocket = new Socket(remoteFamily, SocketType.Dgram, ProtocolType.Udp);
+            MZRoamProtocol.ConfigureRelaySocket(_remoteSocket, internetFacing: true);
             _remoteSocket.Bind(new IPEndPoint(remoteFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
 
             byte[] nonceBytes = new byte[8];

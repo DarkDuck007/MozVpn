@@ -5,6 +5,7 @@
              xmlns:services="using:Moz_Avalonia.Services"
              xmlns:controls="using:Moz_Avalonia.Controls"
              xmlns:moz="using:MozUtil"
+             xmlns:views="using:Moz_Avalonia.Views"
              x:Class="Moz_Avalonia.Views.DesktopMainView"
              x:Name="Root"
              x:DataType="vm:MainViewModel"
@@ -13,18 +14,21 @@
     <Border Grid.Row="0" Background="#101D29" BorderBrush="#223548" BorderThickness="0,0,0,1" Padding="18,12">
       <Grid ColumnDefinitions="Auto,*,Auto">
         <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+          <Button Classes="logo" Command="{Binding ToggleViewCommand}" ToolTip.Tip="Switch between Simple and Advanced mode" AutomationProperties.Name="Switch mode">
           <StackPanel Orientation="Horizontal" Spacing="10">
-            <Border Width="36" Height="36" CornerRadius="5" Background="#000000" ClipToBounds="True">
-              <Image Source="/Assets/avalonia-logo.ico" Stretch="Uniform" />
+            <Border Width="36" Height="36" CornerRadius="8" Background="#13263A" ClipToBounds="True" Padding="3">
+              <Image Source="{StaticResource MozDuckImage}" Stretch="Uniform" />
             </Border>
             <StackPanel VerticalAlignment="Center">
               <TextBlock Text="MOZ" FontWeight="Bold" FontSize="20" />
               <TextBlock Text="Classic Backend, Modern UI" Classes="muted" FontSize="11" />
             </StackPanel>
           </StackPanel>
+          </Button>
         </StackPanel>
-        <TextBlock Grid.Column="1" Text="{Binding StatusMessage}" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#B8CAD9" />
-        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+        <TextBlock Grid.Column="1" Text="{Binding StatusMessage}" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#B8CAD9" IsVisible="{Binding !IsSimpleMode}" />
+        <!-- The simple view has its own browser section (EasyModeView). -->
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" IsVisible="{Binding !IsSimpleMode}">
           <ComboBox Width="160" ItemsSource="{Binding Browsers}" VerticalAlignment="Stretch" SelectedItem="{Binding SelectedBrowser}" PlaceholderText="Browser" />
           <TextBox Width="230" Text="{Binding BrowserUrl}" VerticalAlignment="Stretch" PlaceholderText="URL for proxied browser" />
         </StackPanel>
@@ -45,7 +49,7 @@
                   <DataTemplate x:DataType="vm:ConnectionViewModel">
                     <Border Classes="card" Padding="6" Margin="0,0,0,2" HorizontalAlignment="Stretch">
                       <Grid>
-                        <Grid IsVisible="{ReflectionBinding !DataContext.IsEditorOpen, ElementName=Root}"
+                        <Grid IsVisible="{Binding !#Root.((vm:MainViewModel)DataContext).IsEditorOpen}"
                               RowDefinitions="Auto,Auto,Auto,Auto" ColumnDefinitions="*,Auto">
                           <StackPanel Orientation="Horizontal" Spacing="7">
                             <Ellipse Width="9" Height="9" Fill="{Binding StatusBrush}" VerticalAlignment="Center" />
@@ -76,12 +80,12 @@
                           <Grid Grid.Row="3" Grid.ColumnSpan="2" ColumnDefinitions="*,*,*,*" ColumnSpacing="5" Margin="0,8,0,0">
                             <Button Content="Start" Command="{Binding ConnectCommand}" Padding="4" FontSize="12" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
                             <Button Grid.Column="1" Content="Stop" Command="{Binding DisconnectCommand}" Padding="4" FontSize="12" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
-                            <Button Grid.Column="2" Content="Edit" Command="{ReflectionBinding DataContext.EditConnectionCommand, ElementName=Root}" CommandParameter="{Binding}" Padding="4" FontSize="12" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
-                            <Button Grid.Column="3" Content="Delete" Classes="danger" Command="{ReflectionBinding DataContext.RemoveConnectionCommand, ElementName=Root}" CommandParameter="{Binding}" Padding="4" FontSize="12" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                            <Button Grid.Column="2" Content="Edit" Command="{Binding #Root.((vm:MainViewModel)DataContext).EditConnectionCommand}" CommandParameter="{Binding}" Padding="4" FontSize="12" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                            <Button Grid.Column="3" Content="Delete" Classes="danger" Command="{Binding #Root.((vm:MainViewModel)DataContext).RemoveConnectionCommand}" CommandParameter="{Binding}" Padding="4" FontSize="12" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
                           </Grid>
                         </Grid>
 
-                        <Grid IsVisible="{ReflectionBinding DataContext.IsEditorOpen, ElementName=Root}"
+                        <Grid IsVisible="{Binding #Root.((vm:MainViewModel)DataContext).IsEditorOpen}"
                               RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" MinHeight="62">
                           <StackPanel Orientation="Horizontal" Spacing="6">
                             <Ellipse Width="7" Height="7" Fill="{Binding StatusBrush}" VerticalAlignment="Center" />
@@ -187,16 +191,16 @@
                         <TextBlock Text="{Binding ServerAddress}" Classes="muted" />
                       </StackPanel>
                       <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                        <Button Content="Edit" Command="{ReflectionBinding DataContext.EditConnectionCommand, ElementName=Root}" CommandParameter="{Binding}" />
-                        <Button Content="Remove" Classes="danger" Command="{ReflectionBinding DataContext.RemoveConnectionCommand, ElementName=Root}" CommandParameter="{Binding}" />
-                        <Button Content="Copy proxies" Command="{ReflectionBinding DataContext.CopyProxyCommand, ElementName=Root}" CommandParameter="{Binding}" />
-                        <Button IsVisible="{ReflectionBinding DataContext.IsWindows, ElementName=Root}"
+                        <Button Content="Edit" Command="{Binding #Root.((vm:MainViewModel)DataContext).EditConnectionCommand}" CommandParameter="{Binding}" />
+                        <Button Content="Remove" Classes="danger" Command="{Binding #Root.((vm:MainViewModel)DataContext).RemoveConnectionCommand}" CommandParameter="{Binding}" />
+                        <Button Content="Copy proxies" Command="{Binding #Root.((vm:MainViewModel)DataContext).CopyProxyCommand}" CommandParameter="{Binding}" />
+                        <Button IsVisible="{Binding #Root.((vm:MainViewModel)DataContext).IsWindows}"
                                 Content="System proxy"
-                                Command="{ReflectionBinding DataContext.UseAsSystemProxyCommand, ElementName=Root}"
+                                Command="{Binding #Root.((vm:MainViewModel)DataContext).UseAsSystemProxyCommand}"
                                 CommandParameter="{Binding}" />
-                        <Button IsVisible="{ReflectionBinding !DataContext.IsAndroid, ElementName=Root}"
-                                Content="Launch browser" Classes="accent" Command="{ReflectionBinding DataContext.LaunchBrowserCommand, ElementName=Root}" CommandParameter="{Binding}" />
-                        <Button Content="{Binding VpnButtonText}" Background="{Binding VpnButtonBrush}" Foreground="White" Command="{ReflectionBinding DataContext.ToggleVpnModeCommand, ElementName=Root}" CommandParameter="{Binding}" ToolTip.Tip="Route all system traffic through this connection (TUN mode)" />
+                        <Button IsVisible="{Binding !#Root.((vm:MainViewModel)DataContext).IsAndroid}"
+                                Content="Launch browser" Classes="accent" Command="{Binding #Root.((vm:MainViewModel)DataContext).LaunchBrowserCommand}" CommandParameter="{Binding}" />
+                        <Button Content="{Binding VpnButtonText}" Background="{Binding VpnButtonBrush}" Foreground="White" Command="{Binding #Root.((vm:MainViewModel)DataContext).ToggleVpnModeCommand}" CommandParameter="{Binding}" ToolTip.Tip="Route all system traffic through this connection (TUN mode)" />
                       </StackPanel>
                     </Grid>
 
@@ -295,7 +299,7 @@
                                      <TextBlock Grid.Column="4" Text="{Binding LocalEndpoint}" />
                                      <TextBlock Grid.Column="5" Text="{Binding Type}" />
                                      <TextBlock Grid.Column="6" Text="{Binding Status}" />
-                                     <Button Grid.Column="7" Content="Retry" Command="{ReflectionBinding $parent[ItemsControl].DataContext.ReconnectRelayCommand}" CommandParameter="{Binding}" />
+                                     <Button Grid.Column="7" Content="Retry" Command="{Binding $parent[ItemsControl].((vm:ConnectionViewModel)DataContext).ReconnectRelayCommand}" CommandParameter="{Binding}" />
                                    </Grid>
                                  </Border>
                                </DataTemplate>
@@ -365,58 +369,8 @@
       </TabItem>
     </TabControl>
 
-    <!-- Simple Mode UI -->
-    <Grid Grid.Row="1" IsVisible="{Binding IsSimpleMode}" RowDefinitions="*,Auto,*" Margin="20">
-      <StackPanel Grid.Row="0" VerticalAlignment="Bottom" HorizontalAlignment="Center" Spacing="12">
-        <TextBlock Text="Simple Connection" FontSize="26" FontWeight="Bold" HorizontalAlignment="Center" Foreground="White" />
-        <TextBlock Text="{Binding SimpleStatusMessage}" FontSize="15" Foreground="#B8CAD9" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="500" />
-      </StackPanel>
-
-      <!-- Big Connect Button -->
-      <Grid Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,30">
-        <Button Width="180" Height="180" CornerRadius="90" 
-                Command="{Binding ToggleSimpleConnectCommand}"
-                IsEnabled="{Binding SimpleCanConnect}"
-                Background="{Binding SimpleButtonBackground}"
-                BorderBrush="{Binding SimpleButtonBorder}"
-                BorderThickness="4"
-                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                Cursor="Hand">
-          <Button.Styles>
-            <Style Selector="Button">
-              <Setter Property="Transitions">
-                <Transitions>
-                  <BrushTransition Property="Background" Duration="0:0:0.25" />
-                  <BrushTransition Property="BorderBrush" Duration="0:0:0.25" />
-                </Transitions>
-              </Setter>
-            </Style>
-          </Button.Styles>
-          <StackPanel Spacing="10" HorizontalAlignment="Center" VerticalAlignment="Center">
-            <TextBlock Text="{Binding SimpleButtonText}" FontWeight="Bold" FontSize="18" Foreground="White" HorizontalAlignment="Center" />
-          </StackPanel>
-        </Button>
-      </Grid>
-
-      <StackPanel Grid.Row="2" VerticalAlignment="Top" HorizontalAlignment="Center" Spacing="14" Margin="0,15,0,0">
-        <!-- Display Browser Launcher and Proxies if connected -->
-        <StackPanel IsVisible="{Binding IsVpnActive}" Spacing="10" HorizontalAlignment="Center">
-          <Button Content="Launch Browser" Classes="accent" Command="{Binding LaunchBrowserCommand}" CommandParameter="{Binding SelectedConnection}" HorizontalAlignment="Center" Padding="12,6" FontSize="14" Cursor="Hand" />
-          <StackPanel Orientation="Horizontal" Spacing="20" HorizontalAlignment="Center" Margin="0,5,0,0">
-            <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="SOCKS5" Classes="muted" FontSize="10" HorizontalAlignment="Center" />
-              <SelectableTextBlock Text="{Binding SelectedConnection.SocksAddress}" FontSize="12" FontWeight="SemiBold" Foreground="#4CC9F0" />
-            </StackPanel>
-            <StackPanel HorizontalAlignment="Center">
-              <TextBlock Text="HTTP" Classes="muted" FontSize="10" HorizontalAlignment="Center" />
-              <SelectableTextBlock Text="{Binding SelectedConnection.HttpAddress}" FontSize="12" FontWeight="SemiBold" Foreground="#4CC9F0" />
-            </StackPanel>
-          </StackPanel>
-        </StackPanel>
-        
-        <TextBlock Text="Traffic is encrypted and routed locally via SOCKS/HTTP proxy core." Classes="muted" FontSize="12" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="320" />
-      </StackPanel>
-    </Grid>
+    <!-- Easy mode (default interface) -->
+    <views:EasyModeView Grid.Row="1" IsVisible="{Binding IsSimpleMode}" />
 
     <Border Grid.Row="2" Background="#101D29" BorderBrush="#223548" BorderThickness="0,1,0,0" Padding="12,7">
       <Grid ColumnDefinitions="*,Auto,Auto">

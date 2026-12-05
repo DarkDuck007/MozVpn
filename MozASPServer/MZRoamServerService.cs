@@ -192,6 +192,9 @@ namespace DirtySocksASP
             try
             {
                 var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                // DontFragment is what keeps every client's LiteNet MTU discovery honest through the relay (see
+                // MZRoamProtocol.ConfigureRelaySocket); it also stops the server echoing an old client's jumbo probe.
+                MZRoamProtocol.ConfigureRelaySocket(socket, internetFacing: true);
                 socket.Bind(new IPEndPoint(IPAddress.Any, port));
                 return new WindowPortListener(port, socket, HandleIncomingWindowPacketAsync);
             }
@@ -465,8 +468,10 @@ namespace DirtySocksASP
             private readonly Func<WindowPortListener?> _fallbackListener;
             private readonly CancellationTokenSource _cts = new();
 
-            private volatile EndPoint _lastClientEndPoint;
-            private volatile WindowPortListener _lastWindowListener;
+            private sealed record ClientRoute(EndPoint EndPoint, WindowPortListener Listener);
+            // Endpoint and listener are swapped together: replying from port A to the NAT mapping learned via port B
+            // is dropped by symmetric and port-restricted NATs.
+            private volatile ClientRoute _route;
             public long LastActivityTicks;
             private int _disposed;
 
@@ -487,14 +492,14 @@ namespace DirtySocksASP
                 LNClient = lnClient;
                 _lnClientLoopbackEp = lnClientLoopbackEp;
                 ConnectionKeyBytes = connectionKeyBytes;
-                _lastClientEndPoint = initialClientEndPoint;
-                _lastWindowListener = initialListener;
+                _route = new ClientRoute(initialClientEndPoint, initialListener);
                 _typeMask = typeMask;
                 _sessionMask = sessionMask;
                 _fallbackListener = fallbackListener;
                 LastActivityTicks = DateTime.UtcNow.Ticks;
 
                 _loopbackSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                MZRoamProtocol.ConfigureRelaySocket(_loopbackSocket, internetFacing: false);
                 _loopbackSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             }
 
@@ -510,8 +515,9 @@ namespace DirtySocksASP
 
             public void UpdateClientRoute(EndPoint clientEndPoint, WindowPortListener listener)
             {
-                _lastClientEndPoint = clientEndPoint;
-                _lastWindowListener = listener;
+                ClientRoute current = _route;
+                if (!ReferenceEquals(current.Listener, listener) || !current.EndPoint.Equals(clientEndPoint))
+                    _route = new ClientRoute(clientEndPoint, listener);
                 Interlocked.Exchange(ref LastActivityTicks, DateTime.UtcNow.Ticks);
             }
 
@@ -567,13 +573,14 @@ namespace DirtySocksASP
                             SessionId,
                             buffer.AsSpan(0, res.ReceivedBytes));
 
-                        WindowPortListener? listener = _lastWindowListener;
+                        ClientRoute route = _route;
+                        WindowPortListener? listener = route.Listener;
                         if (listener == null || listener.IsDisposed)
                         {
                             listener = _fallbackListener();
                         }
 
-                        EndPoint clientEp = _lastClientEndPoint;
+                        EndPoint clientEp = route.EndPoint;
                         if (listener != null && !listener.IsDisposed && clientEp != null)
                         {
                             try

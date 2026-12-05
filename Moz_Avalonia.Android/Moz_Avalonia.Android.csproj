@@ -1,13 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0-android</TargetFramework>
+    <TargetFramework>net11.0-android</TargetFramework>
     <SupportedOSPlatformVersion>29</SupportedOSPlatformVersion>
     <OutputType>Exe</OutputType>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationId>com.duckyvpn.mozvpn</ApplicationId>
-    <ApplicationVersion>3</ApplicationVersion>
+    <ApplicationVersion>4</ApplicationVersion>
     <ApplicationDisplayVersion>1.2.0</ApplicationDisplayVersion>
+    <RuntimeIdentifiers Condition="'$(RuntimeIdentifier)' == ''">android-arm;android-arm64;android-x64</RuntimeIdentifiers>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <ValidateExecutableReferencesMatchSelfContained>false</ValidateExecutableReferencesMatchSelfContained>
   </PropertyGroup>
   <ItemGroup>
@@ -19,15 +22,13 @@
   </ItemGroup>
   <!-- Maximum APK Optimization and Compression -->
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
-    <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <PublishAot Condition="'$(MozVpnNativeAot)' == 'true'">true</PublishAot>
+    <AndroidPackageFormats>apk</AndroidPackageFormats>
     <PublishTrimmed>true</PublishTrimmed>
-    <TrimMode>partial</TrimMode>
-    <AndroidLinkMode>SdkOnly</AndroidLinkMode>
+    <TrimMode Condition="'$(PublishAot)' != 'true'">partial</TrimMode>
     <AndroidLinkTool>r8</AndroidLinkTool>
     <AndroidEnableShrinker>true</AndroidEnableShrinker>
     <AndroidEnableAssemblyCompression>true</AndroidEnableAssemblyCompression>
-    <RunAOTCompilation>false</RunAOTCompilation>
-    <AndroidEnableProfiledAot>false</AndroidEnableProfiledAot>
     <DebugSymbols>false</DebugSymbols>
     <DebugType>none</DebugType>
   </PropertyGroup>

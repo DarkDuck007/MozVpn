@@ -2,11 +2,11 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": ".NET Core Launch (Moz_Avalonia Debug)",
+            "name": "Moz_Avalonia (.NET 11 Debug)",
             "type": "coreclr",
             "request": "launch",
             "preLaunchTask": "build",
-            "program": "${workspaceFolder}/Moz_Avalonia/bin/Debug/net10.0/Moz_Avalonia.dll",
+            "program": "${workspaceFolder}/Moz_Avalonia/bin/Debug/net11.0/Moz_Avalonia.dll",
             "args": [],
             "cwd": "${workspaceFolder}/Moz_Avalonia",
             "stopAtEntry": false,
@@ -16,17 +16,48 @@
             }
         },
         {
-            "name": ".NET Core Launch (Moz_Avalonia Release)",
+            "name": "Moz_Avalonia (.NET 11 Release)",
             "type": "coreclr",
             "request": "launch",
             "preLaunchTask": "build-release",
-            "program": "${workspaceFolder}/Moz_Avalonia/bin/Release/net10.0/Moz_Avalonia.dll",
+            "program": "${workspaceFolder}/Moz_Avalonia/bin/Release/net11.0/Moz_Avalonia.dll",
+            "args": [],
+            "cwd": "${workspaceFolder}/Moz_Avalonia",
+            "stopAtEntry": false,
+            "justMyCode": false,
+            "console": "internalConsole",
+            "env": {
+                "DOTNET_ENVIRONMENT": "Production"
+            }
+        },
+        {
+            "name": "Moz_Avalonia (.NET 11 Debug, isolated settings)",
+            "type": "coreclr",
+            "request": "launch",
+            "preLaunchTask": "build",
+            "program": "${workspaceFolder}/Moz_Avalonia/bin/Debug/net11.0/Moz_Avalonia.dll",
             "args": [],
             "cwd": "${workspaceFolder}/Moz_Avalonia",
             "stopAtEntry": false,
             "console": "internalConsole",
             "env": {
-                "DOTNET_ENVIRONMENT": "Production"
+                "DOTNET_ENVIRONMENT": "Development",
+                "XDG_DATA_HOME": "${workspaceFolder}/artifacts/Moz_Avalonia/dev-settings"
+            }
+        },
+        {
+            "name": "MozASPServer (.NET 9, local)",
+            "type": "coreclr",
+            "request": "launch",
+            "preLaunchTask": "build-server",
+            "program": "${workspaceFolder}/MozASPServer/bin/Debug/net9.0/DirtySocksASP.dll",
+            "args": ["--urls", "http://127.0.0.1:5209"],
+            "cwd": "${workspaceFolder}/MozASPServer",
+            "stopAtEntry": false,
+            "console": "internalConsole",
+            "env": {
+                "ASPNETCORE_ENVIRONMENT": "Development",
+                "IsLocal": "true"
             }
         },
         {
@@ -37,4 +68,3 @@
         }
     ]
 }
-

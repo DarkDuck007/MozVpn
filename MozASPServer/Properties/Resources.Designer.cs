@@ -61,28 +61,7 @@ namespace DirtySocksASP.Properties {
         }
         
         /// <summary>
-        ///   Looks up a localized string similar to stunserver2024.stunprotocol.org:3478
-        ///stun.schlund.de:3478
-        ///stunserver.stunprotocol.org:3478
-        ///5.106.11.241:3478
-        ///5.106.11.240:3478
-        ///meet-turn.bale.sh:443
-        ///23.21.150.121:3478
-        ///iphone-stun.strato-iphone.de:3478
-        ///numb.viagenie.ca:3478
-        ///s1.taraba.net:3478
-        ///s2.taraba.net:3478
-        ///stun.12connect.com:3478
-        ///stun.12voip.com:3478
-        ///stun.1und1.de:3478
-        ///stun.2talk.co.nz:3478
-        ///stun.2talk.com:3478
-        ///stun.3clogic.com:3478
-        ///stun.3cx.com:3478
-        ///stun.a-mm.tv:3478
-        ///stun.aa.net.uk:3478
-        ///stun.acrobits.cz:3478
-        ///stun.actionvoip.com:347 [rest of string was truncated]&quot;;.
+        ///   Looks up a localized string similar to stunserver2024.stunprotocol.org:3478 stun.schlund.de:3478 stunserver.stunprotocol.org:3478 5.106.11.241:3478 5.106.11.240:3478 meet-turn.bale.sh:443 23.21.150.121:3478 iphone-stun.strato-iphone.de:3478 numb.viagenie.ca:3478 s1.taraba.net:3478 s2.taraba.net:3478 stun.12connect.com:3478 stun.12voip.com:3478 stun.1und1.de:3478 stun.2talk.co.nz:3478 stun.2talk.com:3478 stun.3clogic.com:3478 stun.3cx.com:3478 stun.a-mm.tv:3478 stun.aa.net.uk:3478 stun.acrobits.cz:3478 stun.actionvoip.com:3478 stun.advfn.com:3478 [rest of string was truncated].
         /// </summary>
         internal static string StunServers {
             get {

@@ -1,8 +1,7 @@
+#if !ANDROID
 using Avalonia;
 using System;
-#if !ANDROID
 using HotAvalonia;
-#endif
 
 namespace Moz_Avalonia;
 
@@ -12,18 +11,20 @@ sealed class Program
     // SynchronizationContext-reliant code before AppMain is called: things aren't initialized
     // yet and stuff might break.
     [STAThread]
-    public static void Main(string[] args) => BuildAvaloniaApp()
-        .StartWithClassicDesktopLifetime(args);
+    public static void Main(string[] args)
+    {
+        // Single-file Linux NativeAOT: unpack Skia/HarfBuzz before Avalonia touches them.
+        Services.EmbeddedNativeLibraries.Install();
+        BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+    }
 
     // Avalonia configuration, don't remove; also used by visual designer.
     public static AppBuilder BuildAvaloniaApp()
     {
         var builder = AppBuilder.Configure<App>();
-#if !ANDROID
         builder = builder.UsePlatformDetect();
-#endif
         return builder
-#if DEBUG && !ANDROID
+#if DEBUG
             .WithDeveloperTools()
             .UseHotReload()
 #endif
@@ -31,3 +32,4 @@ sealed class Program
             .LogToTrace();
     }
 }
+#endif

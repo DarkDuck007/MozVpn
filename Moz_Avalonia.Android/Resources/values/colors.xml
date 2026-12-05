@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- Brand navy shared by the adaptive icon, splash screen and desktop icon tile. -->
+  <color name="ic_launcher_background">#13263A</color>
+  <color name="moz_splash_background">#13263A</color>
+</resources>

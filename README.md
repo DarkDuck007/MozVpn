@@ -14,47 +14,30 @@ Moz with Avalonia UI supports multiple simultanious active connections, as well 
 ![MozVPN With Multiple Browsers Open](assets/Moz_Avalonia_Multiple_Browsers.png)
 
 ## Building Moz_Avalonia
-Install the .NET 10 SDK, then run these commands from the repository root.
+Install the .NET 11 SDK (11.0.100), then run these commands from the repository root.
 
 Build and run the desktop application locally:
 
 ```sh
-dotnet build Moz_Avalonia/Moz_Avalonia.csproj -c Release
-dotnet run --project Moz_Avalonia/Moz_Avalonia.csproj -c Release
+dotnet build Moz_Avalonia/Moz_Avalonia.csproj -c Release -p:EnableAndroidTarget=false
+dotnet run --project Moz_Avalonia/Moz_Avalonia.csproj -c Release -f net11.0 -p:EnableAndroidTarget=false
 ```
 
 Publish a self-contained, single-file Linux x64 executable:
 
 ```sh
-dotnet publish Moz_Avalonia/Moz_Avalonia.csproj -c Release -r linux-x64 -f net10.0 --self-contained true -p:PublishSingleFile=true -o artifacts/Moz_Avalonia/linux-x64
+dotnet publish Moz_Avalonia/Moz_Avalonia.csproj -c Release -r linux-x64 -f net11.0 --self-contained true -p:PublishSingleFile=true -o artifacts/Moz_Avalonia/linux-x64
 ```
 
 Publish a self-contained, single-file Windows x64 executable:
 
 ```sh
-dotnet publish Moz_Avalonia/Moz_Avalonia.csproj -c Release -r win-x64 -f net10.0 --self-contained true -p:PublishSingleFile=true -o artifacts/Moz_Avalonia/win-x64
+dotnet publish Moz_Avalonia/Moz_Avalonia.csproj -c Release -r win-x64 -f net11.0 --self-contained true -p:PublishSingleFile=true -o artifacts/Moz_Avalonia/win-x64
 ```
 
-Publish Android App Bundle (AAB for Google Play Store) and APK (for sideloading):
+Android Release packages use CoreCLR ReadyToRun. The experimental NativeAOT APK is built separately. See the [Avalonia Android build and cold-start instructions](Moz_Avalonia/README.md#android-build-and-publish) for toolchain setup, APK and AAB commands, and device verification.
 
-```sh
-# Build direct APK installation package (minified, R8 shrinker, LZ4 assembly compression, signed)
-dotnet publish Moz_Avalonia.Android/Moz_Avalonia.Android.csproj -c Release -o artifacts/Moz_Avalonia/android
-
-# Build Google Play Store AAB
-dotnet publish Moz_Avalonia.Android/Moz_Avalonia.Android.csproj -c Release -p:AndroidPackageFormat=aab -p:AndroidGenerateAppBundle=true -o artifacts/Moz_Avalonia/android-aab
-```
-
-The resulting applications are:
-
-- `artifacts/Moz_Avalonia/linux-x64/Moz_Avalonia`
-- `artifacts/Moz_Avalonia/win-x64/Moz_Avalonia.exe`
-- `artifacts/Moz_Avalonia/android/com.duckyvpn.mozvpn-Signed.apk` (Sideload)
-- `artifacts/Moz_Avalonia/android-aab/com.duckyvpn.mozvpn-Signed.aab` (Google Play)
-
-Trimming and NativeAOT are intentionally disabled on desktop targets. The current application and networking dependencies use reflection without complete trimming annotations, so enabling either optimization is not considered safe yet. On Android, managed assemblies are compiled Ahead-of-Time (AOT) to native machine code.
-
-See [`Moz_Avalonia/README.md`](Moz_Avalonia/README.md) for architecture and usage details.
+The desktop commands produce `artifacts/Moz_Avalonia/linux-x64/Moz_Avalonia` and `artifacts/Moz_Avalonia/win-x64/Moz_Avalonia.exe`. Desktop trimming and NativeAOT are disabled.
 
 ## License
 Copyright (C) 2024-2026 DarkDuck007 and Moz VPN contributors.

@@ -1,14 +1,18 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0-android</TargetFramework>
+    <TargetFramework>net11.0-android</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <OutputType>Library</OutputType>
+    <LibcoreAarPath Condition="'$(LibcoreAarPath)' == ''">/home/danial/Programming/Projects/Android/DuckyVPN/libcore/libcore.aar</LibcoreAarPath>
   </PropertyGroup>
   <ItemGroup>
     <!-- Reference the compiled AAR from DuckyVPN -->
-    <AndroidLibrary Include="/home/danial/Programming/Projects/Android/DuckyVPN/libcore/libcore.aar">
+    <AndroidLibrary Include="$(LibcoreAarPath)">
       <Bind>true</Bind>
     </AndroidLibrary>
   </ItemGroup>
+  <Target Name="ValidateLibcoreAar" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="!Exists('$(LibcoreAarPath)')" Text="Libcore AAR not found. Set LibcoreAarPath to the absolute path of libcore.aar." />
+  </Target>
 </Project>

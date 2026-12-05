@@ -5,6 +5,7 @@ using Android.App;
 using Android.Content;
 using Android.Net;
 using Android.OS;
+using Android.Util;
 using Libcore;
 
 namespace Moz_Avalonia.Android;
@@ -13,7 +14,12 @@ namespace Moz_Avalonia.Android;
 public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
 {
     private static MozVpnService? _instance;
+    private static Task _coreWork = Task.CompletedTask;
+    private string? _sessionId;
     private const string ChannelId = "mozvpn_service_channel";
+    private const string LogTag = "MozVpnTun";
+    private const string TunAddress = "172.19.0.1";
+    private const string TunDnsAddress = "172.19.0.2";
     private const int NotificationId = 1001;
 
     private ParcelFileDescriptor? _tunInterface;
@@ -27,22 +33,16 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
 
     public override StartCommandResult OnStartCommand(Intent? intent, StartCommandFlags flags, int startId)
     {
-        string? action = intent?.Action;
-        if (action == "STOP_VPN")
+        var sessionId = intent?.GetStringExtra("SESSION_ID");
+        var socksPort = intent?.GetIntExtra("SOCKS_PORT", 0) ?? 0;
+        if (sessionId is null || socksPort is < 1 or > 65535 || !AndroidVpnServiceManager.IsRequested(sessionId))
         {
-            StopVpn();
+            StopSelf(startId);
             return StartCommandResult.NotSticky;
         }
 
-        int socksPort = intent?.GetIntExtra("SOCKS_PORT", 64900) ?? 64900;
-        string? profileName = intent?.GetStringExtra("PROFILE_NAME");
-        if (profileName != null)
-        {
-            var prefs = GetSharedPreferences("vpn_prefs", FileCreationMode.Private);
-            prefs?.Edit().PutBoolean("is_running", true).PutString("active_profile", profileName).Commit();
-        }
-
-        // 1. Instantly start foreground status notification to satisfy OS startup check
+        _sessionId = sessionId;
+        // Android requires the foreground notification before any blocking startup work.
         CreateNotificationChannel();
         var notification = BuildNotification();
         if (Build.VERSION.SdkInt >= (BuildVersionCodes)34)
@@ -54,11 +54,14 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
             StartForeground(NotificationId, notification);
         }
 
-        // 2. Offload blocking Libcore/sing-box startup to background thread to prevent ANR ("not responding")
-        Task.Run(() => StartVpn(socksPort));
-
-        return StartCommandResult.Sticky;
+        QueueCoreWork(() => StartVpn(sessionId, socksPort, startId));
+        return StartCommandResult.NotSticky;
     }
+
+    // Calls come from the service lifecycle on Android's main thread. Keep native
+    // startup and teardown ordered across service instances without blocking that thread.
+    private static void QueueCoreWork(Action operation) =>
+        _coreWork = _coreWork.ContinueWith(_ => operation(), TaskScheduler.Default);
 
     private void CreateNotificationChannel()
     {
@@ -77,12 +80,15 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
         }
     }
 
-    private Notification BuildNotification(string status = "Device traffic is tunneled through MozVPN.")
+    // Set by the app before the tunnel starts and on every state change of the connection that owns it.
+    private static string _status = "Disconnected";
+
+    private Notification BuildNotification()
     {
         var builder = new Notification.Builder(this, ChannelId)
-            .SetContentTitle("MozVPN Tunnel Active")
-            .SetContentText(status)
-            .SetSmallIcon(Resource.Drawable.icon)
+            .SetContentTitle("MozVPN")
+            .SetContentText(Volatile.Read(ref _status))
+            .SetSmallIcon(Resource.Drawable.ic_stat_moz)
             .SetOngoing(true)
             .SetCategory(Notification.CategoryService);
 
@@ -93,12 +99,17 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
         return builder.Build();
     }
 
-    private void StartVpn(int socksPort)
+    private void StartVpn(string sessionId, int socksPort, int startId)
     {
+        if (!AndroidVpnServiceManager.IsRequested(sessionId)) return;
+        CloseTunnel();
         try
         {
-            var cachePath = CacheDir!.AbsolutePath + "/";
-            var filesPath = FilesDir!.AbsolutePath + "/";
+            // Use a dedicated cache namespace on upgrade, independent of saved
+            // profiles and legacy Libcore files that may have survived an update.
+            var runtimePath = Path.Combine(CacheDir!.AbsolutePath, "tun-v1");
+            var cachePath = Directory.CreateDirectory(Path.Combine(runtimePath, "cache")).FullName + "/";
+            var filesPath = Directory.CreateDirectory(Path.Combine(runtimePath, "assets")).FullName + "/";
             
             // Initialize Libcore
             Libcore.Libcore.InitCore(
@@ -113,11 +124,24 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
                 new DummyLocalDNSTransport()
             );
 
-            // sing-box config JSON
+            // The Moz server's built-in SOCKS exit supports TCP CONNECT. Intercept
+            // Android's DNS queries and resolve them over HTTPS through that exit.
             string configJson = $$"""
             {
               "log": {
                 "level": "info"
+              },
+              "dns": {
+                "servers": [
+                  {
+                    "type": "https",
+                    "tag": "tunnel-dns",
+                    "server": "8.8.8.8",
+                    "tls": { "server_name": "dns.google" },
+                    "detour": "proxy"
+                  }
+                ],
+                "final": "tunnel-dns"
               },
               "inbounds": [
                 {
@@ -126,7 +150,7 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
                   "stack": "gvisor",
                   "auto_route": true,
                   "strict_route": true,
-                  "inet4_address": "172.19.0.1/30"
+                  "address": ["{{TunAddress}}/30"]
                 }
               ],
               "outbounds": [
@@ -140,31 +164,36 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
               "route": {
                 "rules": [
                   {
-                    "outbound": "proxy"
+                    "inbound": "tun-in",
+                    "port": 53,
+                    "action": "hijack-dns"
                   }
-                ]
+                ],
+                "final": "proxy"
               }
             }
             """;
 
             _singBoxInstance = Libcore.Libcore.NewSingBoxInstance(configJson, new DummyLocalDNSTransport());
             _singBoxInstance.Start();
+            if (!AndroidVpnServiceManager.IsRequested(sessionId))
+            {
+                CloseTunnel();
+                return;
+            }
+            Log.Info(LogTag, $"sing-box started with tunneled DNS on SOCKS port {socksPort}.");
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            StopSelf();
+            Log.Error(LogTag, $"Could not start sing-box TUN: {ex}");
+            CloseTunnel();
+            AndroidVpnServiceManager.ForgetSession(sessionId);
+            StopSelf(startId);
         }
     }
 
-    private void StopVpn()
+    private void CloseTunnel()
     {
-        try
-        {
-            var prefs = GetSharedPreferences("vpn_prefs", FileCreationMode.Private);
-            prefs?.Edit().PutBoolean("is_running", false).PutString("active_profile", null).Commit();
-        }
-        catch {}
-
         try
         {
             _singBoxInstance?.Close();
@@ -178,27 +207,50 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
         }
         catch {}
         _tunInterface = null;
-
-        StopForeground(true);
-        StopSelf();
     }
 
     public override void OnDestroy()
     {
         _instance = null;
-        StopVpn();
+        AndroidVpnServiceManager.ForgetSession(_sessionId);
+        StopForeground(StopForegroundFlags.Remove);
+        QueueCoreWork(CloseTunnel);
         base.OnDestroy();
+    }
+
+    /// <summary>
+    /// Tears the tunnel down from inside the service. Context.StopService alone is not enough: Android keeps a
+    /// VpnService bound while its TUN is established, so OnDestroy never runs and the dead TUN keeps capturing
+    /// all traffic (no internet after "disconnect"). Closing the TUN releases that binding.
+    /// </summary>
+    /// <returns>False when no service instance is running in this process.</returns>
+    public static bool RequestStop()
+    {
+        var service = _instance;
+        if (service is null) return false;
+        new Handler(Looper.MainLooper!).Post(service.StopTunnel);
+        return true;
+    }
+
+    private void StopTunnel()
+    {
+        AndroidVpnServiceManager.ForgetSession(_sessionId);
+        QueueCoreWork(CloseTunnel);
+        StopForeground(StopForegroundFlags.Remove);
+        StopSelf();
+        Log.Info(LogTag, "Tunnel stop requested; closing TUN.");
     }
 
     public static void UpdateNotificationStatus(string status)
     {
-        _instance?.UpdateNotificationText(status);
+        Volatile.Write(ref _status, status);
+        _instance?.RefreshNotification();
     }
 
-    private void UpdateNotificationText(string status)
+    private void RefreshNotification()
     {
         var manager = (NotificationManager)GetSystemService(NotificationService)!;
-        manager.Notify(NotificationId, BuildNotification(status));
+        manager.Notify(NotificationId, BuildNotification());
     }
 
     // --- IBoxPlatformInterface implementation ---
@@ -214,15 +266,16 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
     {
         var builder = new Builder(this);
         builder.SetSession("MozVPN");
-        builder.AddAddress("172.19.0.1", 30);
+        builder.AddAddress(TunAddress, 30);
         builder.AddRoute("0.0.0.0", 0);
-        builder.AddDnsServer("8.8.8.8");
+        builder.AddDnsServer(TunDnsAddress);
 
         // Prevent loopback routing of this app's own sockets
-        builder.AddDisallowedApplication(PackageName);
+        builder.AddDisallowedApplication(PackageName!);
 
-        _tunInterface = builder.Establish();
-        return _tunInterface != null ? _tunInterface.Fd : -1;
+        _tunInterface = builder.Establish()
+            ?? throw new InvalidOperationException("Android did not establish the TUN interface.");
+        return _tunInterface.Fd;
     }
 
     public string PackageNameByUid(int uid) => "android";
