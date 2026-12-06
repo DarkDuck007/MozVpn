@@ -17,6 +17,13 @@ namespace MozUtil
    {
       public static ArrayPool<byte> BufferByteArrayPool { get; } = ArrayPool<byte>.Create(4096, 512);
 
+      /// <summary>
+      /// LiteNet sender-side congestion control (ACK-based RTO, RACK loss detection, BBR-style pacing) for data
+      /// this client sends. Local only and wire compatible with every server version. MOZ_SENDER_CC=false disables it.
+      /// </summary>
+      public static bool SenderCongestionControl { get; set; } =
+         !string.Equals(Environment.GetEnvironmentVariable("MOZ_SENDER_CC"), "false", StringComparison.OrdinalIgnoreCase);
+
       public static byte[] SerializePunchInfo(STUNQueryResult stunResult, int HolePunchTimeout)
       {
          using (MemoryStream SendDataMemS = new MemoryStream())

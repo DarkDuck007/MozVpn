@@ -562,6 +562,7 @@ namespace MozUtil.Clients
                     SimulationMinLatency = 200,
                     SimulationMaxLatency = 300,
                     EnableStatistics = true,
+                    SenderCongestionControl = MozStatic.SenderCongestionControl,
                     DisconnectTimeout = DisconnectTimeout,
                     PingInterval = 3000,
                     MaxConnectAttempts = MaxConnectionRetries //Change later
@@ -784,6 +785,7 @@ namespace MozUtil.Clients
                     SimulationMinLatency = 200,
                     SimulationMaxLatency = 300,
                     EnableStatistics = true,
+                    SenderCongestionControl = MozStatic.SenderCongestionControl,
                     DisconnectTimeout = 20000,
                     PingInterval = 5000,
                     MaxConnectAttempts = MaxConnectionRetries

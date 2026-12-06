@@ -15,6 +15,13 @@ public static class StaticServers
    public static bool UseInternalSocks5Proxy =
       Convert.ToBoolean(Environment.GetEnvironmentVariable("UseInternalSocks5Proxy") ?? "true");
 
+   /// <summary>
+   /// LiteNet sender-side congestion control (ACK-based RTO, RACK, BBR-style pacing). Server-local and wire
+   /// compatible with every client; set MOZ_SENDER_CC=false to fall back to stock LiteNet resend behavior.
+   /// </summary>
+   public static bool SenderCongestionControl =
+      Convert.ToBoolean(Environment.GetEnvironmentVariable("MOZ_SENDER_CC") ?? "true");
+
    public static int Socks5ServerPort => _socks5ServerPort;
    public static int DestServerPort => Socks5ServerPort;
    public static int MTServerPort => _mtProtoServerPort;

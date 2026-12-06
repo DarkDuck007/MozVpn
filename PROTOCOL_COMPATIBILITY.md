@@ -81,3 +81,27 @@ bandwidth that increases with every proxied request.
 
 Do not change `NetConstants.DefaultWindowSize` independently on either endpoint. A future window-size change requires
 negotiation before LiteNetLib creates its reliable channels, or a separate transport protocol version/port.
+
+## Sender-side congestion control (wire compatible)
+
+Stock LiteNetLib has no congestion control: every reliable channel puts its whole 2048-packet window on the wire at
+once, and resends anything unacknowledged after `25 ms + 2.1 x ping RTT`, where the RTT comes only from pings. Through
+any bottleneck queue or policer the queueing delay exceeds that resend delay, so the same data is sent several times
+(measured 3-14x wire/payload, up to 29x when a download is aborted mid-transfer), goodput collapses, and aborted streams
+keep draining their committed windows (the "backtail").
+
+The fork's `CongestionController` (`NetManager.SenderCongestionControl`) fixes this on the sending side only. It never
+changes packets, ACKs or window sizes, so either endpoint can enable it independently and it works against every
+existing peer:
+
+- resend timer from ACK round-trip samples (Karn's rule, RFC 6298, never below 1.5x the latest sample);
+- RACK-style loss detection: a packet is resent as soon as a packet sent after it was acknowledged;
+- a per-peer congestion window and pacing from a BBR-style bandwidth x min-RTT model (random loss does not throttle it),
+  with retransmissions paced too and resends serviced before new data;
+- a loss bound for policers/shallow queues: when an epoch loses more than 10% (RACK losses only), pacing is capped at
+  the delivered rate, held for 1 s, then probed upward.
+
+The server enables it by default (`MOZ_SENDER_CC=false` in `moz.env` restores stock behavior); clients enable it through
+`MozStatic.SenderCongestionControl` (env `MOZ_SENDER_CC=false` to disable). Downloads only need the server; uploads
+need the client. `MOZ_CC_DEBUG=1` on the server logs each peer's controller state every 500 ms while data flows.
+With it, channel count (32/64) no longer affects overhead, because the window is per peer rather than per channel.

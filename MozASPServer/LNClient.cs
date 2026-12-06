@@ -50,6 +50,12 @@ namespace DirtySocksASP
       long _idleTransportBytesSent;
       int _idleTransportGuardRunning;
       long _lastStreamClosedTicks;
+      // Connection IDs closed recently. Clients allocate IDs incrementally (wrapping at 65535), so data that
+      // arrives for one of these is a late packet of the closed stream (client closes travel on channel 0 and
+      // can overtake data on the stream channel), not a new stream: opening a backend connection for it would
+      // feed mid-stream bytes to the SOCKS server and leak a connection.
+      readonly ConcurrentDictionary<ushort, long> _recentlyClosedIds = new ConcurrentDictionary<ushort, long>();
+      static readonly long RecentlyClosedWindowTicks = TimeSpan.FromSeconds(30).Ticks;
       // After a stream closes, LiteNet may still be draining its reliable window (up to thousands of packets).
       // That traffic is legitimate and must not trip the idle-flood guard.
       static readonly TimeSpan IdleGuardDrainGrace = TimeSpan.FromSeconds(15);
@@ -141,6 +147,7 @@ namespace DirtySocksASP
             UnsyncedEvents = true,
             DisconnectTimeout = 20000,
             PingInterval = 5000,
+            SenderCongestionControl = StaticServers.SenderCongestionControl,
          };
          _Server.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, 0);
          _lastTransportBytesSent = _Server.Statistics.BytesSent;
@@ -165,6 +172,27 @@ namespace DirtySocksASP
          });
 
          return (SrvLocalPort, connKeyBytes);
+      }
+
+      System.Threading.Timer? _ccDebugTimer;
+      long _ccDebugLastBytes;
+      /// <summary>MOZ_CC_DEBUG=1: log each peer's congestion-control state every 500 ms while data flows.</summary>
+      void StartCongestionDebugLog()
+      {
+         if (Environment.GetEnvironmentVariable("MOZ_CC_DEBUG") != "1" || _Server == null)
+            return;
+         _ccDebugTimer = new System.Threading.Timer(_ =>
+         {
+            var srv = _Server;
+            if (srv == null || !srv.IsRunning) { _ccDebugTimer?.Dispose(); return; }
+            long bytes = srv.Statistics.BytesSent;
+            long delta = bytes - _ccDebugLastBytes;
+            _ccDebugLastBytes = bytes;
+            if (delta < 64 * 1024) return;
+            foreach (var p in srv.ConnectedPeerList)
+               Logger.Log($"[CC] peer {p.Id} sent={delta * 2 / 1024}KB/s state={p.CongestionState} cwnd={p.CongestionWindow:F0} inflight={p.CongestionInFlight} " +
+                          $"bw={p.CongestionBandwidthMbit:F1}Mbit minrtt={p.CongestionMinRtt:F1} srtt={p.SmoothedAckRtt:F1} rtx={p.CongestionRetransmits} fast={p.CongestionFastRetransmits} mtu={p.Mtu}");
+         }, null, 500, 500);
       }
 
       private void IdleTransportGuardTimer_Elapsed(object? sender, ElapsedEventArgs e)
@@ -517,8 +545,10 @@ namespace DirtySocksASP
                   UnsyncedEvents = true,
                   DisconnectTimeout = 20000,
                   PingInterval = 5000,
+                  SenderCongestionControl = StaticServers.SenderCongestionControl,
                };
                _Server.Start(ListenPort);
+               StartCongestionDebugLog();
                _lastTransportBytesSent = _Server.Statistics.BytesSent;
                IdleTransportGuardTimer.Start();
 
@@ -893,6 +923,8 @@ namespace DirtySocksASP
                }
                else if (RecData.Length == 4)
                {
+                  // Also covers a close that overtakes the stream's first data packet.
+                  _recentlyClosedIds[ConIDToRemove] = DateTime.UtcNow.Ticks;
                   if (connections.ContainsKey(ConIDToRemove))
                   {
                      connections[ConIDToRemove].Close();
@@ -993,6 +1025,13 @@ namespace DirtySocksASP
                    return;
                 }
 
+                if (_recentlyClosedIds.TryGetValue(ConnectionID, out long closedAt))
+                {
+                   if (DateTime.UtcNow.Ticks - closedAt < RecentlyClosedWindowTicks)
+                      return; // late data of a closed stream
+                   _recentlyClosedIds.TryRemove(ConnectionID, out _);
+                }
+
                 //IPEndPoint DestinationIPEndPoint = new IPEndPoint(IPAddress.Loopback)
                 long StopwatchTicks = Stopwatch.GetTimestamp();
                 //if (ConnectionID == ushort.MaxValue)
@@ -1049,7 +1088,15 @@ namespace DirtySocksASP
 
       private void Con_ConnectionClosed(object? sender, ushort e)
       {
-         Interlocked.Exchange(ref _lastStreamClosedTicks, DateTime.UtcNow.Ticks);
+         long closedTicks = DateTime.UtcNow.Ticks;
+         Interlocked.Exchange(ref _lastStreamClosedTicks, closedTicks);
+         _recentlyClosedIds[e] = closedTicks;
+         if (_recentlyClosedIds.Count > 4096)
+         {
+            foreach (var kv in _recentlyClosedIds)
+               if (closedTicks - kv.Value >= RecentlyClosedWindowTicks)
+                  _recentlyClosedIds.TryRemove(kv.Key, out _);
+         }
          try
          {
             if (connections.ContainsKey(e))
