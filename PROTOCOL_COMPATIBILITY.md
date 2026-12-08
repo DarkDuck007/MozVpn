@@ -105,3 +105,41 @@ The server enables it by default (`MOZ_SENDER_CC=false` in `moz.env` restores st
 `MozStatic.SenderCongestionControl` (env `MOZ_SENDER_CC=false` to disable). Downloads only need the server; uploads
 need the client. `MOZ_CC_DEBUG=1` on the server logs each peer's controller state every 500 ms while data flows.
 With it, channel count (32/64) no longer affects overhead, because the window is per peer rather than per channel.
+
+## MZRoam route confirmation (`MZRoamRouteConfirmation`, bit 4)
+
+MZRoam carried the same LiteNet traffic as a direct session yet ran at about 60% of its speed between two VPSes and
+collapsed on networks where some ports are filtered or slow to open. There were two causes:
+
+- **Relay CPU.** Both relays used async receive/send loops with a few allocations per packet. The server spent about 3x
+  the CPU per byte of a direct LiteNet session (oracle: 23 s vs 8 s for 300 MB), which saturated the box. Once the relay
+  fell behind, its loopback socket dropped packets and the congestion controller read the drops as path loss. Relays now
+  run blocking `ReceiveFrom`/`SendTo` calls on dedicated threads, frame packets in place behind a constant 5-byte
+  header, and cache `SocketAddress`es (about 1.4x a direct session's CPU, at the same speed). Keep the relay sockets
+  free of async calls: on Unix one async operation leaves the socket non-blocking, and its sync calls are then emulated.
+- **Route churn.** The client hopped to another port every 32 packets and at every bucket change. The server moved
+  downstream to whichever endpoint sent last, and a port that does not work from the client's network
+  (filtered, or slow to open) silently took every 10th upstream packet. With half the ports dropped, an old client
+  got 1.6 MB/s where a new one gets 43 MB/s.
+
+Ports now switch make-before-break in both directions, using three 9-byte route control packets (`type ^ mask`,
+`sessionId ^ mask`, `probeId`):
+
+1. At a bucket change the client keeps its data on the proven port and sends `Open` (0x56) to the new port every 50 ms.
+2. The server answers any packet from a route that is not its current one, `Open` included, with `Probe` (0x54)
+   through that route. It sends at most one probe per 100 ms per candidate route.
+3. The client answers a probe from its pending or current port with `Confirm` (0x55) through that port and moves its data
+   there. The server moves its downstream when the confirm (matching `probeId`) arrives.
+4. If a pending port gets no probe within 1 s, the client tries the next port of the bucket. Its data stays on the proven port.
+
+Compatibility:
+
+- The client advertises the bit only in the roam Hello (`MZRoamProtocol.ClientHelloCapabilities`). For clients without
+  it, the server keeps its downstream on the current route until that route has been silent for 1 s (the client roamed
+  away). NAT mappings outlive that, so the old route still delivers in the meantime.
+- Old servers ignore `Open`/`Confirm` and never probe. The client sends `Open` on its handshake port and treats a
+  probe as proof that the server confirms routes. Without one, it commits a pending port after 1 s, and the old server
+  follows the data as before.
+- A retired window port stays open, for up to 30 s, while a session still routes its downstream through it.
+
+`MOZ_ROAM_DEBUG=1` (server and client) logs each route switch and its reason.

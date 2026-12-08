@@ -105,6 +105,7 @@ namespace MozUtil
         public string StunServerAddress => _StunServerAddress;
         public string NatType => stunResult.NATType.ToString();
         public STUNQueryResult StunResult => stunResult;
+        public IPAddress? ConnectedRemoteIp { get; private set; }
         private int _MtProtoPort;
 
         public int MtProtoPort
@@ -136,6 +137,7 @@ namespace MozUtil
                 if (!ReferenceEquals(_roamRelay, null)) _roamRelay?.Dispose();
                 if (!ReferenceEquals(stunClient, null)) stunClient?.Dispose();
                 if (!ReferenceEquals(WebReq, null)) WebReq.Abort();
+                ConnectedRemoteIp = null;
 
                 //StatusUpdated = null;
             }
@@ -271,6 +273,11 @@ namespace MozUtil
                         return false;
                     }
 
+                    if (relay.ServerIp != null && !IPAddress.IsLoopback(relay.ServerIp))
+                    {
+                        ConnectedRemoteIp = relay.ServerIp;
+                    }
+
                     stunResult = new STUNQueryResult
                     {
                         LocalEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
@@ -399,6 +406,10 @@ namespace MozUtil
                 Logger.WriteLineWithColor("Disposed old udp client.", ConsoleColor.Yellow);
                 IPEndPoint LocalEP = stunResult.LocalEndPoint;
                 IPEndPoint ServerEP = new IPEndPoint(udpInfo.ipAddress, udpInfo.Port);
+                if (udpInfo.ipAddress != null && !IPAddress.IsLoopback(udpInfo.ipAddress))
+                {
+                    ConnectedRemoteIp = udpInfo.ipAddress;
+                }
                 if (!ReferenceEquals(stunClient, null)) stunClient.Dispose();
                 if (udpInfo.udpMode == TransportMode.Normal)
                 {

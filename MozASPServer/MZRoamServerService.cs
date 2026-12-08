@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -34,6 +33,9 @@ namespace DirtySocksASP
         private readonly CancellationTokenSource _cts = new();
         private Task? _maintenanceTask;
         private int _disposed;
+
+        /// <summary>A retired window port stays open at most this long for sessions still routed through it.</summary>
+        private static readonly long ListenerDrainGraceTicks = TimeSpan.FromSeconds(30).Ticks;
 
         public MZRoamServerService(
             string seed,
@@ -124,7 +126,8 @@ namespace DirtySocksASP
 
         private void ReconcileWindow()
         {
-            long currentBucket = MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds);
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long currentBucket = MZRoamProtocol.GetBucketIndex(nowTicks, _intervalSeconds);
             int halfBefore = (_windowSize - 1) / 2;
             int halfAfter = _windowSize - 1 - halfBefore;
 
@@ -163,7 +166,9 @@ namespace DirtySocksASP
                     }
                 }
 
-                // 2. Remove expired buckets
+                // 2. Expire old buckets. A port that leaves the window is not closed while a session still sends its
+                //    downstream through it: that session's client NAT mapping is bound to this port, and closing it
+                //    before the session confirms a newer route would black-hole the download.
                 long[] expired = _activeBuckets.Keys.Where(b => !desiredBuckets.Contains(b)).ToArray();
                 foreach (long bucket in expired)
                 {
@@ -172,17 +177,25 @@ namespace DirtySocksASP
                         foreach (int port in ports)
                         {
                             if (_listenersByPort.TryGetValue(port, out var listener))
-                            {
-                                if (listener.DecrementRef() <= 0)
-                                {
-                                    if (_listenersByPort.TryRemove(port, out var removed))
-                                    {
-                                        removed.Dispose();
-                                    }
-                                }
-                            }
+                                listener.DecrementRef(nowTicks);
                         }
                     }
+                }
+
+                // 3. Close retired ports once no session routes through them, or after the drain grace period.
+                foreach (var kvp in _listenersByPort)
+                {
+                    WindowPortListener listener = kvp.Value;
+                    long retiredTicks = listener.RetiredSinceTicks;
+                    if (retiredTicks == 0)
+                        continue;
+
+                    bool drainExpired = nowTicks - retiredTicks > ListenerDrainGraceTicks;
+                    if (!drainExpired && _sessionsById.Values.Any(s => s.IsRoutedThrough(listener)))
+                        continue;
+
+                    if (_listenersByPort.TryRemove(kvp.Key, out var removed))
+                        removed.Dispose();
                 }
             }
         }
@@ -196,7 +209,7 @@ namespace DirtySocksASP
                 // MZRoamProtocol.ConfigureRelaySocket); it also stops the server echoing an old client's jumbo probe.
                 MZRoamProtocol.ConfigureRelaySocket(socket, internetFacing: true);
                 socket.Bind(new IPEndPoint(IPAddress.Any, port));
-                return new WindowPortListener(port, socket, HandleIncomingWindowPacketAsync);
+                return new WindowPortListener(port, socket, HandleIncomingWindowPacket);
             }
             catch (SocketException ex)
             {
@@ -213,7 +226,7 @@ namespace DirtySocksASP
             foreach (var kvp in _sessionsById)
             {
                 var session = kvp.Value;
-                if (session.LNClient.IsDisposed || (nowTicks - Interlocked.Read(ref session.LastActivityTicks)) > maxIdleTicks)
+                if (session.LNClient.IsDisposed || (nowTicks - Volatile.Read(ref session.LastActivityTicks)) > maxIdleTicks)
                 {
                     RemoveSession(session);
                 }
@@ -227,19 +240,27 @@ namespace DirtySocksASP
             session.Dispose();
         }
 
-        private async Task HandleIncomingWindowPacketAsync(WindowPortListener listener, ReadOnlyMemory<byte> packet, EndPoint remoteEndPoint)
+        /// <summary>Runs on the listener's receive thread; <paramref name="from"/> is reused, so copy it before keeping it.</summary>
+        private void HandleIncomingWindowPacket(WindowPortListener listener, ReadOnlySpan<byte> packet, SocketAddress from)
         {
-            if (MZRoamProtocol.TryParseDataPacket(
-                packet.Span,
-                _typeMask,
-                _sessionMask,
-                out uint sessionId,
-                out byte[] rawLiteNet))
+            if (MZRoamProtocol.TryReadDataHeader(packet, _typeMask, _sessionMask, out uint sessionId))
             {
                 if (_sessionsById.TryGetValue(sessionId, out var session) && !session.LNClient.IsDisposed)
                 {
-                    session.UpdateClientRoute(remoteEndPoint, listener);
-                    await session.ForwardToLNClientAsync(rawLiteNet).ConfigureAwait(false);
+                    session.OnClientPacket(listener, from);
+                    session.ForwardToLNClient(packet.Slice(MZRoamProtocol.DataHeaderLength));
+                }
+                return;
+            }
+
+            if (MZRoamProtocol.TryReadRouteControl(packet, _typeMask, _sessionMask, out RouteControlKind kind, out uint controlSessionId, out uint probeId))
+            {
+                if (_sessionsById.TryGetValue(controlSessionId, out var session) && !session.LNClient.IsDisposed)
+                {
+                    if (kind == RouteControlKind.Confirm)
+                        session.OnRouteConfirm(listener, from, probeId);
+                    else if (kind == RouteControlKind.Open)
+                        session.OnRouteOpen(listener, from);
                 }
                 return;
             }
@@ -248,7 +269,7 @@ namespace DirtySocksASP
             int maxSkew = Math.Max(2, (_windowSize + 1) / 2);
 
             if (MZRoamProtocol.TryParseAndVerifyHello(
-                packet.Span,
+                packet,
                 _typeMask,
                 _hmacKey,
                 currentBucket,
@@ -264,11 +285,11 @@ namespace DirtySocksASP
                     return;
                 }
 
-                MZRoamSession? session = GetOrCreateSession(clientNonce, protoVer, minVer, caps, remoteEndPoint, listener);
+                MZRoamSession? session = GetOrCreateSession(clientNonce, protoVer, minVer, caps, from, listener);
                 if (session == null)
                     return;
 
-                session.UpdateClientRoute(remoteEndPoint, listener);
+                session.OnClientPacket(listener, from);
 
                 byte[] ackPacket = MZRoamProtocol.BuildHelloAckPacket(
                     _typeMask,
@@ -280,7 +301,7 @@ namespace DirtySocksASP
 
                 try
                 {
-                    await listener.Socket.SendToAsync(ackPacket, SocketFlags.None, remoteEndPoint).ConfigureAwait(false);
+                    listener.Socket.SendTo(ackPacket, SocketFlags.None, from);
                 }
                 catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                 {
@@ -293,7 +314,7 @@ namespace DirtySocksASP
             ushort protoVer,
             ushort minVer,
             MozProtocolCapabilities caps,
-            EndPoint clientEndPoint,
+            SocketAddress clientAddress,
             WindowPortListener listener)
         {
             if (_sessionsByNonce.TryGetValue(clientNonce, out var existing) && !existing.LNClient.IsDisposed)
@@ -313,6 +334,7 @@ namespace DirtySocksASP
 
                 var lnClient = new LNClient(protoVer, minVer, caps);
                 var (lnPort, connKeyBytes) = lnClient.StartRoamSession();
+                bool confirmsRoutes = (caps & MozProtocolCapabilities.MZRoamRouteConfirmation) != 0;
 
                 var session = new MZRoamSession(
                     sessionId,
@@ -320,10 +342,11 @@ namespace DirtySocksASP
                     lnClient,
                     new IPEndPoint(IPAddress.Loopback, lnPort),
                     connKeyBytes,
-                    clientEndPoint,
+                    clientAddress,
                     listener,
                     _typeMask,
                     _sessionMask,
+                    confirmsRoutes,
                     GetFallbackListener);
 
                 lnClient.Disposed += (_, _) => RemoveSession(session);
@@ -332,16 +355,25 @@ namespace DirtySocksASP
                 _sessionsByNonce[clientNonce] = session;
                 session.Start();
 
-                Logger.Log($"[MZRoam] Created session 0x{sessionId:X8} for {clientEndPoint} -> LNClient 127.0.0.1:{lnPort}.");
+                Logger.Log($"[MZRoam] Created session 0x{sessionId:X8} for {ToEndPoint(clientAddress)} -> LNClient 127.0.0.1:{lnPort} (route confirmation: {(confirmsRoutes ? "yes" : "legacy")}).");
                 return session;
             }
+        }
+
+        private static EndPoint ToEndPoint(SocketAddress address) => new IPEndPoint(IPAddress.Any, 0).Create(address);
+
+        private static SocketAddress CloneAddress(SocketAddress address)
+        {
+            var copy = new SocketAddress(address.Family, address.Size);
+            address.Buffer.Span.Slice(0, address.Size).CopyTo(copy.Buffer.Span);
+            return copy;
         }
 
         private WindowPortListener? GetFallbackListener()
         {
             foreach (var kvp in _listenersByPort)
             {
-                if (!kvp.Value.IsDisposed)
+                if (!kvp.Value.IsDisposed && kvp.Value.RetiredSinceTicks == 0)
                     return kvp.Value;
             }
             return null;
@@ -380,71 +412,103 @@ namespace DirtySocksASP
             _cts.Dispose();
         }
 
+        /// <summary>
+        /// Relay threads use blocking socket calls on dedicated threads rather than async loops: every LiteNet packet
+        /// crosses the relay, and the async receive/send pair (plus per-packet allocations) tripled the server's CPU
+        /// per byte compared with a direct LiteNet session, capping MZRoam throughput on small VPSes.
+        /// A receive timeout lets the threads notice disposal.
+        /// </summary>
+        private static Thread StartRelayThread(string name, Action loop)
+        {
+            var thread = new Thread(() =>
+            {
+                try { loop(); }
+                catch (Exception ex) { Logger.LogException(ex); }
+            }, RelayThreadStackSize)
+            {
+                IsBackground = true,
+                Name = name
+            };
+            thread.Start();
+            return thread;
+        }
+
+        private const int RelayThreadStackSize = 256 * 1024;
+        private const int RelayReceiveTimeoutMs = 1000;
+        private const int RelayBufferSize = 65536;
+
         internal sealed class WindowPortListener : IDisposable
         {
-            private readonly Func<WindowPortListener, ReadOnlyMemory<byte>, EndPoint, Task> _onPacket;
-            private readonly CancellationTokenSource _cts = new();
+            internal delegate void PacketHandler(WindowPortListener listener, ReadOnlySpan<byte> packet, SocketAddress from);
+
+            private readonly PacketHandler _onPacket;
             private int _refCount = 1;
+            private long _retiredSinceTicks;
             private int _disposed;
 
-            public WindowPortListener(
-                int port,
-                Socket socket,
-                Func<WindowPortListener, ReadOnlyMemory<byte>, EndPoint, Task> onPacket)
+            public WindowPortListener(int port, Socket socket, PacketHandler onPacket)
             {
                 Port = port;
                 Socket = socket;
                 _onPacket = onPacket;
+                socket.ReceiveTimeout = RelayReceiveTimeoutMs;
             }
 
             public int Port { get; }
             public Socket Socket { get; }
             public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+            /// <summary>Non-zero once the port has left the bucket window; it is then only kept to drain sessions.</summary>
+            public long RetiredSinceTicks => Volatile.Read(ref _retiredSinceTicks);
 
-            public int IncrementRef() => Interlocked.Increment(ref _refCount);
-            public int DecrementRef() => Interlocked.Decrement(ref _refCount);
+            public void IncrementRef()
+            {
+                if (Interlocked.Increment(ref _refCount) > 0)
+                    Volatile.Write(ref _retiredSinceTicks, 0);
+            }
+
+            public void DecrementRef(long nowTicks)
+            {
+                if (Interlocked.Decrement(ref _refCount) <= 0)
+                    Volatile.Write(ref _retiredSinceTicks, nowTicks);
+            }
 
             public void Start()
             {
-                _ = Task.Run(() => ReceiveLoopAsync(_cts.Token));
+                StartRelayThread($"MZRoam window :{Port}", ReceiveLoop);
             }
 
-            private async Task ReceiveLoopAsync(CancellationToken ct)
+            private void ReceiveLoop()
             {
-                byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
-                EndPoint anyRemote = new IPEndPoint(IPAddress.Any, 0);
-                try
+                byte[] buffer = new byte[RelayBufferSize];
+                var from = new SocketAddress(AddressFamily.InterNetwork);
+                while (!IsDisposed)
                 {
-                    while (!ct.IsCancellationRequested && !IsDisposed)
+                    int received;
+                    try
                     {
-                        SocketReceiveFromResult res;
-                        try
-                        {
-                            res = await Socket.ReceiveFromAsync(buffer, SocketFlags.None, anyRemote, ct).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            break;
-                        }
-                        catch (ObjectDisposedException)
-                        {
-                            break;
-                        }
-                        catch (SocketException)
-                        {
-                            if (IsDisposed) break;
-                            continue;
-                        }
-
-                        if (res.ReceivedBytes <= 0)
-                            continue;
-
-                        await _onPacket(this, buffer.AsMemory(0, res.ReceivedBytes), res.RemoteEndPoint).ConfigureAwait(false);
+                        received = Socket.ReceiveFrom(buffer, SocketFlags.None, from);
                     }
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(buffer);
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    catch (SocketException)
+                    {
+                        // Timeouts (disposal check) and ICMP-reported errors from earlier sends.
+                        continue;
+                    }
+
+                    if (received <= 0)
+                        continue;
+
+                    try
+                    {
+                        _onPacket(this, buffer.AsSpan(0, received), from);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogException(ex);
+                    }
                 }
             }
 
@@ -453,25 +517,60 @@ namespace DirtySocksASP
                 if (Interlocked.Exchange(ref _disposed, 1) != 0)
                     return;
 
-                try { _cts.Cancel(); } catch { }
                 try { Socket.Dispose(); } catch { }
-                _cts.Dispose();
             }
+        }
+
+        /// <summary>
+        /// Downstream path to the client: the client endpoint (its NAT mapping) together with the window port the client
+        /// sent to. They are only valid as a pair: replying from port A to the mapping learned via port B is dropped by
+        /// symmetric and port-restricted NATs.
+        /// </summary>
+        private sealed class ClientRoute
+        {
+            public ClientRoute(WindowPortListener listener, SocketAddress address, long nowTicks)
+            {
+                Listener = listener;
+                Address = address;
+                LastInboundTicks = nowTicks;
+            }
+
+            public WindowPortListener Listener { get; }
+            public SocketAddress Address { get; }
+            public long LastInboundTicks;
+            public int Packets;
+            public uint ProbeId;
+            public long LastProbeTicks;
+
+            public bool Matches(WindowPortListener listener, SocketAddress address) =>
+                ReferenceEquals(Listener, listener) && Address.Equals(address);
         }
 
         private sealed class MZRoamSession : IDisposable
         {
+            /// <summary>Re-send a probe over an unconfirmed route at most this often while the client keeps using it.</summary>
+            private static readonly long ProbeIntervalTicks = TimeSpan.FromMilliseconds(100).Ticks;
+            /// <summary>
+            /// Clients that confirm routes: if the proven route has been silent this long, move to the newest route even
+            /// unconfirmed (e.g. the client's network changed and the old mapping is gone). Far below NAT mapping lifetimes,
+            /// so the old route is still deliverable while we wait for a confirmation.
+            /// </summary>
+            private static readonly long ConfirmFallbackSilenceTicks = TimeSpan.FromSeconds(3).Ticks;
+            /// <summary>Legacy clients cannot confirm: move once the current route has gone quiet (the client roamed away).</summary>
+            private static readonly long LegacySwitchSilenceTicks = TimeSpan.FromSeconds(1).Ticks;
+            private static readonly bool DebugLog = Environment.GetEnvironmentVariable("MOZ_ROAM_DEBUG") == "1";
+
             private readonly Socket _loopbackSocket;
-            private readonly IPEndPoint _lnClientLoopbackEp;
+            private readonly SocketAddress _lnClientLoopbackAddress;
             private readonly byte _typeMask;
             private readonly uint _sessionMask;
+            private readonly bool _confirmsRoutes;
             private readonly Func<WindowPortListener?> _fallbackListener;
-            private readonly CancellationTokenSource _cts = new();
+            private readonly object _routeLock = new();
 
-            private sealed record ClientRoute(EndPoint EndPoint, WindowPortListener Listener);
-            // Endpoint and listener are swapped together: replying from port A to the NAT mapping learned via port B
-            // is dropped by symmetric and port-restricted NATs.
             private volatile ClientRoute _route;
+            private ClientRoute? _candidate;
+            private int _routeSwitches;
             public long LastActivityTicks;
             private int _disposed;
 
@@ -481,26 +580,30 @@ namespace DirtySocksASP
                 LNClient lnClient,
                 IPEndPoint lnClientLoopbackEp,
                 byte[] connectionKeyBytes,
-                EndPoint initialClientEndPoint,
+                SocketAddress initialClientAddress,
                 WindowPortListener initialListener,
                 byte typeMask,
                 uint sessionMask,
+                bool confirmsRoutes,
                 Func<WindowPortListener?> fallbackListener)
             {
                 SessionId = sessionId;
                 ClientNonce = clientNonce;
                 LNClient = lnClient;
-                _lnClientLoopbackEp = lnClientLoopbackEp;
+                _lnClientLoopbackAddress = lnClientLoopbackEp.Serialize();
                 ConnectionKeyBytes = connectionKeyBytes;
-                _route = new ClientRoute(initialClientEndPoint, initialListener);
+                long now = DateTime.UtcNow.Ticks;
+                _route = new ClientRoute(initialListener, CloneAddress(initialClientAddress), now);
                 _typeMask = typeMask;
                 _sessionMask = sessionMask;
+                _confirmsRoutes = confirmsRoutes;
                 _fallbackListener = fallbackListener;
-                LastActivityTicks = DateTime.UtcNow.Ticks;
+                LastActivityTicks = now;
 
                 _loopbackSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
                 MZRoamProtocol.ConfigureRelaySocket(_loopbackSocket, internetFacing: false);
                 _loopbackSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                _loopbackSocket.ReceiveTimeout = RelayReceiveTimeoutMs;
             }
 
             public uint SessionId { get; }
@@ -510,92 +613,177 @@ namespace DirtySocksASP
 
             public void Start()
             {
-                _ = Task.Run(() => LoopbackToClientLoopAsync(_cts.Token));
+                StartRelayThread($"MZRoam session 0x{SessionId:X8}", LoopbackToClientLoop);
             }
 
-            public void UpdateClientRoute(EndPoint clientEndPoint, WindowPortListener listener)
+            public bool IsRoutedThrough(WindowPortListener listener) => ReferenceEquals(_route.Listener, listener);
+
+            /// <summary>Any authenticated client packet: keeps the session alive and drives the route state machine.</summary>
+            public void OnClientPacket(WindowPortListener listener, SocketAddress from)
             {
+                long now = DateTime.UtcNow.Ticks;
+                Volatile.Write(ref LastActivityTicks, now);
+
                 ClientRoute current = _route;
-                if (!ReferenceEquals(current.Listener, listener) || !current.EndPoint.Equals(clientEndPoint))
-                    _route = new ClientRoute(clientEndPoint, listener);
-                Interlocked.Exchange(ref LastActivityTicks, DateTime.UtcNow.Ticks);
+                if (current.Matches(listener, from))
+                {
+                    Volatile.Write(ref current.LastInboundTicks, now);
+                    return;
+                }
+
+                lock (_routeLock)
+                {
+                    current = _route;
+                    if (current.Matches(listener, from))
+                    {
+                        current.LastInboundTicks = now;
+                        return;
+                    }
+
+                    ClientRoute? candidate = _candidate;
+                    if (candidate == null || !candidate.Matches(listener, from))
+                    {
+                        candidate = new ClientRoute(listener, CloneAddress(from), now);
+                        _candidate = candidate;
+                    }
+                    candidate.LastInboundTicks = now;
+                    candidate.Packets++;
+
+                    long currentSilence = now - Volatile.Read(ref current.LastInboundTicks);
+                    if (current.Listener.IsDisposed)
+                    {
+                        PromoteCandidate(candidate, now, "current port closed");
+                    }
+                    else if (_confirmsRoutes ? currentSilence >= ConfirmFallbackSilenceTicks
+                                             : currentSilence >= LegacySwitchSilenceTicks && candidate.Packets >= 2)
+                    {
+                        PromoteCandidate(candidate, now, _confirmsRoutes ? "unconfirmed, current route silent" : "legacy, current route silent");
+                    }
+                    else if (_confirmsRoutes && now - candidate.LastProbeTicks >= ProbeIntervalTicks)
+                    {
+                        SendProbe(candidate, now);
+                    }
+                }
             }
 
-            public async Task ForwardToLNClientAsync(byte[] rawLiteNetPacket)
+            /// <summary>
+            /// The client wants to move to this route and keeps its data on the proven one until we probe it back. An open
+            /// on the current route still gets a probe: that is how the client learns this server confirms routes.
+            /// </summary>
+            public void OnRouteOpen(WindowPortListener listener, SocketAddress from)
+            {
+                OnClientPacket(listener, from);
+                ClientRoute current = _route;
+                if (!current.Matches(listener, from))
+                    return;
+
+                long now = DateTime.UtcNow.Ticks;
+                lock (_routeLock)
+                {
+                    if (now - current.LastProbeTicks >= ProbeIntervalTicks)
+                        SendProbe(current, now);
+                }
+            }
+
+            public void OnRouteConfirm(WindowPortListener listener, SocketAddress from, uint probeId)
+            {
+                long now = DateTime.UtcNow.Ticks;
+                Volatile.Write(ref LastActivityTicks, now);
+                lock (_routeLock)
+                {
+                    ClientRoute? candidate = _candidate;
+                    if (candidate != null && probeId != 0 && candidate.ProbeId == probeId && candidate.Matches(listener, from))
+                        PromoteCandidate(candidate, now, "confirmed");
+                }
+            }
+
+            private void SendProbe(ClientRoute candidate, long now)
+            {
+                candidate.ProbeId = (uint)RandomNumberGenerator.GetInt32(1, int.MaxValue);
+                candidate.LastProbeTicks = now;
+                Span<byte> probe = stackalloc byte[MZRoamProtocol.RouteControlLength];
+                MZRoamProtocol.WriteRouteControl(probe, RouteControlKind.Probe, _typeMask, _sessionMask, SessionId, candidate.ProbeId);
+                try
+                {
+                    candidate.Listener.Socket.SendTo(probe, SocketFlags.None, candidate.Address);
+                }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+                {
+                }
+            }
+
+            private void PromoteCandidate(ClientRoute candidate, long now, string reason)
+            {
+                ClientRoute previous = _route;
+                candidate.LastInboundTicks = now;
+                _route = candidate;
+                _candidate = null;
+                int switches = ++_routeSwitches;
+                if (DebugLog)
+                    Logger.Log($"[MZRoam] Session 0x{SessionId:X8} downstream :{previous.Listener.Port} -> :{candidate.Listener.Port} {ToEndPoint(candidate.Address)} ({reason}, switch #{switches}, {candidate.Packets} pkts seen).");
+            }
+
+            public void ForwardToLNClient(ReadOnlySpan<byte> rawLiteNetPacket)
             {
                 if (Volatile.Read(ref _disposed) != 0)
                     return;
 
                 try
                 {
-                    await _loopbackSocket.SendToAsync(rawLiteNetPacket, SocketFlags.None, _lnClientLoopbackEp, _cts.Token).ConfigureAwait(false);
+                    _loopbackSocket.SendTo(rawLiteNetPacket, SocketFlags.None, _lnClientLoopbackAddress);
                 }
-                catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                 {
                 }
             }
 
-            private async Task LoopbackToClientLoopAsync(CancellationToken ct)
+            private void LoopbackToClientLoop()
             {
-                byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
-                EndPoint anyLoopback = new IPEndPoint(IPAddress.Any, 0);
-                try
+                // The data header is constant for the session: write it once and receive each LiteNet packet right after it.
+                byte[] buffer = new byte[RelayBufferSize];
+                MZRoamProtocol.WriteDataHeader(buffer, _typeMask, _sessionMask, SessionId);
+                Span<byte> payloadArea = buffer.AsSpan(MZRoamProtocol.DataHeaderLength);
+                var from = new SocketAddress(AddressFamily.InterNetwork);
+
+                while (Volatile.Read(ref _disposed) == 0)
                 {
-                    while (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+                    int received;
+                    try
                     {
-                        SocketReceiveFromResult res;
-                        try
-                        {
-                            res = await _loopbackSocket.ReceiveFromAsync(buffer, SocketFlags.None, anyLoopback, ct).ConfigureAwait(false);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            break;
-                        }
-                        catch (ObjectDisposedException)
-                        {
-                            break;
-                        }
-                        catch (SocketException)
-                        {
-                            if (Volatile.Read(ref _disposed) != 0) break;
-                            continue;
-                        }
-
-                        if (res.ReceivedBytes <= 0)
-                            continue;
-
-                        Interlocked.Exchange(ref LastActivityTicks, DateTime.UtcNow.Ticks);
-
-                        byte[] framed = MZRoamProtocol.BuildDataPacket(
-                            _typeMask,
-                            _sessionMask,
-                            SessionId,
-                            buffer.AsSpan(0, res.ReceivedBytes));
-
-                        ClientRoute route = _route;
-                        WindowPortListener? listener = route.Listener;
-                        if (listener == null || listener.IsDisposed)
-                        {
-                            listener = _fallbackListener();
-                        }
-
-                        EndPoint clientEp = route.EndPoint;
-                        if (listener != null && !listener.IsDisposed && clientEp != null)
-                        {
-                            try
-                            {
-                                await listener.Socket.SendToAsync(framed, SocketFlags.None, clientEp, ct).ConfigureAwait(false);
-                            }
-                            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
-                            {
-                            }
-                        }
+                        received = _loopbackSocket.ReceiveFrom(payloadArea, SocketFlags.None, from);
                     }
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(buffer);
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    catch (SocketException)
+                    {
+                        continue;
+                    }
+
+                    if (received <= 0)
+                        continue;
+
+                    Volatile.Write(ref LastActivityTicks, DateTime.UtcNow.Ticks);
+
+                    ClientRoute route = _route;
+                    WindowPortListener? listener = route.Listener;
+                    if (listener.IsDisposed)
+                    {
+                        listener = _fallbackListener();
+                    }
+
+                    if (listener == null || listener.IsDisposed)
+                        continue;
+
+                    try
+                    {
+                        listener.Socket.SendTo(buffer.AsSpan(0, MZRoamProtocol.DataHeaderLength + received), SocketFlags.None, route.Address);
+                    }
+                    catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+                    {
+                        // EMSGSIZE for LiteNet MTU probes above the path MTU (DontFragment) is expected and must stay a drop.
+                    }
                 }
             }
 
@@ -604,10 +792,8 @@ namespace DirtySocksASP
                 if (Interlocked.Exchange(ref _disposed, 1) != 0)
                     return;
 
-                try { _cts.Cancel(); } catch { }
                 try { _loopbackSocket.Dispose(); } catch { }
                 try { LNClient.Dispose(); } catch { }
-                _cts.Dispose();
             }
         }
     }

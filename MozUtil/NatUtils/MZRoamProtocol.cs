@@ -20,6 +20,13 @@ namespace MozUtil.NatUtils
         public bool HasRoamSeed => !string.IsNullOrWhiteSpace(RoamSeed);
     }
 
+    public enum RouteControlKind : byte
+    {
+        Open,
+        Probe,
+        Confirm
+    }
+
     public static class MZRoamProtocol
     {
         public const int DefaultPortCount = 10;
@@ -32,7 +39,16 @@ namespace MozUtil.NatUtils
         private const byte RawTypeHello = 0x51;
         private const byte RawTypeHelloAck = 0x52;
         private const byte RawTypeData = 0x53;
+        private const byte RawTypeRouteProbe = 0x54;
+        private const byte RawTypeRouteConfirm = 0x55;
+        private const byte RawTypeRouteOpen = 0x56;
+        /// <summary>1(type) + 4(sessionId) + 4(probeId).</summary>
+        public const int RouteControlLength = 9;
         private const int HelloFixedLength = 33; // 1(type) + 8(nonce) + 8(bucket) + 2(ver) + 2(minVer) + 4(caps) + 8(hmac)
+
+        /// <summary>Capabilities a client advertises in the MZRoam Hello (the HTTP handshake does not carry the roam bit).</summary>
+        public const MozProtocolCapabilities ClientHelloCapabilities =
+            MozProtocol.ClientCapabilities | MozProtocolCapabilities.MZRoamRouteConfirmation;
         private const int HelloAckMinLength = 22; // 1(type) + 8(nonce) + 4(sessionId) + 1(keyLen) + key + 8(hmac)
 
         /// <summary>LiteNet's own socket buffer size; relay sockets carry the same traffic and need the same headroom.</summary>
@@ -48,6 +64,13 @@ namespace MozUtil.NatUtils
         {
             try { socket.ReceiveBufferSize = RelaySocketBufferSize; } catch (System.Net.Sockets.SocketException) { }
             try { socket.SendBufferSize = RelaySocketBufferSize; } catch (System.Net.Sockets.SocketException) { }
+            if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+            {
+                // SIO_UDP_CONNRESET off: otherwise an ICMP port-unreachable for an earlier send (e.g. to a server port that
+                // just left its window) makes the next ReceiveFrom on this socket fail with WSAECONNRESET.
+                const int SioUdpConnReset = -1744830452;
+                try { socket.IOControl(SioUdpConnReset, new byte[] { 0, 0, 0, 0 }, null); } catch (System.Net.Sockets.SocketException) { }
+            }
             if (internetFacing && socket.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
                 !System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX))
             {
@@ -120,7 +143,7 @@ namespace MozUtil.NatUtils
             long bucketIndex,
             ushort protocolVersion = MozProtocol.CurrentVersion,
             ushort minimumVersion = MozProtocol.MinimumVersion,
-            MozProtocolCapabilities capabilities = MozProtocol.ClientCapabilities)
+            MozProtocolCapabilities capabilities = ClientHelloCapabilities)
         {
             DeriveSeedMasks(seed, out byte typeMask, out _, out byte[] hmacKey);
             int padLen = RandomNumberGenerator.GetInt32(16, 65);
@@ -269,6 +292,65 @@ namespace MozUtil.NatUtils
             uint maskedSessionId = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(1, 4));
             sessionId = maskedSessionId ^ sessionMask;
             payload = packet.Slice(DataHeaderLength).ToArray();
+            return sessionId != 0;
+        }
+
+        /// <summary>Writes the 5-byte data header in place, so relays can frame a packet without copying it.</summary>
+        public static void WriteDataHeader(Span<byte> destination, byte typeMask, uint sessionMask, uint sessionId)
+        {
+            destination[0] = (byte)(RawTypeData ^ typeMask);
+            BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(1, 4), sessionId ^ sessionMask);
+        }
+
+        /// <summary>Header-only variant of <see cref="TryParseDataPacket"/>: the payload is <c>packet[DataHeaderLength..]</c>.</summary>
+        public static bool TryReadDataHeader(ReadOnlySpan<byte> packet, byte typeMask, uint sessionMask, out uint sessionId)
+        {
+            sessionId = 0;
+            if (packet.Length <= DataHeaderLength || (byte)(packet[0] ^ typeMask) != RawTypeData)
+                return false;
+            sessionId = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(1, 4)) ^ sessionMask;
+            return sessionId != 0;
+        }
+
+        /// <summary>
+        /// Route control packets let both directions switch ports make-before-break:
+        /// <list type="bullet">
+        /// <item><see cref="RouteControlKind.Open"/> (client to server through a port it wants to move to) asks for a probe.</item>
+        /// <item><see cref="RouteControlKind.Probe"/> (server to client through a not-yet-trusted route) tests the return path.</item>
+        /// <item><see cref="RouteControlKind.Confirm"/> (client to server through the same port) proves it.</item>
+        /// </list>
+        /// Traffic keeps using the proven ports until the new ones have made this round trip.
+        /// </summary>
+        public static void WriteRouteControl(Span<byte> destination, RouteControlKind kind, byte typeMask, uint sessionMask, uint sessionId, uint probeId)
+        {
+            byte type = kind switch
+            {
+                RouteControlKind.Probe => RawTypeRouteProbe,
+                RouteControlKind.Confirm => RawTypeRouteConfirm,
+                _ => RawTypeRouteOpen
+            };
+            destination[0] = (byte)(type ^ typeMask);
+            BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(1, 4), sessionId ^ sessionMask);
+            BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(5, 4), probeId);
+        }
+
+        public static bool TryReadRouteControl(ReadOnlySpan<byte> packet, byte typeMask, uint sessionMask,
+            out RouteControlKind kind, out uint sessionId, out uint probeId)
+        {
+            kind = RouteControlKind.Open;
+            sessionId = 0;
+            probeId = 0;
+            if (packet.Length != RouteControlLength)
+                return false;
+            switch ((byte)(packet[0] ^ typeMask))
+            {
+                case RawTypeRouteProbe: kind = RouteControlKind.Probe; break;
+                case RawTypeRouteConfirm: kind = RouteControlKind.Confirm; break;
+                case RawTypeRouteOpen: kind = RouteControlKind.Open; break;
+                default: return false;
+            }
+            sessionId = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(1, 4)) ^ sessionMask;
+            probeId = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(5, 4));
             return sessionId != 0;
         }
 

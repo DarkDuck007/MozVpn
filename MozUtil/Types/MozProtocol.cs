@@ -14,7 +14,13 @@ namespace MozUtil.Types
       ReliableUnorderedStreamClose = 1 << 0,
       OrphanFloodProtection = 1 << 1,
       StreamCloseAcknowledgement = 1 << 2,
-      PerStreamFlowControl = 1 << 3
+      PerStreamFlowControl = 1 << 3,
+      /// <summary>
+      /// MZRoam only (advertised in the roam Hello, not the HTTP handshake): the client answers the server's
+      /// route probes, so the server can keep downstream traffic on the proven route until the client confirms
+      /// that packets arrive through a new port. Without it the server falls back to a silence heuristic.
+      /// </summary>
+      MZRoamRouteConfirmation = 1 << 4
    }
 
    public static class MozProtocol

@@ -1,53 +1,72 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
-using System.Text.RegularExpressions;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Moz_Avalonia.Models;
 
 namespace Moz_Avalonia.Services.Vpn;
 
 public class LinuxVpnBackend : IVpnBackend
 {
-    private readonly DohForwarderService _dohService = new();
     private Process? _helperProcess;
-    private string? _addedServerRouteIp;
-    private string? _physicalGateway;
-    private string? _physicalInterface;
-    private string? _currentReadyFile;
+    private string? _configPath;
+    private volatile bool _isRunning;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    public bool IsRunning => _helperProcess != null && !_helperProcess.HasExited;
+    public bool IsRunning => _isRunning && _helperProcess != null && !_helperProcess.HasExited;
 
-    public async Task StartAsync(string serverAddress, int socksPort, CancellationToken cancellationToken = default)
+    public async Task StartAsync(
+        string serverAddress,
+        int socksPort,
+        SplitTunnelSettings? splitTunnel = null,
+        string? remotePeerIp = null,
+        VlessOutboundConfig? vlessOutbound = null,
+        CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync(cancellationToken);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
-            if (IsRunning) await StopInternalAsync();
+            if (_helperProcess != null)
+                await StopInternalAsync();
 
-            // 1. Start the DNS-over-HTTPS (DoH) forwarder tunneling through the local SOCKS5 proxy
-            await _dohService.StartAsync(socksPort, preferredPort: 53053, cancellationToken);
-
-            string helperPath = BinaryExtractorService.EnsureLinuxHelperExtracted();
+            string singBoxPath = BinaryExtractorService.EnsureLinuxSingBoxExtracted();
             string supervisorPath = BinaryExtractorService.EnsureLinuxSupervisorScript();
+            var bypassIps = await ResolveBypassIpsAsync(serverAddress, remotePeerIp, cancellationToken);
+            var (dnsPort, dnsIpv6) = AllocateLocalDnsPort();
 
-            string? serverIp = await ResolveServerIpAsync(serverAddress);
-            if (!string.IsNullOrEmpty(serverIp) && !serverIp.StartsWith("127."))
+            string? selfPath = Environment.ProcessPath;
+            string? selfName = string.IsNullOrWhiteSpace(selfPath) ? null : Path.GetFileName(selfPath);
+
+            MozUtil.Logger.Log($"[LinuxTun] Bypass IPs for Moz tunnel: {(bypassIps.Count > 0 ? string.Join(", ", bypassIps) : "(none)")}; local DNS intercept port: {dnsPort} (v6={dnsIpv6})");
+
+            string configJson = SingBoxConfigBuilder.Build(new SingBoxBuildOptions(
+                Platform: SingBoxPlatform.Linux,
+                SocksPort: socksPort,
+                ServerIp: bypassIps.Count > 0 ? bypassIps[0] : null,
+                SplitTunnel: splitTunnel,
+                SelfProcessPath: selfPath,
+                SelfProcessName: selfName,
+                BypassIps: bypassIps,
+                LinuxDnsListenPort: dnsPort,
+                LinuxDnsListenIpv6: dnsIpv6,
+                VlessOutbound: vlessOutbound));
+
+            string configDir = Directory.Exists("/dev/shm") ? "/dev/shm" : BinaryExtractorService.GetRunDirectory();
+            string configPath = Path.Combine(configDir, $"moz-singbox-{Guid.NewGuid():N}.json");
+            await File.WriteAllTextAsync(configPath, configJson, cancellationToken);
+            try
             {
-                _addedServerRouteIp = serverIp;
+                if (OperatingSystem.IsLinux())
+                {
+                    File.SetUnixFileMode(configPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
             }
-
-            var (gateway, iface) = await GetOutboundRouteAsync(_addedServerRouteIp);
-            _physicalGateway = gateway;
-            _physicalInterface = iface;
-
-            string readyFile = $"/dev/shm/moz-tun-{Guid.NewGuid():N}.ready";
-            _currentReadyFile = readyFile;
-
-            // Post-up configuration script executed as root by tun2socks
-            string postUpScript = BuildPostUpScript(gateway, iface, _addedServerRouteIp, _dohService.ListenPort, readyFile);
+            catch { }
+            _configPath = configPath;
 
             var psi = new ProcessStartInfo
             {
@@ -59,90 +78,82 @@ public class LinuxVpnBackend : IVpnBackend
                 CreateNoWindow = true
             };
 
-            psi.Environment["DOH_PORT"] = _dohService.ListenPort.ToString();
-
             if (!IsRunningAsRoot())
             {
                 psi.ArgumentList.Add(supervisorPath);
             }
 
-            psi.ArgumentList.Add(helperPath);
-            psi.ArgumentList.Add("--device");
-            psi.ArgumentList.Add("tun://moz-tun");
-            psi.ArgumentList.Add("--proxy");
-            psi.ArgumentList.Add($"socks5://127.0.0.1:{socksPort}");
-            psi.ArgumentList.Add("--tun-post-up");
-            psi.ArgumentList.Add($"sh -c \"{postUpScript}\"");
-            psi.ArgumentList.Add("--loglevel");
-            psi.ArgumentList.Add("info");
+            psi.ArgumentList.Add(dnsPort.ToString());
+            psi.ArgumentList.Add(dnsIpv6 ? "1" : "0");
+            psi.ArgumentList.Add(singBoxPath);
+            psi.ArgumentList.Add("run");
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add(configPath);
 
-            var outputBuilder = new System.Text.StringBuilder();
-            var errorBuilder = new System.Text.StringBuilder();
+            var readyTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var recentOutput = new Queue<string>();
+
+            void CaptureLine(string? line, string tag)
+            {
+                if (string.IsNullOrWhiteSpace(line)) return;
+                lock (recentOutput)
+                {
+                    if (recentOutput.Count == 20) recentOutput.Dequeue();
+                    recentOutput.Enqueue(line);
+                }
+                MozUtil.Logger.Log($"[{tag}] {line}");
+                if (line.Contains("sing-box started", StringComparison.OrdinalIgnoreCase))
+                {
+                    readyTcs.TrySetResult();
+                }
+            }
 
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            proc.OutputDataReceived += (_, e) =>
-            {
-                if (!string.IsNullOrWhiteSpace(e.Data))
-                {
-                    MozUtil.Logger.Log($"[LinuxTun] {e.Data}");
-                    outputBuilder.AppendLine(e.Data);
-                }
-            };
-            proc.ErrorDataReceived += (_, e) =>
-            {
-                if (!string.IsNullOrWhiteSpace(e.Data))
-                {
-                    MozUtil.Logger.Log($"[LinuxTun Error] {e.Data}");
-                    errorBuilder.AppendLine(e.Data);
-                }
-            };
+            proc.OutputDataReceived += (_, e) => CaptureLine(e.Data, "LinuxTun");
+            proc.ErrorDataReceived += (_, e) => CaptureLine(e.Data, "LinuxTun");
 
             if (!proc.Start())
             {
-                throw new InvalidOperationException("Failed to start moz-tun-helper process.");
+                proc.Dispose();
+                throw new InvalidOperationException("Failed to start sing-box TUN helper process.");
             }
 
+            _helperProcess = proc;
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
+            var exitTask = proc.WaitForExitAsync();
 
-            _helperProcess = proc;
-
-            // Wait for helper to be ready (up to 45 seconds for user to authenticate in GUI)
+            // Wait up to 45 seconds for user pkexec auth + sing-box startup
             using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
-            while (!linkedCts.Token.IsCancellationRequested)
+            try
             {
+                await Task.WhenAny(readyTcs.Task, exitTask).WaitAsync(linkedCts.Token);
                 if (proc.HasExited)
                 {
-                    string err = errorBuilder.ToString().Trim();
-                    if (string.IsNullOrEmpty(err)) err = outputBuilder.ToString().Trim();
-                    string msg = string.IsNullOrEmpty(err)
-                        ? $"Process exited with code {proc.ExitCode}"
-                        : err;
-                    throw new InvalidOperationException($"TUN failed to start: {msg}");
+                    await exitTask;
+                    string details;
+                    lock (recentOutput) details = string.Join(Environment.NewLine, recentOutput);
+                    throw new InvalidOperationException(
+                        string.IsNullOrWhiteSpace(details)
+                            ? $"TUN failed to start (exit code {proc.ExitCode})."
+                            : $"TUN failed to start: {details}");
                 }
 
-                if (File.Exists(readyFile))
+                if (!readyTcs.Task.IsCompletedSuccessfully)
                 {
-                    MozUtil.Logger.Log("[LinuxTun] TUN interface and routes detected ready.");
-                    break;
+                    throw new TimeoutException("Timed out waiting for sing-box TUN authorization and setup.");
                 }
 
-                try
-                {
-                    await Task.Delay(100, linkedCts.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
+                _isRunning = true;
+                MozUtil.Logger.Log("[LinuxTun] sing-box TUN interface and routes ready.");
+                _ = MonitorExitAsync(proc, exitTask);
             }
-
-            if (timeoutCts.IsCancellationRequested && !File.Exists(readyFile))
+            catch
             {
                 await StopInternalAsync();
-                throw new TimeoutException("Timed out waiting for TUN helper authorization and setup.");
+                throw;
             }
         }
         finally
@@ -151,9 +162,34 @@ public class LinuxVpnBackend : IVpnBackend
         }
     }
 
+    private async Task MonitorExitAsync(Process proc, Task exitTask)
+    {
+        try
+        {
+            await exitTask;
+            await _gate.WaitAsync();
+            try
+            {
+                if (ReferenceEquals(proc, _helperProcess))
+                {
+                    MozUtil.Logger.Log($"[LinuxTun] sing-box exited with code {proc.ExitCode} while TUN was active.");
+                    await StopInternalAsync();
+                }
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            MozUtil.Logger.Log($"[LinuxTun] Error during exit monitor: {ex.Message}");
+        }
+    }
+
     public async Task StopAsync()
     {
-        await _gate.WaitAsync();
+        await _gate.WaitAsync().ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
             await StopInternalAsync();
@@ -166,232 +202,128 @@ public class LinuxVpnBackend : IVpnBackend
 
     private async Task StopInternalAsync()
     {
+        _isRunning = false;
+
         if (_helperProcess != null)
         {
+            var proc = _helperProcess;
+            _helperProcess = null;
             try
             {
-                if (!_helperProcess.HasExited)
+                if (!proc.HasExited)
                 {
-                    // Closing StandardInput triggers supervisor script's root cleanup trap and kills tun2socks cleanly
-                    try
-                    {
-                        _helperProcess.StandardInput.Close();
-                    }
-                    catch {}
+                    // Closing stdin unblocks moz-tun-run.sh which sends SIGTERM to sing-box for clean route/TUN teardown.
+                    try { proc.StandardInput.Close(); } catch { }
 
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     try
                     {
-                        await _helperProcess.WaitForExitAsync(cts.Token);
+                        await proc.WaitForExitAsync(cts.Token);
                     }
                     catch (OperationCanceledException)
                     {
-                        // Fallback: kill the pkexec process directly without traversing tree
-                        _helperProcess.Kill(entireProcessTree: false);
+                        try { proc.Kill(entireProcessTree: false); } catch { }
                     }
                 }
             }
             catch (Exception ex)
             {
-                MozUtil.Logger.Log($"[LinuxTun] Error terminating helper: {ex.Message}");
+                MozUtil.Logger.Log($"[LinuxTun] Error terminating sing-box helper: {ex.Message}");
             }
             finally
             {
-                _helperProcess.Dispose();
-                _helperProcess = null;
+                proc.Dispose();
             }
         }
 
-        // Stop the local DoH forwarder
-        try
+        if (!string.IsNullOrEmpty(_configPath))
         {
-            await _dohService.StopAsync();
+            try { File.Delete(_configPath); } catch { }
+            _configPath = null;
         }
-        catch {}
+    }
 
-        if (!string.IsNullOrEmpty(_currentReadyFile))
-        {
-            try { File.Delete(_currentReadyFile); } catch {}
-            _currentReadyFile = null;
-        }
-
-        // Cleanup host bypass route if added to main table
-        if (!string.IsNullOrEmpty(_addedServerRouteIp))
+    private static (int Port, bool SupportsIpv6) AllocateLocalDnsPort()
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
         {
             try
             {
-                if (!string.IsNullOrEmpty(_physicalGateway) && !string.IsNullOrEmpty(_physicalInterface))
+                using var tcp = new TcpListener(IPAddress.Loopback, 0);
+                tcp.Start();
+                int port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+
+                // Ensure UDP is also free on the exact same port.
+                using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, port));
+                bool ipv6Ok = false;
+                if (Socket.OSSupportsIPv6)
                 {
-                    await RunCommandAsync("ip", $"route del {_addedServerRouteIp}/32 via {_physicalGateway} dev {_physicalInterface}");
+                    try
+                    {
+                        using var tcp6 = new TcpListener(IPAddress.IPv6Loopback, port);
+                        tcp6.Start();
+                        using var udp6 = new UdpClient(new IPEndPoint(IPAddress.IPv6Loopback, port));
+                        ipv6Ok = true;
+                    }
+                    catch
+                    {
+                        ipv6Ok = false;
+                    }
                 }
-                else if (!string.IsNullOrEmpty(_physicalInterface))
-                {
-                    await RunCommandAsync("ip", $"route del {_addedServerRouteIp}/32 dev {_physicalInterface}");
-                }
-                else
-                {
-                    await RunCommandAsync("ip", $"route del {_addedServerRouteIp}/32");
-                }
+                return (port, ipv6Ok);
             }
-            catch {}
-            _addedServerRouteIp = null;
-        }
-
-        // Fallback cleanup of rules and interface in case supervisor didn't run
-        try { await RunCommandAsync("iptables", $"-t nat -D OUTPUT -p udp --dport 53 -j REDIRECT --to-ports {_dohService.ListenPort}"); } catch {}
-        try { await RunCommandAsync("iptables", $"-t nat -D OUTPUT -p tcp --dport 53 -j REDIRECT --to-ports {_dohService.ListenPort}"); } catch {}
-        try { await RunCommandAsync("iptables", $"-t nat -D PREROUTING -p udp --dport 53 -j REDIRECT --to-ports {_dohService.ListenPort}"); } catch {}
-        try { await RunCommandAsync("iptables", $"-t nat -D PREROUTING -p tcp --dport 53 -j REDIRECT --to-ports {_dohService.ListenPort}"); } catch {}
-        try { await RunCommandAsync("ip", "rule del pref 32760"); } catch {}
-        try { await RunCommandAsync("ip", "rule del pref 32761"); } catch {}
-        try { await RunCommandAsync("ip", "rule del pref 32762"); } catch {}
-        try { await RunCommandAsync("ip", "route flush table 51421"); } catch {}
-        try { await RunCommandAsync("ip", "link del moz-tun"); } catch {}
-    }
-
-    private static string BuildPostUpScript(string? gateway, string? iface, string? serverIp, int dohPort, string readyFile)
-    {
-        // 1. Assign static IP to TUN interface and bring it up
-        var script = "ip addr replace 10.254.254.1/30 dev moz-tun && ip link set dev moz-tun up";
-
-        // 2. WireGuard (fwmark 0xca6c) and Cloudflare WARP (fwmark 0x100cf) anti-loop rules:
-        // Direct their outbound encrypted packets to physical egress instead of trapping them in moz-tun
-        script += " && (ip rule add fwmark 0xca6c lookup main pref 32760 2>/dev/null || true)";
-        script += " && (ip rule add fwmark 0x100cf lookup 65743 pref 32761 2>/dev/null || true)";
-
-        // 3. Populate dedicated MozVpn routing table 51421:
-        // Host route for remote Moz Server via physical / current egress interface
-        if (!string.IsNullOrEmpty(serverIp) && !serverIp.StartsWith("127."))
-        {
-            if (!string.IsNullOrEmpty(gateway) && !string.IsNullOrEmpty(iface))
+            catch
             {
-                script += $" && ip route replace {serverIp}/32 via {gateway} dev {iface} table 51421 metric 1";
-            }
-            else if (!string.IsNullOrEmpty(iface))
-            {
-                script += $" && ip route replace {serverIp}/32 dev {iface} table 51421 metric 1";
             }
         }
-
-        // Default route in table 51421 routes all system traffic through moz-tun
-        script += " && ip route replace default dev moz-tun table 51421";
-
-        // 4. Activate table 51421 for system traffic
-        script += " && (ip rule add table 51421 pref 32762 2>/dev/null || true)";
-
-        // 5. Intercept all outbound DNS queries (UDP and TCP port 53) and redirect to local DoH forwarder
-        script += $" && (iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports {dohPort} 2>/dev/null || true)";
-        script += $" && (iptables -t nat -A OUTPUT -p tcp --dport 53 -j REDIRECT --to-ports {dohPort} 2>/dev/null || true)";
-        script += $" && (iptables -t nat -A PREROUTING -p udp --dport 53 -j REDIRECT --to-ports {dohPort} 2>/dev/null || true)";
-        script += $" && (iptables -t nat -A PREROUTING -p tcp --dport 53 -j REDIRECT --to-ports {dohPort} 2>/dev/null || true)";
-
-        // 6. Optional systemd-resolved integration if available
-        script += " && (command -v resolvectl >/dev/null 2>&1 && resolvectl dns moz-tun 127.0.0.1 && resolvectl default-route moz-tun true || true)";
-
-        // 7. Signal readiness
-        script += $" && touch {readyFile} && echo MOZ_TUN_READY";
-
-        return script;
+        return (53053, false);
     }
 
     private static bool IsRunningAsRoot()
     {
-        return Environment.UserName == "root" || (Environment.GetEnvironmentVariable("USER") == "root");
+        return Environment.UserName == "root" || Environment.GetEnvironmentVariable("USER") == "root";
     }
 
-    private static async Task<(string? Gateway, string? Interface)> GetOutboundRouteAsync(string? targetIp)
+    private static async Task<List<string>> ResolveBypassIpsAsync(string serverAddress, string? remotePeerIp, CancellationToken ct)
     {
-        try
+        var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(remotePeerIp) && IPAddress.TryParse(remotePeerIp.Trim(), out var peerAddr) && !IPAddress.IsLoopback(peerAddr))
         {
-            string probeTarget = (string.IsNullOrEmpty(targetIp) || targetIp.StartsWith("127.")) ? "8.8.8.8" : targetIp;
-            string output = await RunCommandAsync("ip", $"route get {probeTarget}");
-
-            string? gateway = null;
-            string? iface = null;
-
-            var matchVia = Regex.Match(output, @"via\s+([0-9.]+)");
-            if (matchVia.Success)
-            {
-                gateway = matchVia.Groups[1].Value;
-            }
-
-            var matchDev = Regex.Match(output, @"dev\s+([a-zA-Z0-9_.-]+)");
-            if (matchDev.Success)
-            {
-                string dev = matchDev.Groups[1].Value;
-                if (dev != "moz-tun" && dev != "lo")
-                {
-                    iface = dev;
-                }
-            }
-
-            if (string.IsNullOrEmpty(iface))
-            {
-                string defaultOutput = await RunCommandAsync("ip", "-4 route show default");
-                var matchDef = Regex.Match(defaultOutput, @"default\s+via\s+([0-9.]+)\s+dev\s+([a-zA-Z0-9_.-]+)");
-                if (matchDef.Success)
-                {
-                    gateway = matchDef.Groups[1].Value;
-                    iface = matchDef.Groups[2].Value;
-                }
-            }
-
-            return (gateway, iface);
+            ips.Add(peerAddr.ToString());
         }
-        catch (Exception ex)
-        {
-            MozUtil.Logger.Log($"[LinuxTun] Failed to parse outbound route: {ex.Message}");
-            return (null, null);
-        }
-    }
 
-    private static async Task<string?> ResolveServerIpAsync(string serverAddress)
-    {
         try
         {
             string host = MozUtil.NatUtils.MZRoamProtocol.ExtractHost(serverAddress);
-            if (string.IsNullOrWhiteSpace(host))
-                return null;
-
-            if (IPAddress.TryParse(host, out var parsedIp))
+            if (!string.IsNullOrWhiteSpace(host))
             {
-                return parsedIp.ToString();
+                if (IPAddress.TryParse(host, out var parsedIp))
+                {
+                    if (!IPAddress.IsLoopback(parsedIp))
+                        ips.Add(parsedIp.ToString());
+                }
+                else
+                {
+                    var addresses = await Dns.GetHostAddressesAsync(host, ct);
+                    foreach (var addr in addresses)
+                    {
+                        if (!IPAddress.IsLoopback(addr))
+                            ips.Add(addr.ToString());
+                    }
+                }
             }
-
-            var addresses = await Dns.GetHostAddressesAsync(host);
-            var ipv4 = Array.Find(addresses, a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork);
-            return ipv4?.ToString();
         }
         catch (Exception ex)
         {
-            MozUtil.Logger.Log($"[LinuxTun] Failed resolving server IP for {serverAddress}: {ex.Message}");
-            return null;
+            MozUtil.Logger.Log($"[LinuxTun] Failed resolving server IPs for {serverAddress}: {ex.Message}");
         }
-    }
 
-    private static async Task<string> RunCommandAsync(string fileName, string args)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = fileName,
-            Arguments = args,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-
-        using var p = Process.Start(psi);
-        if (p == null) return string.Empty;
-
-        string output = await p.StandardOutput.ReadToEndAsync();
-        await p.WaitForExitAsync();
-        return output.Trim();
+        return new List<string>(ips);
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync();
-        await _dohService.DisposeAsync();
     }
 }

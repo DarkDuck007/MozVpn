@@ -2,19 +2,33 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           package="com.duckyvpn.mozvpn">
   <uses-sdk android:targetSdkVersion="36" />
-  
+
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-  
-  <application android:allowBackup="true" 
+
+  <queries>
+    <intent>
+      <action android:name="android.intent.action.MAIN" />
+      <category android:name="android.intent.category.LAUNCHER" />
+    </intent>
+  </queries>
+
+  <queries>
+    <intent>
+      <action android:name="android.intent.action.MAIN" />
+      <category android:name="android.intent.category.LAUNCHER" />
+    </intent>
+  </queries>
+
+  <application android:allowBackup="true"
                android:icon="@mipmap/ic_launcher"
-               android:roundIcon="@mipmap/ic_launcher_round" 
-               android:label="MozVPN" 
+               android:roundIcon="@mipmap/ic_launcher_round"
+               android:label="MozVPN"
                android:theme="@style/AvaloniaTheme">
-               
+
     <service android:name="com.duckyvpn.mozvpn.MozVpnService"
              android:foregroundServiceType="specialUse"
              android:permission="android.permission.BIND_VPN_SERVICE"

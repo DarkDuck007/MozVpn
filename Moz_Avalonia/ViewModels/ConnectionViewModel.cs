@@ -11,6 +11,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Moz_Avalonia.Models;
 using Moz_Avalonia.Services;
+using Moz_Avalonia.Services.Vpn;
 using MozUtil;
 using MozUtil.NatUtils;
 using MozUtil.Types;
@@ -23,10 +24,13 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     private readonly Func<ConnectionViewModel, Task> _clearSystemProxy;
     private readonly Func<bool> _isUiVisible;
     private readonly Action<string, string> _notify;
+    private readonly Func<ConnectionViewModel, Task>? _onDisconnected;
     private readonly ConcurrentQueue<string> _deferredLogs = new();
     private readonly CancellationTokenSource _lifetime = new();
     private Task? _telemetryTask;
     private MozManager? _manager;
+    private VoMProxyRunner? _vomProxy;
+    private readonly int _mozTunnelPort;
     public MozManager? Manager => _manager;
     private ulong _lastBytesIn;
     private ulong _lastBytesOut;
@@ -36,7 +40,8 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
 
     public ConnectionViewModel(ConnectionProfile profile, int ordinal, Func<Task<string>> resolveStun,
         Func<ConnectionViewModel, Task> clearSystemProxy, Func<bool> isUiVisible,
-        Action<string, string> notify, (int Socks, int Http)? reservedPorts = null)
+        Action<string, string> notify, (int Socks, int Http)? reservedPorts = null,
+        Func<ConnectionViewModel, Task>? onDisconnected = null)
     {
         Profile = profile;
         if (!Guid.TryParseExact(Profile.BrowserProfileId, "N", out _))
@@ -45,8 +50,11 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         _clearSystemProxy = clearSystemProxy;
         _isUiVisible = isUiVisible;
         _notify = notify;
+        _onDisconnected = onDisconnected;
         Name = string.IsNullOrWhiteSpace(profile.Name) ? $"Connection {ordinal + 1}" : profile.Name;
         (SocksPort, HttpPort) = reservedPorts ?? PortAllocator.ReserveProfilePorts(ordinal);
+        if (IsVoM)
+            _mozTunnelPort = PortAllocator.FindAvailable(SocksPort + 1);
         RefreshVpnButtonText();
     }
 
@@ -58,7 +66,11 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     /// </summary>
     public bool IsBackgroundAttempt { get; set; }
     public string ServerAddress => Profile.ServerAddress;
+    public string? ConnectedRemoteIp => _manager?.ConnectedRemoteIp?.ToString();
     public string Transport => Profile.Transport;
+    public bool IsVoM => Profile.Transport.Equals("VoM", StringComparison.OrdinalIgnoreCase);
+    public VlessOutboundConfig? VlessOutbound => IsVoM ? VlessOutboundConfig.FromProfile(Profile) : null;
+    public int TunUpstreamPort => IsVoM ? (_manager?.SocksPort ?? _mozTunnelPort) : (_manager?.SocksPort ?? SocksPort);
     public int SocksPort { get; }
     public int HttpPort { get; }
     public string SocksAddress => IsConnected ? $"socks5://127.0.0.1:{SocksPort}" : "—";
@@ -161,7 +173,9 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                           server.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
                           server.Equals("localhost", StringComparison.OrdinalIgnoreCase);
 
-            _manager = new MozManager(server, checked((byte)Profile.MaxChannels), stun, SocksPort, HttpPort, 10000,
+            var mozSocksPort = IsVoM ? _mozTunnelPort : SocksPort;
+            var mozHttpPort = IsVoM ? 0 : HttpPort;
+            _manager = new MozManager(server, checked((byte)Profile.MaxChannels), stun, mozSocksPort, mozHttpPort, 10000,
                 isLocal, mode,
                 Profile.UseHttpProxy, NullIfEmpty(Profile.HttpProxy), Profile.ForceSymmetric, Profile.SkipStun,
                 Profile.StunSpoofLocalAddr, Profile.StunSpoofPublicAddr, spoofNat,
@@ -206,6 +220,12 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                 try { await _clearSystemProxy(this); }
                 catch (Exception ex) { AppendLog($"Could not clear system proxy: {ex.Message}"); }
             }
+            if (_vomProxy is not null)
+            {
+                try { await _vomProxy.DisposeAsync(); }
+                catch (Exception ex) { AppendLog($"Could not stop VoM sing-box proxy: {ex.Message}"); }
+                _vomProxy = null;
+            }
             if (_manager is not null)
             {
                 if (_serverStatsSubscribed && _manager.MClient is not null)
@@ -232,6 +252,11 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
             ActiveConnections = 0;
             Channels = 0;
             ServerStatsStatus = "Not receiving";
+            if (_onDisconnected is not null)
+            {
+                try { await _onDisconnected(this); }
+                catch (Exception ex) { AppendLog($"Could not handle disconnect: {ex.Message}"); }
+            }
         }
         finally { _disconnecting = false; }
     }
@@ -311,6 +336,10 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                 _connectedAt ??= DateTimeOffset.UtcNow;
                 if (!wasConnected)
                 {
+                    if (IsVoM && !IsBackgroundAttempt && !OperatingSystem.IsAndroid())
+                    {
+                        _ = EnsureVoMProxyStartedAsync();
+                    }
                     Notify($"{Name} connected", "The UDP tunnel is ready.");
                     if (_manager is not null && !Profile.Transport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase))
                     {
@@ -548,6 +577,39 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         return host.Length > 0;
     }
 
+    public async Task EnsureVoMProxyStartedAsync()
+    {
+        if (!IsVoM || OperatingSystem.IsAndroid() || !IsConnected)
+            return;
+        if (_vomProxy is { IsRunning: true })
+            return;
+
+        try
+        {
+            var runner = new VoMProxyRunner();
+            await runner.StartAsync(TunUpstreamPort, SocksPort, HttpPort, VlessOutbound!, _lifetime.Token);
+            if (!IsConnected || _disconnecting)
+            {
+                await runner.DisposeAsync();
+                return;
+            }
+            _vomProxy = runner;
+            Dispatcher.UIThread.Post(() =>
+            {
+                HttpStatus = "sing-box VoM ready";
+                AppendLog($"[VoM] sing-box inbounds active: SOCKS5 :{SocksPort}, HTTP :{HttpPort} -> VLESS :{TunUpstreamPort}");
+            });
+        }
+        catch (Exception ex)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                ErrorMessage = $"VoM sing-box proxy failed: {ex.Message}";
+                AppendLog($"[VoM] {ex}");
+            });
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         _lifetime.Cancel();
@@ -555,6 +617,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         if (_telemetryTask is not null) await _telemetryTask;
         PortAllocator.Release(SocksPort);
         PortAllocator.Release(HttpPort);
+        if (_mozTunnelPort > 0) PortAllocator.Release(_mozTunnelPort);
         _lifetime.Dispose();
     }
 }

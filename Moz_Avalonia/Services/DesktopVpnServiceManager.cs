@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using Moz_Avalonia.Models;
 using Moz_Avalonia.Services.Vpn;
 
 namespace Moz_Avalonia.Services;
@@ -11,6 +12,9 @@ public class DesktopVpnServiceManager : IVpnServiceManager
     public bool IsVpnRunning => _backend?.IsRunning ?? false;
     public string? ActiveProfileName { get; private set; }
     public int ActiveSocksPort { get; private set; }
+    public string? ActiveServerAddress { get; private set; }
+    public string? ActiveRemotePeerIp { get; private set; }
+    public VlessOutboundConfig? ActiveVlessOutbound { get; private set; }
 
     public DesktopVpnServiceManager()
     {
@@ -24,7 +28,7 @@ public class DesktopVpnServiceManager : IVpnServiceManager
         }
     }
 
-    public async Task StartVpnAsync(string profileName, int socksPort, string? serverAddress = null)
+    public async Task StartVpnAsync(string profileName, int socksPort, string? serverAddress = null, SplitTunnelSettings? splitTunnel = null, string? remotePeerIp = null, VlessOutboundConfig? vlessOutbound = null)
     {
         if (_backend == null)
         {
@@ -33,29 +37,58 @@ public class DesktopVpnServiceManager : IVpnServiceManager
 
         ActiveProfileName = profileName;
         ActiveSocksPort = socksPort;
+        ActiveServerAddress = serverAddress;
+        ActiveRemotePeerIp = remotePeerIp;
+        ActiveVlessOutbound = vlessOutbound;
 
         try
         {
-            await _backend.StartAsync(serverAddress ?? string.Empty, socksPort);
+            await _backend.StartAsync(serverAddress ?? string.Empty, socksPort, splitTunnel, remotePeerIp, vlessOutbound);
         }
         catch (Exception ex)
         {
             MozUtil.Logger.Log($"[DesktopVpn] Failed starting VPN tunnel: {ex.Message}");
             ActiveProfileName = null;
             ActiveSocksPort = 0;
+            ActiveServerAddress = null;
+            ActiveRemotePeerIp = null;
+            ActiveVlessOutbound = null;
             throw;
         }
     }
 
-    public void StartVpn(string profileName, int socksPort, string? serverAddress = null)
+    public async Task RestartIfRunningAsync(SplitTunnelSettings splitTunnel)
     {
-        _ = StartVpnAsync(profileName, socksPort, serverAddress);
+        if (!IsVpnRunning || string.IsNullOrEmpty(ActiveProfileName) || ActiveSocksPort <= 0)
+            return;
+
+        string profileName = ActiveProfileName;
+        int socksPort = ActiveSocksPort;
+        string? serverAddress = ActiveServerAddress;
+        string? remotePeerIp = ActiveRemotePeerIp;
+        VlessOutboundConfig? vlessOutbound = ActiveVlessOutbound;
+
+        await StopVpnAsync();
+        await StartVpnAsync(profileName, socksPort, serverAddress, splitTunnel, remotePeerIp, vlessOutbound);
+    }
+
+    public void RestartIfRunning(SplitTunnelSettings splitTunnel)
+    {
+        _ = RestartIfRunningAsync(splitTunnel);
+    }
+
+    public void StartVpn(string profileName, int socksPort, string? serverAddress = null, SplitTunnelSettings? splitTunnel = null, string? remotePeerIp = null, VlessOutboundConfig? vlessOutbound = null, int proxySocksInboundPort = 0, int proxyHttpInboundPort = 0)
+    {
+        _ = StartVpnAsync(profileName, socksPort, serverAddress, splitTunnel, remotePeerIp, vlessOutbound);
     }
 
     public async Task StopVpnAsync()
     {
         ActiveProfileName = null;
         ActiveSocksPort = 0;
+        ActiveServerAddress = null;
+        ActiveRemotePeerIp = null;
+        ActiveVlessOutbound = null;
 
         if (_backend != null)
         {
@@ -74,6 +107,9 @@ public class DesktopVpnServiceManager : IVpnServiceManager
     {
         ActiveProfileName = null;
         ActiveSocksPort = 0;
+        ActiveServerAddress = null;
+        ActiveRemotePeerIp = null;
+        ActiveVlessOutbound = null;
 
         if (_backend != null)
         {

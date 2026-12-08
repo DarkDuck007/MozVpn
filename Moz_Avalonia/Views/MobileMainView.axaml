@@ -13,7 +13,7 @@
     <Grid RowDefinitions="Auto,*,Auto">
     <!-- Top Header -->
     <Border Grid.Row="0" Background="#101D29" BorderBrush="#223548" BorderThickness="0,0,0,1" Padding="14,10">
-      <Grid ColumnDefinitions="*,Auto,Auto">
+      <Grid ColumnDefinitions="*,Auto">
         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <Button Classes="logo" Command="{Binding ToggleViewCommand}" AutomationProperties.Name="Switch mode">
           <StackPanel Orientation="Horizontal" Spacing="8">
@@ -24,12 +24,21 @@
           </StackPanel>
           </Button>
         </StackPanel>
-        <TextBlock Grid.Column="1" Text="{Binding StatusMessage}" FontSize="12" Foreground="#B8CAD9" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="120" IsVisible="{Binding !IsSimpleMode}" />
+        <Button Grid.Column="1" Command="{Binding ToggleSettingsCommand}"
+                Classes.accent="{Binding IsSettingsOpen}"
+                ToolTip.Tip="Settings"
+                AutomationProperties.Name="Settings"
+                Width="34" Height="34" Padding="0"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                Cursor="Hand">
+          <PathIcon Width="17" Height="17"
+                    Data="M19.14,12.94 C19.18,12.64 19.2,12.33 19.2,12 C19.2,11.67 19.18,11.36 19.13,11.06 L21.16,9.48 C21.34,9.34 21.39,9.07 21.28,8.87 L19.36,5.55 C19.24,5.33 18.99,5.26 18.77,5.33 L16.38,6.29 C15.88,5.91 15.35,5.59 14.76,5.35 L14.4,2.81 C14.36,2.57 14.16,2.4 13.92,2.4 L10.08,2.4 C9.84,2.4 9.65,2.57 9.61,2.81 L9.25,5.35 C8.66,5.59 8.12,5.92 7.63,6.29 L5.24,5.33 C5.02,5.25 4.77,5.33 4.65,5.55 L2.74,8.87 C2.62,9.08 2.66,9.34 2.86,9.48 L4.89,11.06 C4.84,11.36 4.8,11.69 4.8,12 C4.8,12.31 4.82,12.64 4.87,12.94 L2.84,14.52 C2.66,14.66 2.61,14.93 2.72,15.13 L4.64,18.45 C4.76,18.67 5.01,18.74 5.23,18.67 L7.62,17.71 C8.12,18.09 8.65,18.41 9.24,18.65 L9.6,21.19 C9.65,21.43 9.84,21.6 10.08,21.6 L13.92,21.6 C14.16,21.6 14.36,21.43 14.39,21.19 L14.75,18.65 C15.34,18.41 15.88,18.09 16.37,17.71 L18.76,18.67 C18.98,18.75 19.23,18.67 19.35,18.45 L21.27,15.13 C21.39,14.91 21.34,14.66 21.15,14.52 L19.14,12.94 Z M12,15.6 C10.02,15.6 8.4,13.98 8.4,12 C8.4,10.02 10.02,8.4 12,8.4 C13.98,8.4 15.6,10.02 15.6,12 C15.6,13.98 13.98,15.6 12,15.6 Z" />
+        </Button>
       </Grid>
     </Border>
 
     <!-- Bottom Tab Control for Phones -->
-    <TabControl Grid.Row="1" TabStripPlacement="Bottom" Padding="0" SelectedIndex="{Binding SelectedTab, Mode=TwoWay}" IsVisible="{Binding !IsSimpleMode}">
+    <TabControl Grid.Row="1" TabStripPlacement="Bottom" Padding="0" SelectedIndex="{Binding SelectedTab, Mode=TwoWay}" IsVisible="{Binding ShowAdvancedView}">
       
       <!-- Tab 1: Profiles -->
       <TabItem Header="Profiles">
@@ -267,6 +276,13 @@
                     </Grid>
                   </StackPanel>
 
+                  <StackPanel Spacing="8" IsVisible="{Binding IsVoMSelected}">
+                    <TextBlock Text="VLESS UUID (VoM)" Classes="muted" FontSize="11" />
+                    <TextBox Text="{Binding VlessUuid}" PlaceholderText="58667c21-6a0e-4ab7-ada2-3cc57ae9aaec" Padding="6" />
+                    <TextBlock Text="WebSocket path" Classes="muted" FontSize="11" />
+                    <TextBox Text="{Binding VlessPath}" PlaceholderText="/fl?ed=2560" Padding="6" />
+                  </StackPanel>
+
                   <CheckBox Content="Symmetric" IsChecked="{Binding ForceSymmetric}" IsVisible="{Binding !IsMZRoamSelected}" />
                   <CheckBox Content="Aggressive ports" IsChecked="{Binding AggressivePortScan}" IsVisible="{Binding !IsMZRoamSelected}" />
                   <CheckBox Content="Skip STUN" IsChecked="{Binding SkipStun}" IsVisible="{Binding !IsMZRoamSelected}" />
@@ -322,14 +338,18 @@
     </TabControl>
 
     <!-- Easy mode (default interface) -->
-    <views:EasyModeView Grid.Row="1" IsVisible="{Binding IsSimpleMode}" />
+    <views:EasyModeView Grid.Row="1" IsVisible="{Binding ShowSimpleView}" />
+
+    <!-- Full-page Settings view -->
+    <Border Grid.Row="1" IsVisible="{Binding IsSettingsOpen}">
+      <views:SplitTunnelView DataContext="{Binding SettingsViewModel}" />
+    </Border>
 
     <!-- Footer -->
     <Border Grid.Row="2" Background="#101D29" BorderBrush="#223548" BorderThickness="0,1,0,0" Padding="10,6">
-      <Grid ColumnDefinitions="*,Auto,*">
-        <TextBlock Grid.Column="0" Text="Multiple active tunnels." Classes="muted" FontSize="10" VerticalAlignment="Center" />
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+        <TextBlock Grid.Column="0" Text="{Binding StatusMessage}" Foreground="#B8CAD9" FontSize="10" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
         <Button Grid.Column="1" Content="Check for Updates" Command="{Binding CheckForUpdatesCommand}" Padding="6,1" FontSize="10" Background="Transparent" BorderThickness="0" Foreground="#2962FF" Cursor="Hand" />
-        <TextBlock Grid.Column="2" Text="" Classes="muted" FontSize="10" HorizontalAlignment="Right" />
       </Grid>
     </Border>
   </Grid>

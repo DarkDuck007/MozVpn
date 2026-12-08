@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -26,13 +25,30 @@ namespace MozUtil.Clients
         private IPAddress? _serverIp;
         private Socket? _localSocket;
         private Socket? _remoteSocket;
-        private EndPoint? _liteNetClientLoopbackEp;
+#if NET8_0_OR_GREATER
+        private volatile SocketAddress? _liteNetClientAddress;
+        private SocketAddress? _currentTargetAddress;
+#else
+        private volatile EndPoint? _liteNetClientEndPoint;
+#endif
+        private IPEndPoint? _currentTarget;
 
         private long _cachedBucketIndex = long.MinValue;
         private int[] _cachedBucketPorts = Array.Empty<int>();
-        private int _activePortIndex;
-        private long _lastInboundTicks;
-        private uint _packetCounter;
+        // Port state. Data goes to the proven port; a pending port is being opened (route open -> probe -> confirm) and
+        // only takes over the data once the server's probe came back through it. Written by the upstream thread except
+        // _probedPort / _serverConfirmsRoutes, which the downstream thread sets when a probe arrives.
+        private long _currentBucket = long.MinValue;
+        private int _portIndex;
+        private int _currentPort;
+        private int _pendingPort;
+        private long _pendingSinceTicks;
+        private long _lastOpenSentTicks;
+        private int _probedPort;
+        private int _serverConfirmsRoutes;
+        /// <summary>When the oldest send not yet followed by a packet from the current port happened (0 = answered).</summary>
+        private long _firstUnansweredSendTicks;
+        private static readonly bool DebugLog = Environment.GetEnvironmentVariable("MOZ_ROAM_DEBUG") == "1";
 
         private int _disposed;
 
@@ -60,16 +76,24 @@ namespace MozUtil.Clients
         }
 
         public IPEndPoint? LocalRelayEndPoint { get; private set; }
+        public IPAddress? ServerIp => _serverIp;
         public uint SessionId { get; private set; }
         public string? ConnectionKey { get; private set; }
 
         public async Task<bool> InitializeAndHandshakeAsync(int timeoutMs = 10000, CancellationToken cancellationToken = default)
         {
+            _serverIp = await MZRoamProtocol.ResolveServerAddressAsync(_serverHost).ConfigureAwait(false);
+            // The relay sockets are only ever used with blocking calls on dedicated threads: on Unix a socket that has seen
+            // one async operation stays non-blocking and its synchronous calls are emulated, which costs per packet.
+            return await Task.Run(() => Handshake(timeoutMs, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+
+        private bool Handshake(int timeoutMs, CancellationToken cancellationToken)
+        {
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken);
             CancellationToken ct = linkedCts.Token;
-
-            _serverIp = await MZRoamProtocol.ResolveServerAddressAsync(_serverHost).ConfigureAwait(false);
-            AddressFamily remoteFamily = _serverIp.AddressFamily;
+            IPAddress serverIp = _serverIp!;
+            AddressFamily remoteFamily = serverIp.AddressFamily;
 
             _localSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             MZRoamProtocol.ConfigureRelaySocket(_localSocket, internetFacing: false);
@@ -84,11 +108,10 @@ namespace MozUtil.Clients
             RandomNumberGenerator.Fill(nonceBytes);
             ulong clientNonce = BitConverter.ToUInt64(nonceBytes, 0);
 
-            Logger.Log($"[MZRoam] Resolved '{_serverHost}' -> {_serverIp}. Starting UDP handshake (ports={_portCount}, interval={_intervalSeconds}s)...");
+            Logger.Log($"[MZRoam] Resolved '{_serverHost}' -> {serverIp}. Starting UDP handshake (ports={_portCount}, interval={_intervalSeconds}s)...");
 
             var sw = Stopwatch.StartNew();
             byte[] receiveBuffer = new byte[2048];
-            EndPoint anyRemote = new IPEndPoint(remoteFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
             int probeCursor = 0;
 
             while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
@@ -104,62 +127,95 @@ namespace MozUtil.Clients
                 for (int i = 0; i < batch; i++)
                 {
                     int port = ports[(probeCursor + i) % ports.Length];
-                    var destEp = new IPEndPoint(_serverIp, port);
                     try
                     {
-                        await _remoteSocket.SendToAsync(helloPacket, SocketFlags.None, destEp, ct).ConfigureAwait(false);
+                        _remoteSocket.SendTo(helloPacket, SocketFlags.None, new IPEndPoint(serverIp, port));
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                     {
                         Logger.Log($"[MZRoam] Handshake send error on port {port}: {ex.Message}");
                     }
                 }
                 probeCursor = (probeCursor + batch) % Math.Max(1, ports.Length);
 
-                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                waitCts.CancelAfter(220);
-
-                try
+                long waitUntil = sw.ElapsedMilliseconds + 220;
+                while (!ct.IsCancellationRequested)
                 {
-                    while (!waitCts.IsCancellationRequested)
+                    int remaining = (int)(waitUntil - sw.ElapsedMilliseconds);
+                    if (remaining <= 0)
+                        break;
+
+                    int received;
+                    EndPoint from = new IPEndPoint(remoteFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+                    try
                     {
-                        var res = await _remoteSocket.ReceiveFromAsync(receiveBuffer, SocketFlags.None, anyRemote, waitCts.Token).ConfigureAwait(false);
-                        if (MZRoamProtocol.TryParseAndVerifyHelloAck(
-                            receiveBuffer.AsSpan(0, res.ReceivedBytes),
-                            _seed,
-                            clientNonce,
-                            out uint sessionId,
-                            out string connKey))
-                        {
-                            SessionId = sessionId;
-                            ConnectionKey = connKey;
-                            _lastInboundTicks = DateTime.UtcNow.Ticks;
-
-                            if (res.RemoteEndPoint is IPEndPoint ackEp)
-                            {
-                                int idx = Array.IndexOf(ports, ackEp.Port);
-                                if (idx >= 0) _activePortIndex = idx;
-                                Logger.Log($"[MZRoam] Handshake succeeded via port {ackEp.Port} (SessionId=0x{sessionId:X8}).");
-                            }
-
-                            _ = Task.Run(() => LoopLocalToRemoteAsync(_cts.Token));
-                            _ = Task.Run(() => LoopRemoteToLocalAsync(_cts.Token));
-                            return true;
-                        }
+                        _remoteSocket.ReceiveTimeout = remaining;
+                        received = _remoteSocket.ReceiveFrom(receiveBuffer, 0, receiveBuffer.Length, SocketFlags.None, ref from);
                     }
-                }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-                {
-                    // Retransmit on next tick
-                }
-                catch (SocketException)
-                {
-                    await Task.Delay(100, ct).ConfigureAwait(false);
+                    catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
+                    {
+                        break; // Retransmit on next tick
+                    }
+                    catch (SocketException)
+                    {
+                        continue;
+                    }
+
+                    if (MZRoamProtocol.TryParseAndVerifyHelloAck(
+                        receiveBuffer.AsSpan(0, received),
+                        _seed,
+                        clientNonce,
+                        out uint sessionId,
+                        out string connKey))
+                    {
+                        SessionId = sessionId;
+                        ConnectionKey = connKey;
+
+                        int ackPort = ((IPEndPoint)from).Port;
+                        int idx = Array.IndexOf(ports, ackPort);
+                        if (idx >= 0) _portIndex = idx;
+                        _currentBucket = bucketIndex;
+                        UsePort(ackPort);
+                        Logger.Log($"[MZRoam] Handshake succeeded via port {ackPort} (SessionId=0x{sessionId:X8}).");
+                        // Ask for a probe on the proven port right away: an answer tells us this server confirms routes.
+                        SendRouteOpen(ackPort, DateTime.UtcNow.Ticks);
+
+                        _remoteSocket.ReceiveTimeout = RelayReceiveTimeoutMs;
+                        _localSocket.ReceiveTimeout = RelayReceiveTimeoutMs;
+                        StartRelayThread("MZRoam client upstream", LoopLocalToRemote);
+                        StartRelayThread("MZRoam client downstream", LoopRemoteToLocal);
+                        return true;
+                    }
                 }
             }
 
             Logger.Log("[MZRoam] Handshake timed out.");
             return false;
+        }
+
+        private const int RelayReceiveTimeoutMs = 1000;
+        private const int RelayBufferSize = 65536;
+        /// <summary>
+        /// Something was sent to the current port this long ago and nothing (data or route probe) has come back from it:
+        /// treat the port as unusable from this network and move to the next port of the bucket.
+        /// </summary>
+        private static readonly long UnansweredRotateTicks = TimeSpan.FromMilliseconds(1500).Ticks;
+        /// <summary>How long a pending port may stay unconfirmed before the client gives up on it (or, for servers that never probe, commits to it).</summary>
+        private static readonly long PendingTimeoutTicks = TimeSpan.FromMilliseconds(1000).Ticks;
+        private static readonly long OpenIntervalTicks = TimeSpan.FromMilliseconds(50).Ticks;
+
+        private static void StartRelayThread(string name, Action loop)
+        {
+            var thread = new Thread(() =>
+            {
+                try { loop(); }
+                catch (Exception ex) { Logger.Log($"[MZRoam] {name} stopped: {ex.Message}"); }
+            }, 256 * 1024)
+            {
+                IsBackground = true,
+                Name = name
+            };
+            thread.Start();
         }
 
         private int[] GetOrUpdateBucketPorts(long bucketIndex)
@@ -173,142 +229,279 @@ namespace MozUtil.Clients
             return _cachedBucketPorts;
         }
 
-        private int SelectTargetPort(long nowTicks)
+        /// <summary>Makes <paramref name="port"/> the data port (proven, or committed without proof).</summary>
+        private void UsePort(int port)
         {
-            long bucketIndex = MZRoamProtocol.GetBucketIndex(nowTicks, _intervalSeconds);
-            int[] ports = GetOrUpdateBucketPorts(bucketIndex);
-
-            // Rotate across the current bucket's ports if no inbound traffic has arrived recently,
-            // or periodically hop across the bucket ports to distribute traffic.
-            long sinceInboundMs = (nowTicks - Interlocked.Read(ref _lastInboundTicks)) / TimeSpan.TicksPerMillisecond;
-            uint count = Interlocked.Increment(ref _packetCounter);
-            if (sinceInboundMs > 1200 || (count % 32 == 0))
-            {
-                _activePortIndex = (int)((uint)Interlocked.Increment(ref _activePortIndex) % (uint)ports.Length);
-            }
-
-            int idx = Math.Abs(_activePortIndex) % ports.Length;
-            return ports[idx];
+            Volatile.Write(ref _currentPort, port);
+            Volatile.Write(ref _pendingPort, 0);
+            Volatile.Write(ref _probedPort, 0);
+            Volatile.Write(ref _firstUnansweredSendTicks, 0);
+            _currentTarget = new IPEndPoint(_serverIp!, port);
+#if NET8_0_OR_GREATER
+            _currentTargetAddress = _currentTarget.Serialize();
+#endif
         }
 
-        private async Task LoopLocalToRemoteAsync(CancellationToken ct)
+        private void BeginPending(int port, long nowTicks)
         {
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
-            EndPoint anyLoopback = new IPEndPoint(IPAddress.Any, 0);
+            if (port == _currentPort)
+            {
+                Volatile.Write(ref _pendingPort, 0);
+                return;
+            }
+            Volatile.Write(ref _probedPort, 0);
+            Volatile.Write(ref _pendingPort, port);
+            _pendingSinceTicks = nowTicks;
+            SendRouteOpen(port, nowTicks);
+        }
+
+        private void SendRouteOpen(int port, long nowTicks)
+        {
+            _lastOpenSentTicks = nowTicks;
+            Span<byte> open = stackalloc byte[MZRoamProtocol.RouteControlLength];
+            MZRoamProtocol.WriteRouteControl(open, RouteControlKind.Open, _typeMask, _sessionMask, SessionId, 0);
             try
             {
-                while (!ct.IsCancellationRequested && _localSocket != null && _remoteSocket != null && _serverIp != null)
+                _remoteSocket?.SendTo(open.ToArray(), SocketFlags.None, new IPEndPoint(_serverIp!, port));
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+            {
+            }
+        }
+
+        private int NextPortInBucket()
+        {
+            int[] ports = GetOrUpdateBucketPorts(_currentBucket);
+            _portIndex++;
+            return ports[(int)((uint)_portIndex % (uint)ports.Length)];
+        }
+
+        /// <summary>
+        /// One data port at a time, switched make-before-break. At each bucket boundary the same index of the new bucket
+        /// becomes pending: data stays on the proven port while route opens go to the new one, and moves only once the
+        /// server's probe has come back through it (the server moves its downstream when our confirm arrives). This covers
+        /// both NAT/firewall warm-up and ports that are filtered outright on the client's network.
+        /// Servers that do not confirm routes never probe; for them the pending port is committed after a short wait.
+        /// Only called from the upstream thread.
+        /// </summary>
+        private void SelectTargetPort(long nowTicks)
+        {
+            int pending = Volatile.Read(ref _pendingPort);
+            if (pending != 0 && Volatile.Read(ref _probedPort) == pending)
+            {
+                if (DebugLog)
+                    Logger.Log($"[MZRoam] Port {pending} confirmed after {(nowTicks - _pendingSinceTicks) / TimeSpan.TicksPerMillisecond} ms; moving data from {_currentPort}.");
+                UsePort(pending);
+                pending = 0;
+            }
+
+            long bucketIndex = MZRoamProtocol.GetBucketIndex(nowTicks, _intervalSeconds);
+            if (bucketIndex != _currentBucket)
+            {
+                _currentBucket = bucketIndex;
+                int[] ports = GetOrUpdateBucketPorts(bucketIndex);
+                BeginPending(ports[(int)((uint)_portIndex % (uint)ports.Length)], nowTicks);
+                pending = Volatile.Read(ref _pendingPort);
+            }
+
+            if (pending != 0)
+            {
+                if (nowTicks - _pendingSinceTicks > PendingTimeoutTicks)
                 {
-                    SocketReceiveFromResult result;
-                    try
+                    if (Volatile.Read(ref _serverConfirmsRoutes) != 0)
                     {
-                        result = await _localSocket.ReceiveFromAsync(buffer, SocketFlags.None, anyLoopback, ct).ConfigureAwait(false);
+                        // The server probes, so silence means this port does not work from here: try another, keep data where it is.
+                        int next = NextPortInBucket();
+                        if (DebugLog)
+                            Logger.Log($"[MZRoam] Port {pending} never answered; trying {next} (data stays on {_currentPort}).");
+                        BeginPending(next, nowTicks);
                     }
-                    catch (OperationCanceledException)
+                    else
                     {
-                        break;
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        break;
-                    }
-                    catch (SocketException)
-                    {
-                        continue;
-                    }
-
-                    if (result.ReceivedBytes <= 0)
-                        continue;
-
-                    _liteNetClientLoopbackEp = result.RemoteEndPoint;
-
-                    int targetPort = SelectTargetPort(DateTime.UtcNow.Ticks);
-                    byte[] framed = MZRoamProtocol.BuildDataPacket(
-                        _typeMask,
-                        _sessionMask,
-                        SessionId,
-                        buffer.AsSpan(0, result.ReceivedBytes));
-
-                    try
-                    {
-                        await _remoteSocket.SendToAsync(framed, SocketFlags.None, new IPEndPoint(_serverIp, targetPort), ct).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
-                    {
-                        if (_disposed != 0) break;
+                        UsePort(pending);
                     }
                 }
+                else if (nowTicks - _lastOpenSentTicks >= OpenIntervalTicks)
+                {
+                    SendRouteOpen(pending, nowTicks);
+                }
             }
-            finally
+
+            long firstUnanswered = Volatile.Read(ref _firstUnansweredSendTicks);
+            if (firstUnanswered != 0 && nowTicks - firstUnanswered > UnansweredRotateTicks)
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                // The proven port itself went dead (nothing, not even a probe answer, for a while): data is being lost
+                // anyway, so move it right away rather than make-before-break.
+                int next = Volatile.Read(ref _pendingPort);
+                if (next == 0)
+                    next = NextPortInBucket();
+                if (DebugLog)
+                    Logger.Log($"[MZRoam] No answer from port {_currentPort} for {(nowTicks - firstUnanswered) / TimeSpan.TicksPerMillisecond} ms; moving to {next}.");
+                UsePort(next);
             }
         }
 
-        private async Task LoopRemoteToLocalAsync(CancellationToken ct)
+        private void LoopLocalToRemote()
         {
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
-            EndPoint anyRemote = new IPEndPoint(
-                _serverIp?.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any,
-                0);
-
-            try
+            Socket local = _localSocket!;
+            Socket remote = _remoteSocket!;
+            // Receive each LiteNet packet right after the constant data header, then send header + packet in one go.
+            byte[] buffer = new byte[RelayBufferSize];
+            MZRoamProtocol.WriteDataHeader(buffer, _typeMask, _sessionMask, SessionId);
+            const int headerLength = MZRoamProtocol.DataHeaderLength;
+#if NET8_0_OR_GREATER
+            var from = new SocketAddress(AddressFamily.InterNetwork);
+#endif
+            while (Volatile.Read(ref _disposed) == 0)
             {
-                while (!ct.IsCancellationRequested && _localSocket != null && _remoteSocket != null)
+                int received;
+                try
                 {
-                    SocketReceiveFromResult result;
-                    try
+#if NET8_0_OR_GREATER
+                    received = local.ReceiveFrom(buffer.AsSpan(headerLength), SocketFlags.None, from);
+                    if (received > 0 && (_liteNetClientAddress == null || !_liteNetClientAddress.Equals(from)))
                     {
-                        result = await _remoteSocket.ReceiveFromAsync(buffer, SocketFlags.None, anyRemote, ct).ConfigureAwait(false);
+                        var copy = new SocketAddress(from.Family, from.Size);
+                        from.Buffer.Span.Slice(0, from.Size).CopyTo(copy.Buffer.Span);
+                        _liteNetClientAddress = copy;
                     }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        break;
-                    }
-                    catch (SocketException)
-                    {
-                        continue;
-                    }
+#else
+                    EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                    received = local.ReceiveFrom(buffer, headerLength, buffer.Length - headerLength, SocketFlags.None, ref from);
+                    if (received > 0)
+                        _liteNetClientEndPoint = from;
+#endif
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    continue;
+                }
 
-                    if (result.ReceivedBytes <= MZRoamProtocol.DataHeaderLength)
-                        continue;
+                if (received <= 0)
+                    continue;
 
-                    if (!MZRoamProtocol.TryParseDataPacket(
-                        buffer.AsSpan(0, result.ReceivedBytes),
-                        _typeMask,
-                        _sessionMask,
-                        out uint sessionId,
-                        out byte[] rawPayload))
-                    {
-                        continue;
-                    }
+                long now = DateTime.UtcNow.Ticks;
+                SelectTargetPort(now);
+                if (Volatile.Read(ref _firstUnansweredSendTicks) == 0)
+                    Volatile.Write(ref _firstUnansweredSendTicks, now);
 
+                try
+                {
+#if NET8_0_OR_GREATER
+                    remote.SendTo(buffer.AsSpan(0, headerLength + received), SocketFlags.None, _currentTargetAddress!);
+#else
+                    remote.SendTo(buffer, 0, headerLength + received, SocketFlags.None, _currentTarget!);
+#endif
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    // EMSGSIZE for LiteNet MTU probes above the path MTU (DontFragment) is expected and must stay a drop.
+                }
+            }
+        }
+
+        private void LoopRemoteToLocal()
+        {
+            Socket local = _localSocket!;
+            Socket remote = _remoteSocket!;
+            byte[] buffer = new byte[RelayBufferSize];
+            byte[] confirm = new byte[MZRoamProtocol.RouteControlLength];
+            const int headerLength = MZRoamProtocol.DataHeaderLength;
+            bool v6 = _serverIp?.AddressFamily == AddressFamily.InterNetworkV6;
+#if NET8_0_OR_GREATER
+            var from = new SocketAddress(v6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork);
+#endif
+            while (Volatile.Read(ref _disposed) == 0)
+            {
+                int received;
+                int sourcePort;
+                try
+                {
+#if NET8_0_OR_GREATER
+                    received = remote.ReceiveFrom(buffer, SocketFlags.None, from);
+                    // sockaddr_in / sockaddr_in6 both carry the port in network order right after the 2-byte family.
+                    Span<byte> raw = from.Buffer.Span;
+                    sourcePort = (raw[2] << 8) | raw[3];
+#else
+                    EndPoint from = new IPEndPoint(v6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+                    received = remote.ReceiveFrom(buffer, 0, buffer.Length, SocketFlags.None, ref from);
+                    sourcePort = ((IPEndPoint)from).Port;
+#endif
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<byte> packet = buffer.AsSpan(0, received);
+                if (MZRoamProtocol.TryReadDataHeader(packet, _typeMask, _sessionMask, out uint sessionId))
+                {
                     if (sessionId != SessionId)
                         continue;
 
-                    Interlocked.Exchange(ref _lastInboundTicks, DateTime.UtcNow.Ticks);
-
-                    EndPoint? clientEp = _liteNetClientLoopbackEp;
-                    if (clientEp == null)
-                        continue;
+                    if (sourcePort == Volatile.Read(ref _currentPort))
+                        Volatile.Write(ref _firstUnansweredSendTicks, 0);
 
                     try
                     {
-                        await _localSocket.SendToAsync(rawPayload, SocketFlags.None, clientEp, ct).ConfigureAwait(false);
+#if NET8_0_OR_GREATER
+                        SocketAddress? clientAddress = _liteNetClientAddress;
+                        if (clientAddress != null)
+                            local.SendTo(packet.Slice(headerLength), SocketFlags.None, clientAddress);
+#else
+                        EndPoint? clientEp = _liteNetClientEndPoint;
+                        if (clientEp != null)
+                            local.SendTo(buffer, headerLength, received - headerLength, SocketFlags.None, clientEp);
+#endif
                     }
-                    catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+                    catch (ObjectDisposedException)
                     {
-                        if (_disposed != 0) break;
+                        break;
+                    }
+                    catch (SocketException)
+                    {
+                    }
+                    continue;
+                }
+
+                // Route probe: the server is checking that its packets reach us through a port. Answer through that same port
+                // when it is our data port or the one we are opening; the server then moves its downstream to it.
+                if (MZRoamProtocol.TryReadRouteControl(packet, _typeMask, _sessionMask, out RouteControlKind kind, out uint probeSessionId, out uint probeId) &&
+                    kind == RouteControlKind.Probe && probeSessionId == SessionId)
+                {
+                    Volatile.Write(ref _serverConfirmsRoutes, 1);
+                    if (sourcePort == Volatile.Read(ref _pendingPort))
+                        Volatile.Write(ref _probedPort, sourcePort);
+                    else if (sourcePort == Volatile.Read(ref _currentPort))
+                        Volatile.Write(ref _firstUnansweredSendTicks, 0);
+                    else
+                        continue;
+
+                    MZRoamProtocol.WriteRouteControl(confirm, RouteControlKind.Confirm, _typeMask, _sessionMask, SessionId, probeId);
+                    try
+                    {
+                        remote.SendTo(confirm, SocketFlags.None, new IPEndPoint(_serverIp!, sourcePort));
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    catch (SocketException)
+                    {
                     }
                 }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
             }
         }
 

@@ -13,6 +13,8 @@ public sealed class AppSettings
     public string RoamSeed { get; set; } = string.Empty;
     public int RoamPortCount { get; set; } = 10;
     public int RoamIntervalSeconds { get; set; } = 10;
+    public string VlessUuid { get; set; } = VlessDefaults.DefaultUuid;
+    public string VlessPath { get; set; } = VlessDefaults.DefaultWsPath;
     public bool UseHttpProxy { get; set; }
     public bool ForceSymmetric { get; set; }
     public bool AggressivePortScan { get; set; }
@@ -33,9 +35,10 @@ public sealed class AppSettings
     // Easy mode: null = automatic (fastest-first race), otherwise the EasyServer.Key the user picked.
     public string? EasySelectedServerKey { get; set; }
     // Desktop only: route the whole system through TUN after an easy-mode connect (needs admin rights).
-    public bool EasyUseTun { get; set; }
+    public bool EasyUseTun { get; set; } = true;
     public Dictionary<string, EasyServerStats> EasyServerStats { get; set; } = new();
     public bool AndroidTunRecoveryNoticeSeen { get; set; }
+    public SplitTunnelSettings SplitTunnel { get; set; } = new();
 }
 
 public sealed class ConnectionProfile
@@ -50,6 +53,8 @@ public sealed class ConnectionProfile
     public string RoamSeed { get; set; } = string.Empty;
     public int RoamPortCount { get; set; } = 10;
     public int RoamIntervalSeconds { get; set; } = 10;
+    public string VlessUuid { get; set; } = string.Empty;
+    public string VlessPath { get; set; } = string.Empty;
     public bool UseHttpProxy { get; set; }
     public bool ForceSymmetric { get; set; }
     public bool AggressivePortScan { get; set; }
@@ -71,4 +76,17 @@ public sealed class EasyServerStats
     public double LastConnectMs { get; set; }
     public DateTimeOffset? LastSuccessUtc { get; set; }
     public DateTimeOffset? LastFailureUtc { get; set; }
+}
+
+public static class VlessDefaults
+{
+    public const string DefaultUuid = "58667c21-6a0e-4ab7-ada2-3cc57ae9aaec";
+    public const string DefaultWsPath = "/fl?ed=2560";
+}
+
+public sealed record VlessOutboundConfig(string Uuid, string WsPath)
+{
+    public static VlessOutboundConfig FromProfile(ConnectionProfile profile) => new(
+        string.IsNullOrWhiteSpace(profile.VlessUuid) ? VlessDefaults.DefaultUuid : profile.VlessUuid.Trim(),
+        string.IsNullOrWhiteSpace(profile.VlessPath) ? VlessDefaults.DefaultWsPath : profile.VlessPath.Trim());
 }

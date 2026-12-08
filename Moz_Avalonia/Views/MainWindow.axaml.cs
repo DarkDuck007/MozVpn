@@ -37,9 +37,12 @@ public partial class MainWindow : Window
         };
         DataContextChanged += (_, _) =>
         {
-            if (DataContext is MainViewModel viewModel) viewModel.ConfirmAsync = ShowConfirmationAsync;
-            if (DataContext is MainViewModel stunViewModel)
-                stunViewModel.ChooseStunNatGroupAsync = ShowStunNatGroupDialogAsync;
+            if (DataContext is MainViewModel viewModel)
+            {
+                viewModel.ConfirmAsync = ShowConfirmationAsync;
+                viewModel.ChooseStunNatGroupAsync = ShowStunNatGroupDialogAsync;
+                viewModel.RequestExitAsync = ExitAsync;
+            }
         };
     }
 
@@ -52,7 +55,10 @@ public partial class MainWindow : Window
 
     private async Task<bool> ShowConfirmationAsync(string title, string message, string acceptText)
     {
-        var accept = new Button { Content = acceptText, Classes = { "danger" }, MinWidth = 88 };
+        bool isDestructive = acceptText.Contains("Delete", System.StringComparison.OrdinalIgnoreCase)
+            || acceptText.Contains("Discard", System.StringComparison.OrdinalIgnoreCase)
+            || acceptText.Contains("Disconnect", System.StringComparison.OrdinalIgnoreCase);
+        var accept = new Button { Content = acceptText, Classes = { isDestructive ? "danger" : "accent" }, MinWidth = 88 };
         var cancel = new Button { Content = "Cancel", MinWidth = 88 };
         var dialog = new Window
         {

@@ -21,6 +21,8 @@ public sealed class EasyServer
     [JsonPropertyName("roamSeed")] public string? RoamSeed { get; set; }
     [JsonPropertyName("roamPorts")] public int RoamPorts { get; set; } = 10;
     [JsonPropertyName("roamIntervalSeconds")] public int RoamIntervalSeconds { get; set; } = 10;
+    [JsonPropertyName("vlessUuid")] public string? VlessUuid { get; set; }
+    [JsonPropertyName("vlessPath")] public string? VlessPath { get; set; }
     [JsonPropertyName("httpProxy")] public string? HttpProxy { get; set; }
     [JsonPropertyName("stunSpoofLocalAddr")] public string? StunSpoofLocalAddr { get; set; }
     [JsonPropertyName("stunSpoofPublicAddr")] public string? StunSpoofPublicAddr { get; set; }
@@ -48,6 +50,8 @@ public sealed class EasyServer
         RoamSeed = RoamSeed ?? string.Empty,
         RoamPortCount = Math.Clamp(RoamPorts, 1, 256),
         RoamIntervalSeconds = Math.Clamp(RoamIntervalSeconds, 1, 3600),
+        VlessUuid = VlessUuid ?? string.Empty,
+        VlessPath = VlessPath ?? string.Empty,
         HttpProxy = HttpProxy ?? string.Empty,
         UseHttpProxy = !string.IsNullOrWhiteSpace(HttpProxy),
         StunSpoofLocalAddr = StunSpoofLocalAddr,
@@ -71,7 +75,7 @@ internal partial class EasyServerJsonContext : JsonSerializerContext
 public static class EasyServerCatalog
 {
 
-    private static readonly string[] KnownProtocols = ["Reliable", "MZRoam", "TCP", "Unreliable", "BALETUN"];
+    private static readonly string[] KnownProtocols = ["Reliable", "VoM", "MZRoam", "TCP", "Unreliable", "BALETUN"];
 
     public static IReadOnlyList<EasyServer> Load()
     {

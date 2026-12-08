@@ -5,6 +5,7 @@ using Android.Net;
 using Android.OS;
 using Android.Util;
 using Avalonia.Android;
+using Moz_Avalonia.Models;
 using Moz_Avalonia.Services;
 
 namespace Moz_Avalonia.Android;
@@ -20,6 +21,12 @@ public class MainActivity : AvaloniaMainActivity
 {
     private int _pendingSocksPort = 64900;
     private string? _pendingProfileName;
+    private string? _pendingServerAddress;
+    private string? _pendingRemotePeerIp;
+    private SplitTunnelSettings? _pendingSplitTunnel;
+    private VlessOutboundConfig? _pendingVlessOutbound;
+    private int _pendingProxySocksInboundPort;
+    private int _pendingProxyHttpInboundPort;
     private long _activityStart;
     private bool _reportedFullyDrawn;
 
@@ -27,8 +34,9 @@ public class MainActivity : AvaloniaMainActivity
     {
         _activityStart = SystemClock.ElapsedRealtime();
         Moz_Avalonia.App.AndroidStartupProgress += OnStartupProgress;
-        // Register the Android implementation of our VPN controller with this Activity context
+        // Register the Android implementations of our VPN controller and app discovery with this Activity context
         Moz_Avalonia.App.VpnManager = new AndroidVpnServiceManager(this);
+        Moz_Avalonia.App.AppDiscovery = new AndroidAppDiscoveryService(this);
 
         base.OnCreate(savedInstanceState);
 
@@ -65,20 +73,26 @@ public class MainActivity : AvaloniaMainActivity
         base.OnDestroy();
     }
 
-    public void StartVpnWithPermission(string profileName, int socksPort)
+    public void StartVpnWithPermission(string profileName, int socksPort, string? serverAddress = null, SplitTunnelSettings? splitTunnel = null, string? remotePeerIp = null, VlessOutboundConfig? vlessOutbound = null, int proxySocksInboundPort = 0, int proxyHttpInboundPort = 0)
     {
         var intent = VpnService.Prepare(this);
         if (intent != null)
         {
             _pendingProfileName = profileName;
             _pendingSocksPort = socksPort;
+            _pendingServerAddress = serverAddress;
+            _pendingRemotePeerIp = remotePeerIp;
+            _pendingSplitTunnel = splitTunnel;
+            _pendingVlessOutbound = vlessOutbound;
+            _pendingProxySocksInboundPort = proxySocksInboundPort;
+            _pendingProxyHttpInboundPort = proxyHttpInboundPort;
             StartActivityForResult(intent, 0);
             return;
         }
 
         // Already has permission, start service directly
         var manager = Moz_Avalonia.App.VpnManager as AndroidVpnServiceManager;
-        manager?.StartServiceDirectly(profileName, socksPort);
+        manager?.StartServiceDirectly(profileName, socksPort, serverAddress, splitTunnel, remotePeerIp, vlessOutbound, proxySocksInboundPort, proxyHttpInboundPort);
     }
 
     protected override void OnActivityResult(int requestCode, Result resultCode, Intent? data)
@@ -87,8 +101,14 @@ public class MainActivity : AvaloniaMainActivity
         if (requestCode == 0 && resultCode == Result.Ok && _pendingProfileName != null)
         {
             var manager = Moz_Avalonia.App.VpnManager as AndroidVpnServiceManager;
-            manager?.StartServiceDirectly(_pendingProfileName, _pendingSocksPort);
+            manager?.StartServiceDirectly(_pendingProfileName, _pendingSocksPort, _pendingServerAddress, _pendingSplitTunnel, _pendingRemotePeerIp, _pendingVlessOutbound, _pendingProxySocksInboundPort, _pendingProxyHttpInboundPort);
             _pendingProfileName = null;
+            _pendingServerAddress = null;
+            _pendingRemotePeerIp = null;
+            _pendingSplitTunnel = null;
+            _pendingVlessOutbound = null;
+            _pendingProxySocksInboundPort = 0;
+            _pendingProxyHttpInboundPort = 0;
         }
     }
 }

@@ -36,6 +36,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         (_, _, _) => Task.FromResult(true);
     public Func<IReadOnlyList<StunNatGroup>, Task<StunNatGroup?>> ChooseStunNatGroupAsync { get; set; } =
         groups => Task.FromResult<StunNatGroup?>(groups.OrderByDescending(x => x.Count).FirstOrDefault());
+    public Func<Task>? RequestExitAsync { get; set; }
 
     public MainViewModel()
     {
@@ -51,7 +52,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         foreach (var channel in Enumerable.Range(1, 64)) ChannelOptions.Add(channel);
         Easy = new EasyModeViewModel(EasyServerCatalog.Load(), () => _settings, SaveAsync, ResolveAutoStunAsync,
             ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus,
-            active => IsVpnActive = active);
+            active => IsVpnActive = active, EnsureWindowsAdminForTunAsync);
         if (!OperatingSystem.IsAndroid())
         {
             ApplyCatalogs(ResourceCatalog.LoadServers(), ResourceCatalog.Load("StunList.txt"));
@@ -73,7 +74,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public ObservableCollection<string> ServerOptions { get; } = [];
     public ObservableCollection<string> StunOptions { get; } = [];
     public ObservableCollection<string> HttpProxyOptions { get; } = [];
-    public ObservableCollection<string> TransportOptions { get; } = ["Reliable", "MZRoam", "Unreliable", "TCP", "BALETUN"];
+    public ObservableCollection<string> TransportOptions { get; } = ["Reliable", "VoM", "MZRoam", "Unreliable", "TCP", "BALETUN"];
     public ObservableCollection<int> ChannelOptions { get; } = [];
     public ObservableCollection<ConnectionViewModel> Connections { get; } = [];
     public ObservableCollection<StunProbeResult> StunResults { get; } = [];
@@ -89,6 +90,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public string SaveAndConnectButtonText => IsEditing ? "Save & connect" : "Add & connect";
     public double ConnectionRailWidth => IsEditorOpen ? 190 : 350;
     public string EditorToggleText => IsEditorOpen ? "‹ Close editor" : "＋ New connection";
+    public string SplitTunnelSummary => _settings.SplitTunnel.GetSummary();
 
     [ObservableProperty] private ConnectionViewModel? _selectedConnection;
     [ObservableProperty] private ConnectionViewModel? _editingConnection;
@@ -101,6 +103,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty] private string _roamSeed = string.Empty;
     [ObservableProperty] private int _roamPortCount = 10;
     [ObservableProperty] private int _roamIntervalSeconds = 10;
+    [ObservableProperty] private string _vlessUuid = VlessDefaults.DefaultUuid;
+    [ObservableProperty] private string _vlessPath = VlessDefaults.DefaultWsPath;
     [ObservableProperty] private bool _useHttpProxy;
     [ObservableProperty] private bool _forceSymmetric;
     [ObservableProperty] private bool _aggressivePortScan;
@@ -127,6 +131,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty] private string _stunTestSummary = "Ready to test all configured STUN servers.";
 
     public bool IsMZRoamSelected => SelectedTransport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase);
+    public bool IsVoMSelected => SelectedTransport.Equals("VoM", StringComparison.OrdinalIgnoreCase);
     public string RoamSeedPlaceholder => FindBuiltInServer(ServerAddress)?.HasRoamSeed == true
         ? "Using predefined server seed (optional override)"
         : "Shared server seed";
@@ -142,6 +147,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     partial void OnSelectedTransportChanged(string value)
     {
         OnPropertyChanged(nameof(IsMZRoamSelected));
+        OnPropertyChanged(nameof(IsVoMSelected));
         OnPropertyChanged(nameof(RoamSeedPlaceholder));
     }
 
@@ -194,6 +200,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 #else
         _settings = await _settingsStore.LoadAsync();
 #endif
+        _settings.SplitTunnel ??= new SplitTunnelSettings();
+        _settings.SplitTunnel.MigrateLegacyMode();
+        OnPropertyChanged(nameof(SplitTunnelSummary));
         ServerAddress = _settings.ServerAddress;
         StunServer = _settings.StunServer;
         HttpProxy = _settings.HttpProxy;
@@ -202,6 +211,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         RoamSeed = _settings.RoamSeed ?? string.Empty;
         RoamPortCount = Math.Clamp(_settings.RoamPortCount > 0 ? _settings.RoamPortCount : 10, 1, 256);
         RoamIntervalSeconds = Math.Clamp(_settings.RoamIntervalSeconds > 0 ? _settings.RoamIntervalSeconds : 10, 1, 3600);
+        VlessUuid = string.IsNullOrWhiteSpace(_settings.VlessUuid) ? VlessDefaults.DefaultUuid : _settings.VlessUuid;
+        VlessPath = string.IsNullOrWhiteSpace(_settings.VlessPath) ? VlessDefaults.DefaultWsPath : _settings.VlessPath;
         UseHttpProxy = _settings.UseHttpProxy;
         ForceSymmetric = _settings.ForceSymmetric;
         AggressivePortScan = _settings.AggressivePortScan;
@@ -473,17 +484,21 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         }
 
         // Start the OS VPN Service (pointing to this connection's SocksPort and server address)
+        if (!await EnsureWindowsAdminForTunAsync())
+            return;
+
         StatusMessage = $"Activating TUN Tunnel for {connection.Name}...";
         try
         {
             if (App.VpnManager is Services.DesktopVpnServiceManager desktopVpn)
             {
-                await desktopVpn.StartVpnAsync(connection.Name, connection.SocksPort, connection.ServerAddress);
+                await desktopVpn.StartVpnAsync(connection.Name, connection.TunUpstreamPort, connection.ServerAddress, _settings.SplitTunnel, connection.ConnectedRemoteIp, connection.VlessOutbound);
             }
             else
             {
                 App.VpnManager.UpdateNotificationStatus(connection.VpnNotificationText(connection.IsConnected));
-                App.VpnManager.StartVpn(connection.Name, connection.Manager?.SocksPort ?? connection.SocksPort, connection.ServerAddress);
+                App.VpnManager.StartVpn(connection.Name, connection.TunUpstreamPort, connection.ServerAddress, _settings.SplitTunnel, connection.ConnectedRemoteIp, connection.VlessOutbound,
+                    connection.IsVoM ? connection.SocksPort : 0, connection.IsVoM ? connection.HttpPort : 0);
             }
 
             IsVpnActive = App.VpnManager.IsVpnRunning;
@@ -496,6 +511,164 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             foreach (var c in Connections) c.RefreshVpnButtonText();
             StatusMessage = $"TUN Error: {ex.Message}";
             MozUtil.Logger.Log($"[MainViewModel TUN] Error: {ex.Message}");
+        }
+    }
+
+    public async Task<bool> EnsureWindowsAdminForTunAsync()
+    {
+        if (!OperatingSystem.IsWindows())
+            return true;
+
+        if (Services.Vpn.WindowsVpnBackend.IsAdministrator())
+            return true;
+
+        bool relaunch = await ConfirmAsync(
+            "Administrator Rights Required",
+            "TUN mode on Windows requires administrator privileges to create the virtual network adapter.\n\nWould you like to relaunch MozVPN as Administrator?",
+            "Relaunch as Admin");
+
+        if (!relaunch)
+        {
+            StatusMessage = "TUN requires administrator rights on Windows.";
+            return false;
+        }
+
+        if (Services.Vpn.WindowsVpnBackend.TryRelaunchAsAdministrator(out var error))
+        {
+            StatusMessage = "Relaunching MozVPN as Administrator…";
+            if (RequestExitAsync is not null)
+                await RequestExitAsync();
+            return false;
+        }
+
+        StatusMessage = error ?? "Could not relaunch MozVPN as Administrator.";
+        await ShowMessageAsync("Administrator Rights Required",
+            $"{StatusMessage}\n\nYou can also right-click MozVPN and choose \"Run as administrator\".");
+        return false;
+    }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowSimpleView), nameof(ShowAdvancedView), nameof(ShowAdvancedHeaderControls))]
+    private bool _isSettingsOpen;
+
+    [ObservableProperty] private SplitTunnelViewModel? _settingsViewModel;
+
+    public bool ShowSimpleView => IsSimpleMode && !IsSettingsOpen;
+    public bool ShowAdvancedView => !IsSimpleMode && !IsSettingsOpen;
+    public bool ShowAdvancedHeaderControls => !IsSimpleMode && !IsSettingsOpen;
+
+    [RelayCommand]
+    private async Task ToggleSettingsAsync()
+    {
+        if (IsSettingsOpen)
+        {
+            await CloseSettingsWithPromptAsync();
+        }
+        else
+        {
+            OpenSettingsPage();
+        }
+    }
+
+    private async Task CloseSettingsWithPromptAsync()
+    {
+        var vm = SettingsViewModel;
+        if (vm is not null && vm.HasUnsavedChanges)
+        {
+            bool apply = await ConfirmAsync(
+                "Unsaved Settings",
+                "You have unsaved changes in Settings. Apply them before closing?",
+                "Apply");
+            if (apply)
+            {
+                await ApplyAndCloseSettingsAsync(vm);
+                return;
+            }
+        }
+        CloseSettingsPage();
+    }
+
+    [RelayCommand]
+    private void OpenSplitTunnel() => OpenSettingsPage();
+
+    private void OpenSettingsPage()
+    {
+        if (SettingsViewModel is not null)
+            SettingsViewModel.CloseRequested -= OnSettingsCloseRequested;
+
+        var vm = new SplitTunnelViewModel(_settings.SplitTunnel);
+        vm.CloseRequested += OnSettingsCloseRequested;
+        SettingsViewModel = vm;
+        IsSettingsOpen = true;
+    }
+
+    private void CloseSettingsPage()
+    {
+        if (SettingsViewModel is not null)
+        {
+            SettingsViewModel.CloseRequested -= OnSettingsCloseRequested;
+            SettingsViewModel = null;
+        }
+        IsSettingsOpen = false;
+    }
+
+    private async void OnSettingsCloseRequested(bool saved)
+    {
+        var vm = SettingsViewModel;
+        if (!saved || vm is null)
+        {
+            CloseSettingsPage();
+            return;
+        }
+        await ApplyAndCloseSettingsAsync(vm);
+    }
+
+    private async Task ApplyAndCloseSettingsAsync(SplitTunnelViewModel vm)
+    {
+        CloseSettingsPage();
+
+        _settings.SplitTunnel = vm.BuildResult();
+        OnPropertyChanged(nameof(SplitTunnelSummary));
+        await SaveAsync();
+
+        if (!_settings.SplitTunnel.KillSwitch)
+        {
+            if (Easy.IsKillSwitchHoldingTun)
+            {
+                await Easy.StopKillSwitchTunnelAsync();
+            }
+            else if (App.VpnManager is { IsVpnRunning: true } runningVpn)
+            {
+                var owner = Connections.FirstOrDefault(c => string.Equals(c.Name, runningVpn.ActiveProfileName, StringComparison.Ordinal));
+                if (owner is not null && !owner.IsConnected)
+                {
+                    if (runningVpn is DesktopVpnServiceManager desktop)
+                        await desktop.StopVpnAsync();
+                    else
+                        runningVpn.StopVpn();
+                    IsVpnActive = false;
+                    foreach (var c in Connections) c.RefreshVpnButtonText();
+                }
+            }
+        }
+
+        if (App.VpnManager is { IsVpnRunning: true } vpn)
+        {
+            StatusMessage = "Applying TUN & split-tunneling settings to active tunnel…";
+            try
+            {
+                await vpn.RestartIfRunningAsync(_settings.SplitTunnel);
+                StatusMessage = $"Settings updated ({SplitTunnelSummary}).";
+            }
+            catch (Exception ex)
+            {
+                StatusMessage = $"Saved settings, but tunnel restart failed: {ex.Message}";
+                MozUtil.Logger.Log($"[SplitTunnel] Restart error: {ex.Message}");
+            }
+        }
+        else
+        {
+            StatusMessage = $"Settings saved ({SplitTunnelSummary}).";
         }
     }
 
@@ -524,6 +697,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             : (profile.RoamSeed ?? string.Empty);
         RoamPortCount = profile.RoamPortCount > 0 ? profile.RoamPortCount : (builtIn?.RoamPortCount ?? 10);
         RoamIntervalSeconds = profile.RoamIntervalSeconds > 0 ? profile.RoamIntervalSeconds : (builtIn?.RoamIntervalSeconds ?? 10);
+        VlessUuid = string.IsNullOrWhiteSpace(profile.VlessUuid) ? VlessDefaults.DefaultUuid : profile.VlessUuid;
+        VlessPath = string.IsNullOrWhiteSpace(profile.VlessPath) ? VlessDefaults.DefaultWsPath : profile.VlessPath;
         UseHttpProxy = profile.UseHttpProxy;
         ForceSymmetric = profile.ForceSymmetric;
         AggressivePortScan = profile.AggressivePortScan;
@@ -1181,6 +1356,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         _settings.RoamSeed = RoamSeed;
         _settings.RoamPortCount = Math.Clamp(RoamPortCount, 1, 256);
         _settings.RoamIntervalSeconds = Math.Clamp(RoamIntervalSeconds, 1, 3600);
+        _settings.VlessUuid = VlessUuid.Trim();
+        _settings.VlessPath = VlessPath.Trim();
         _settings.UseHttpProxy = UseHttpProxy;
         _settings.ForceSymmetric = ForceSymmetric;
         _settings.AggressivePortScan = AggressivePortScan;
@@ -1209,7 +1386,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     private ConnectionViewModel AddProfile(ConnectionProfile profile, (int Socks, int Http)? reservedPorts = null)
     {
         var connection = new ConnectionViewModel(profile, Connections.Count, ResolveAutoStunAsync,
-            ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus, reservedPorts);
+            ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus, reservedPorts,
+            HandleAdvancedConnectionDisconnectedAsync);
         Connections.Add(connection);
         SelectedConnection ??= connection;
         OnPropertyChanged(nameof(HasConnections));
@@ -1222,9 +1400,25 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         if (index < 0) return AddProfile(profile);
         await oldConnection.DisposeAsync();
         var replacement = new ConnectionViewModel(profile, index, ResolveAutoStunAsync,
-            ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus);
+            ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus,
+            onDisconnected: HandleAdvancedConnectionDisconnectedAsync);
         Connections[index] = replacement;
         return replacement;
+    }
+
+    private async Task HandleAdvancedConnectionDisconnectedAsync(ConnectionViewModel connection)
+    {
+        if (_settings.SplitTunnel.KillSwitch) return;
+        var vpn = App.VpnManager;
+        if (vpn is null || !vpn.IsVpnRunning || !string.Equals(vpn.ActiveProfileName, connection.Name, StringComparison.Ordinal))
+            return;
+        if (vpn is DesktopVpnServiceManager desktop)
+            await desktop.StopVpnAsync();
+        else
+            vpn.StopVpn();
+        IsVpnActive = false;
+        foreach (var c in Connections) c.RefreshVpnButtonText();
+        StatusMessage = $"TUN tunnel stopped because {connection.Name} disconnected.";
     }
 
     private async Task ClearSystemProxyForConnectionAsync(ConnectionViewModel connection)
@@ -1279,6 +1473,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             RoamSeed = effectiveSeed,
             RoamPortCount = Math.Clamp(RoamPortCount, 1, 256),
             RoamIntervalSeconds = Math.Clamp(RoamIntervalSeconds, 1, 3600),
+            VlessUuid = IsVoMSelected ? VlessUuid.Trim() : string.Empty,
+            VlessPath = IsVoMSelected ? VlessPath.Trim() : string.Empty,
             UseHttpProxy = UseHttpProxy,
             ForceSymmetric = ForceSymmetric,
             AggressivePortScan = AggressivePortScan,
@@ -1296,6 +1492,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         string.Equals(current.RoamSeed, draft.RoamSeed, StringComparison.Ordinal) &&
         current.RoamPortCount == draft.RoamPortCount &&
         current.RoamIntervalSeconds == draft.RoamIntervalSeconds &&
+        string.Equals(current.VlessUuid, draft.VlessUuid, StringComparison.Ordinal) &&
+        string.Equals(current.VlessPath, draft.VlessPath, StringComparison.Ordinal) &&
         current.UseHttpProxy == draft.UseHttpProxy &&
         current.ForceSymmetric == draft.ForceSymmetric &&
         current.AggressivePortScan == draft.AggressivePortScan &&
@@ -1313,6 +1511,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         RoamSeed = _settings.RoamSeed ?? string.Empty;
         RoamPortCount = Math.Clamp(_settings.RoamPortCount > 0 ? _settings.RoamPortCount : 10, 1, 256);
         RoamIntervalSeconds = Math.Clamp(_settings.RoamIntervalSeconds > 0 ? _settings.RoamIntervalSeconds : 10, 1, 3600);
+        VlessUuid = string.IsNullOrWhiteSpace(_settings.VlessUuid) ? VlessDefaults.DefaultUuid : _settings.VlessUuid;
+        VlessPath = string.IsNullOrWhiteSpace(_settings.VlessPath) ? VlessDefaults.DefaultWsPath : _settings.VlessPath;
         UseHttpProxy = _settings.UseHttpProxy;
         ForceSymmetric = _settings.ForceSymmetric;
         AggressivePortScan = _settings.AggressivePortScan;
@@ -1374,6 +1574,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
     /// <summary>True for the one-button simple view (always the startup view); false for the advanced view.</summary>
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowSimpleView), nameof(ShowAdvancedView), nameof(ShowAdvancedHeaderControls))]
     private bool _isSimpleMode = true;
 
     /// <summary>One-button connection mode; the default interface.</summary>
@@ -1453,6 +1654,12 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [RelayCommand]
     private async Task ToggleViewAsync()
     {
+        if (IsSettingsOpen)
+        {
+            await CloseSettingsWithPromptAsync();
+            return;
+        }
+
         if (!IsSimpleMode)
         {
             IsSimpleMode = true;
@@ -1465,7 +1672,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             const string title = "Disconnect first?";
             var message = Easy.IsConnected
                 ? $"You are connected to {Easy.ActiveServerName}. Disconnect before switching to Advanced mode."
-                : "A connection attempt is running. Stop it before switching to Advanced mode.";
+                : Easy.IsKillSwitchHoldingTun
+                    ? "Killswitch is keeping the TUN tunnel active. Stop it before switching to Advanced mode."
+                    : "A connection attempt is running. Stop it before switching to Advanced mode.";
             const string accept = "Disconnect and switch";
             var confirmed = OperatingSystem.IsAndroid()
                 ? await ShowDialogAsync(title, message, accept, showCancel: true)

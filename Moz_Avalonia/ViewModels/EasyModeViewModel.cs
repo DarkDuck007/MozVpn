@@ -57,12 +57,14 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
     private readonly Func<bool> _isUiVisible;
     private readonly Action<string, string> _notify;
     private readonly Action<bool> _setVpnActive;
+    private readonly Func<Task<bool>> _ensureWindowsAdminForTun;
     private CancellationTokenSource? _raceCts;
     private bool _userDisconnecting;
+    private string? _easyTunProfileName;
 
     public EasyModeViewModel(IReadOnlyList<EasyServer> catalog, Func<AppSettings> settings, Func<Task> save,
         Func<Task<string>> resolveStun, Func<ConnectionViewModel, Task> clearSystemProxy, Func<bool> isUiVisible,
-        Action<string, string> notify, Action<bool> setVpnActive)
+        Action<string, string> notify, Action<bool> setVpnActive, Func<Task<bool>> ensureWindowsAdminForTun)
     {
         _catalog = catalog;
         _settings = settings;
@@ -72,6 +74,7 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         _isUiVisible = isUiVisible;
         _notify = notify;
         _setVpnActive = setVpnActive;
+        _ensureWindowsAdminForTun = ensureWindowsAdminForTun;
 
         ServerOptions.Add(new EasyServerOption(null));
         foreach (var server in catalog) ServerOptions.Add(new EasyServerOption(server));
@@ -99,7 +102,8 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
     public string SystemProxyButtonText => IsSystemProxyActive ? "Stop Windows proxy" : "Use as Windows proxy";
     [ObservableProperty] private string _activeServerName = string.Empty;
     [ObservableProperty] private EasyServerOption _selectedOption;
-    [ObservableProperty] private bool _useTun;
+    [ObservableProperty] private bool _useTun = true;
+    [ObservableProperty] private bool _isKillSwitchHoldingTun;
 
     public bool IsIdleArt => State is EasyState.Idle or EasyState.Connecting;
     public bool IsConnectedArt => State == EasyState.Connected;
@@ -154,6 +158,8 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         if (_applyingTun || OperatingSystem.IsAndroid()) return;
         if (State == EasyState.Connected && ActiveConnection is { } connection)
             _ = ApplyTunToLiveConnectionAsync(connection, value);
+        else if (!value && IsKillSwitchHoldingTun)
+            _ = StopKillSwitchTunnelAsync();
     }
 
     private async Task ApplyTunToLiveConnectionAsync(ConnectionViewModel connection, bool enable)
@@ -163,6 +169,11 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         {
             if (enable)
             {
+                if (OperatingSystem.IsWindows() && !await _ensureWindowsAdminForTun())
+                {
+                    SetUseTunSilently(false);
+                    return;
+                }
                 await StartSystemTunnelAsync(connection);
                 var vpn = App.VpnManager;
                 var running = vpn is { IsVpnRunning: true } && vpn.ActiveProfileName == connection.Name;
@@ -210,8 +221,8 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         }
     }
 
-    /// <summary>True while a race is running or a connection is up.</summary>
-    public bool IsActive => State is EasyState.Connecting or EasyState.Connected;
+    /// <summary>True while a race is running, a connection is up, or killswitch is holding the TUN active.</summary>
+    public bool IsActive => State is EasyState.Connecting or EasyState.Connected || IsKillSwitchHoldingTun;
 
     /// <summary>Cancels a running race or disconnects, and waits until easy mode is idle.</summary>
     public async Task StopAsync()
@@ -221,10 +232,41 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
             await DisconnectAsync();
             return;
         }
-        if (State != EasyState.Connecting) return;
-        _raceCts?.Cancel();
-        for (var i = 0; i < 100 && State == EasyState.Connecting; i++)
-            await Task.Delay(100);
+        if (State == EasyState.Connecting)
+        {
+            _raceCts?.Cancel();
+            for (var i = 0; i < 100 && State == EasyState.Connecting; i++)
+                await Task.Delay(100);
+        }
+        if (IsKillSwitchHoldingTun)
+        {
+            await StopKillSwitchTunnelAsync();
+        }
+    }
+
+    [RelayCommand]
+    public async Task StopKillSwitchTunnelAsync()
+    {
+        var vpn = App.VpnManager;
+        if (vpn is not null && vpn.IsVpnRunning &&
+            !string.IsNullOrEmpty(_easyTunProfileName) &&
+            string.Equals(vpn.ActiveProfileName, _easyTunProfileName, StringComparison.Ordinal))
+        {
+            try
+            {
+                if (vpn is DesktopVpnServiceManager desktop) await desktop.StopVpnAsync();
+                else vpn.StopVpn();
+            }
+            catch (Exception ex)
+            {
+                MozUtil.Logger.Log($"[EasyMode] Could not stop killswitch TUN: {ex.Message}");
+            }
+        }
+        _easyTunProfileName = null;
+        IsKillSwitchHoldingTun = false;
+        _setVpnActive(false);
+        if (State == EasyState.Failed)
+            StatusDetail = "Tunnel stopped. Tap to reconnect.";
     }
 
     private async Task ConnectAsync()
@@ -235,6 +277,15 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
             StatusTitle = "No servers configured";
             StatusDetail = "Resources/EasyServers.json is empty.";
             return;
+        }
+
+        if (OperatingSystem.IsWindows() && UseTun)
+        {
+            if (!await _ensureWindowsAdminForTun())
+            {
+                StatusDetail = "Turn off TUN to connect without administrator rights, or relaunch as Administrator.";
+                return;
+            }
         }
 
         var candidates = SelectedOption?.Server is { } pinned ? new[] { pinned } : RankServers();
@@ -279,6 +330,7 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
 
         var connection = winner.Connection;
         connection.IsBackgroundAttempt = false;
+        await connection.EnsureVoMProxyStartedAsync();
         ActiveConnection = connection;
         ActiveServerName = $"{winner.Server.Name} · {winner.Server.ProtocolLabel}";
         connection.PropertyChanged += OnActiveConnectionChanged;
@@ -330,11 +382,25 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
 
         // The tunnel dropped and MozManager gave up reconnecting.
         connection.PropertyChanged -= OnActiveConnectionChanged;
-        await StopSystemTunnelAsync(connection);
+        var vpn = App.VpnManager;
+        var ownsRunningTun = vpn is { IsVpnRunning: true } && string.Equals(vpn.ActiveProfileName, connection.Name, StringComparison.Ordinal);
+        var keepTunForKillSwitch = _settings().SplitTunnel.KillSwitch && ownsRunningTun;
+        if (!keepTunForKillSwitch)
+        {
+            await StopSystemTunnelAsync(connection);
+        }
+        else
+        {
+            _easyTunProfileName = connection.Name;
+            IsKillSwitchHoldingTun = true;
+            _setVpnActive(true);
+        }
         ActiveConnection = null;
         State = EasyState.Failed;
         StatusTitle = "Connection lost";
-        StatusDetail = $"{ActiveServerName} stopped responding. Tap to reconnect.";
+        StatusDetail = keepTunForKillSwitch
+            ? $"{ActiveServerName} stopped responding. Killswitch is keeping the tunnel active to prevent IP leaks."
+            : $"{ActiveServerName} stopped responding. Tap to reconnect.";
         await connection.DisposeAsync();
     }
 
@@ -546,29 +612,55 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         var vpn = App.VpnManager;
         if (vpn is null) return;
         var wantTun = OperatingSystem.IsAndroid() || UseTun;
-        if (!wantTun) return;
+        if (!wantTun)
+        {
+            if (IsKillSwitchHoldingTun)
+                await StopKillSwitchTunnelAsync();
+            return;
+        }
 
         if (vpn.IsVpnRunning)
         {
-            if (vpn.ActiveProfileName == connection.Name) return;
-            if (!StatusDetail.Contains("TUN already in use", StringComparison.Ordinal))
-                StatusDetail += " · TUN already in use by another profile";
-            return;
+            if (IsKillSwitchHoldingTun &&
+                !string.IsNullOrEmpty(_easyTunProfileName) &&
+                string.Equals(vpn.ActiveProfileName, _easyTunProfileName, StringComparison.Ordinal))
+            {
+                // Replace the killswitch-held TUN with the new connection's port/server/config.
+                // On desktop, stop first so sing-box restarts with the new config; on Android,
+                // StartVpn swaps or reuses the running VpnService session in-place.
+                if (vpn is DesktopVpnServiceManager desktopStop)
+                    await desktopStop.StopVpnAsync();
+                IsKillSwitchHoldingTun = false;
+                _easyTunProfileName = null;
+            }
+            else
+            {
+                if (vpn.ActiveProfileName == connection.Name) return;
+                if (!StatusDetail.Contains("TUN already in use", StringComparison.Ordinal))
+                    StatusDetail += " · TUN already in use by another profile";
+                return;
+            }
         }
 
         try
         {
             vpn.UpdateNotificationStatus(connection.VpnNotificationText(true));
+            var split = _settings().SplitTunnel;
             if (vpn is DesktopVpnServiceManager desktop)
-                await desktop.StartVpnAsync(connection.Name, connection.SocksPort, connection.ServerAddress);
+                await desktop.StartVpnAsync(connection.Name, connection.TunUpstreamPort, connection.ServerAddress, split, connection.ConnectedRemoteIp, connection.VlessOutbound);
             else
-                vpn.StartVpn(connection.Name, connection.Manager?.SocksPort ?? connection.SocksPort,
-                    connection.ServerAddress);
+                vpn.StartVpn(connection.Name, connection.TunUpstreamPort,
+                    connection.ServerAddress, split, connection.ConnectedRemoteIp, connection.VlessOutbound,
+                    connection.IsVoM ? connection.SocksPort : 0, connection.IsVoM ? connection.HttpPort : 0);
+            _easyTunProfileName = vpn.IsVpnRunning ? connection.Name : null;
+            IsKillSwitchHoldingTun = false;
             _setVpnActive(vpn.IsVpnRunning);
             connection.RefreshVpnButtonText();
         }
         catch (Exception ex)
         {
+            _easyTunProfileName = null;
+            IsKillSwitchHoldingTun = false;
             _setVpnActive(false);
             StatusDetail = $"Connected, but the system-wide tunnel failed: {ex.Message}. The proxy below still works.";
         }
@@ -588,6 +680,8 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         {
             MozUtil.Logger.Log($"[EasyMode] Could not stop TUN: {ex.Message}");
         }
+        _easyTunProfileName = null;
+        IsKillSwitchHoldingTun = false;
         _setVpnActive(false);
     }
 
@@ -600,6 +694,10 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
             await StopSystemTunnelAsync(connection);
             await connection.DisposeAsync();
             ActiveConnection = null;
+        }
+        if (IsKillSwitchHoldingTun)
+        {
+            await StopKillSwitchTunnelAsync();
         }
     }
 }

@@ -43,6 +43,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Moz_Avalonia.Android", "Moz
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Moz_Avalonia.Android.Bindings", "Moz_Avalonia.Android.Bindings\Moz_Avalonia.Android.Bindings.csproj", "{4B3E1DFF-77AB-4543-AD5C-FF29CE213340}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "CFScan", "CFScan", "{406E32AA-3119-2566-D448-CA9F9F68E567}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CFScan", "CFScan\CFScan\CFScan.csproj", "{87278FD4-C583-40E2-9D45-797A78505F22}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -365,12 +369,29 @@ Global
 		{4B3E1DFF-77AB-4543-AD5C-FF29CE213340}.Release|x64.Build.0 = Release|Any CPU
 		{4B3E1DFF-77AB-4543-AD5C-FF29CE213340}.Release|x86.ActiveCfg = Release|Any CPU
 		{4B3E1DFF-77AB-4543-AD5C-FF29CE213340}.Release|x86.Build.0 = Release|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Debug|ARM32.ActiveCfg = Debug|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Debug|ARM32.Build.0 = Debug|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Debug|x64.Build.0 = Debug|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Debug|x86.Build.0 = Debug|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Release|Any CPU.Build.0 = Release|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Release|ARM32.ActiveCfg = Release|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Release|ARM32.Build.0 = Release|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Release|x64.ActiveCfg = Release|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Release|x64.Build.0 = Release|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Release|x86.ActiveCfg = Release|Any CPU
+		{87278FD4-C583-40E2-9D45-797A78505F22}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{6B1EFBF3-C14C-4145-88F8-8FDA94E1BB59} = {95AFAF5C-09ED-49D7-AE8C-9CA665A4EFBD}
+		{87278FD4-C583-40E2-9D45-797A78505F22} = {406E32AA-3119-2566-D448-CA9F9F68E567}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {14D40078-7F02-485B-B5DD-3C182852ABC1}

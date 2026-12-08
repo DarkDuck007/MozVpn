@@ -3,43 +3,108 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
-using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Moz_Avalonia.Models;
 
 namespace Moz_Avalonia.Services.Vpn;
 
 [SupportedOSPlatform("windows")]
 public class WindowsVpnBackend : IVpnBackend
 {
-    private const string AdapterName = "MozTun";
-    private const string Device = "tun://" + AdapterName;
-    private const string AdapterAddress = "10.254.254.1";
-    private const string TunnelNextHop = "10.254.254.2";
-    private const string HostMask = "255.255.255.255";
-    private const string SplitDefaultMask = "128.0.0.0";
-
-    private readonly DohForwarderService _dohService = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly Stack<WindowsRoute> _addedRoutes = new();
     private Process? _helperProcess;
+    private string? _configPath;
     private volatile bool _isRunning;
 
-    public bool IsRunning => _isRunning;
+    public bool IsRunning => _isRunning && _helperProcess != null && !_helperProcess.HasExited;
 
-    public async Task StartAsync(string serverAddress, int socksPort, CancellationToken cancellationToken = default)
+    public static bool IsAdministrator()
+    {
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryRelaunchAsAdministrator(out string? error)
+    {
+        error = null;
+        if (!OperatingSystem.IsWindows())
+        {
+            error = "Elevation is only supported on Windows.";
+            return false;
+        }
+
+        string? exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            error = "Could not determine the MozVPN executable path.";
+            return false;
+        }
+
+        try
+        {
+            var args = Environment.GetCommandLineArgs();
+            string arguments = args.Length > 1
+                ? string.Join(" ", System.Linq.Enumerable.Select(args[1..], QuoteArg))
+                : string.Empty;
+
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = arguments,
+                WorkingDirectory = Environment.CurrentDirectory,
+                UseShellExecute = true,
+                Verb = "runas"
+            };
+
+            Process.Start(startInfo);
+            return true;
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            // ERROR_CANCELLED: user declined the UAC prompt.
+            error = "Administrator elevation was cancelled.";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+
+        static string QuoteArg(string arg) =>
+            arg.Contains(' ') || arg.Contains('"')
+                ? "\"" + arg.Replace("\"", "\\\"") + "\""
+                : arg;
+    }
+
+    public async Task StartAsync(
+        string serverAddress,
+        int socksPort,
+        SplitTunnelSettings? splitTunnel = null,
+        string? remotePeerIp = null,
+        VlessOutboundConfig? vlessOutbound = null,
+        CancellationToken cancellationToken = default)
     {
         // Desktop shutdown may wait synchronously for StopAsync on the UI thread.
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         try
         {
-            using var identity = WindowsIdentity.GetCurrent();
-            if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+            if (!IsAdministrator())
                 throw new InvalidOperationException("Windows TUN requires administrator permissions. Restart MozVpn using Run as administrator.");
 
             if (_helperProcess != null)
@@ -48,18 +113,33 @@ public class WindowsVpnBackend : IVpnBackend
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
             var startupToken = startup.Token;
+
             try
             {
-                var (helperPath, _) = BinaryExtractorService.EnsureWindowsHelperExtracted();
-                string gateway = await GetDefaultGatewayAsync();
-                var serverIp = await ResolveServerIpAsync(serverAddress, startupToken);
+                var (singBoxPath, _) = BinaryExtractorService.EnsureWindowsSingBoxExtracted();
+                var bypassIps = await ResolveBypassIpsAsync(serverAddress, remotePeerIp, startupToken);
 
-                await _dohService.StartAsync(socksPort, preferredPort: 53, startupToken);
-                if (_dohService.ListenPort != 53)
-                    throw new InvalidOperationException("Windows TUN DNS requires UDP port 53. Another service is using it or Windows denied the bind.");
+                string? selfPath = Environment.ProcessPath;
+                string? selfName = string.IsNullOrWhiteSpace(selfPath) ? null : Path.GetFileName(selfPath);
+
+                MozUtil.Logger.Log($"[WinTun] Bypass IPs for Moz tunnel: {(bypassIps.Count > 0 ? string.Join(", ", bypassIps) : "(none)")}");
+
+                string configJson = SingBoxConfigBuilder.Build(new SingBoxBuildOptions(
+                    Platform: SingBoxPlatform.Windows,
+                    SocksPort: socksPort,
+                    ServerIp: bypassIps.Count > 0 ? bypassIps[0] : null,
+                    SplitTunnel: splitTunnel,
+                    SelfProcessPath: selfPath,
+                    SelfProcessName: selfName,
+                    BypassIps: bypassIps,
+                    VlessOutbound: vlessOutbound));
+
+                string configPath = Path.Combine(BinaryExtractorService.GetRunDirectory(), $"singbox-{Guid.NewGuid():N}.json");
+                await File.WriteAllTextAsync(configPath, configJson, startupToken);
+                _configPath = configPath;
 
                 startupToken.ThrowIfCancellationRequested();
-                var stackReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var readyTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 var recentOutput = new Queue<string>();
 
                 void CaptureOutput(string? line, string prefix)
@@ -69,26 +149,36 @@ public class WindowsVpnBackend : IVpnBackend
 
                     lock (recentOutput)
                     {
-                        if (recentOutput.Count == 16)
+                        if (recentOutput.Count == 20)
                             recentOutput.Dequeue();
                         recentOutput.Enqueue(line);
                     }
 
                     MozUtil.Logger.Log($"[{prefix}] {line}");
-                    if (line.Contains($"[STACK] {Device} <->", StringComparison.Ordinal))
-                        stackReady.TrySetResult();
+                    if (line.Contains("sing-box started", StringComparison.OrdinalIgnoreCase))
+                        readyTcs.TrySetResult();
                 }
 
-                var startInfo = CreateStartInfo(helperPath,
-                    "--device", Device, "--proxy", $"socks5://127.0.0.1:{socksPort}", "--loglevel", "info");
-                startInfo.WorkingDirectory = Path.GetDirectoryName(helperPath);
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = singBoxPath,
+                    WorkingDirectory = Path.GetDirectoryName(singBoxPath),
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                startInfo.ArgumentList.Add("run");
+                startInfo.ArgumentList.Add("-c");
+                startInfo.ArgumentList.Add(configPath);
+
                 var helper = new Process { StartInfo = startInfo };
                 helper.OutputDataReceived += (_, e) => CaptureOutput(e.Data, "WinTun");
-                helper.ErrorDataReceived += (_, e) => CaptureOutput(e.Data, "WinTun Error");
+                helper.ErrorDataReceived += (_, e) => CaptureOutput(e.Data, "WinTun");
                 try
                 {
                     if (!helper.Start())
-                        throw new InvalidOperationException("Failed to start moz-tun-helper.exe.");
+                        throw new InvalidOperationException("Failed to start sing-box.exe.");
                 }
                 catch
                 {
@@ -101,63 +191,22 @@ public class WindowsVpnBackend : IVpnBackend
                 helper.BeginErrorReadLine();
                 var helperExit = helper.WaitForExitAsync();
 
-                // WaitForExitAsync also waits for the redirected output readers to reach EOF.
-                async Task CheckHelperAsync()
+                await Task.WhenAny(readyTcs.Task, helperExit).WaitAsync(startupToken);
+                if (helper.HasExited)
                 {
-                    if (!helper.HasExited)
-                        return;
-
                     await helperExit;
                     string output;
                     lock (recentOutput)
-                        output = GetHelperError(recentOutput);
+                        output = string.Join(Environment.NewLine, recentOutput);
                     throw new InvalidOperationException(
                         $"Windows TUN helper exited with code {helper.ExitCode}.{Environment.NewLine}{output}".TrimEnd());
                 }
 
-                await Task.WhenAny(stackReady.Task, helperExit).WaitAsync(startupToken);
-                await CheckHelperAsync();
+                if (!readyTcs.Task.IsCompletedSuccessfully)
+                    throw new TimeoutException("Timed out waiting for sing-box Wintun adapter and network setup.");
 
-                int adapterIndex;
-                while (true)
-                {
-                    startupToken.ThrowIfCancellationRequested();
-                    await CheckHelperAsync();
-                    var adapter = Array.Find(NetworkInterface.GetAllNetworkInterfaces(), nic =>
-                        string.Equals(nic.Name, AdapterName, StringComparison.OrdinalIgnoreCase));
-                    var ipv4 = adapter?.GetIPProperties().GetIPv4Properties();
-                    if (ipv4 != null)
-                    {
-                        adapterIndex = ipv4.Index;
-                        break;
-                    }
-                    await Task.Delay(100, startupToken);
-                }
-
-                string adapterId = adapterIndex.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                await RunCommandAsync("Assign tunnel address", "netsh.exe", "interface", "ipv4", "set", "address",
-                    $"name={adapterId}", "source=static", $"address={AdapterAddress}", "mask=255.255.255.252",
-                    "gateway=none", "store=active");
-
-                await CheckHelperAsync();
-                startupToken.ThrowIfCancellationRequested();
-                if (serverIp != null && !IPAddress.IsLoopback(serverIp))
-                    await AddRouteAsync(new WindowsRoute(serverIp.ToString(), HostMask, gateway, null));
-
-                startupToken.ThrowIfCancellationRequested();
-                await AddRouteAsync(new WindowsRoute("0.0.0.0", SplitDefaultMask, TunnelNextHop, adapterId));
-                startupToken.ThrowIfCancellationRequested();
-                await AddRouteAsync(new WindowsRoute("128.0.0.0", SplitDefaultMask, TunnelNextHop, adapterId));
-
-                await CheckHelperAsync();
-                startupToken.ThrowIfCancellationRequested();
-                await RunCommandAsync("Configure tunnel DNS", "netsh.exe", "interface", "ipv4", "set", "dnsservers",
-                    $"name={adapterId}", "source=static", $"address={AdapterAddress}", "register=none", "validate=no");
-
-                await CheckHelperAsync();
-                startupToken.ThrowIfCancellationRequested();
                 _isRunning = true;
-                MozUtil.Logger.Log("[WinTun] Wintun interface and routes ready.");
+                MozUtil.Logger.Log("[WinTun] sing-box Wintun interface and routes ready.");
                 _ = CleanupAfterExitAsync(helper, helperExit);
             }
             catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -187,7 +236,7 @@ public class WindowsVpnBackend : IVpnBackend
             {
                 if (ReferenceEquals(helper, _helperProcess))
                 {
-                    MozUtil.Logger.Log($"[WinTun] Helper exited with code {helper.ExitCode} while TUN was active.");
+                    MozUtil.Logger.Log($"[WinTun] sing-box exited with code {helper.ExitCode} while TUN was active.");
                     await StopInternalAsync();
                 }
             }
@@ -218,17 +267,6 @@ public class WindowsVpnBackend : IVpnBackend
     private async Task StopInternalAsync()
     {
         _isRunning = false;
-        while (_addedRoutes.TryPop(out var route))
-        {
-            try
-            {
-                await RunCommandAsync($"Remove TUN route {route.Destination}", "route.exe", route.Arguments("delete"));
-            }
-            catch (Exception ex)
-            {
-                MozUtil.Logger.Log($"[WinTun] {ex.Message}");
-            }
-        }
 
         if (_helperProcess != null)
         {
@@ -238,14 +276,27 @@ public class WindowsVpnBackend : IVpnBackend
             {
                 if (!helper.HasExited)
                 {
-                    helper.Kill(entireProcessTree: true);
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    await helper.WaitForExitAsync(timeout.Token);
+                    // Attempt graceful console CTRL_C first so sing-box cleanly restores Wintun routes and DNS.
+                    TrySendCtrlC(helper.Id);
+                    using var gracefulTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    try
+                    {
+                        await helper.WaitForExitAsync(gracefulTimeout.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (!helper.HasExited)
+                        {
+                            helper.Kill(entireProcessTree: true);
+                            using var killTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                            try { await helper.WaitForExitAsync(killTimeout.Token); } catch { }
+                        }
+                    }
                 }
             }
             catch (Exception ex)
             {
-                MozUtil.Logger.Log($"[WinTun] Error stopping process: {ex.Message}");
+                MozUtil.Logger.Log($"[WinTun] Error stopping sing-box process: {ex.Message}");
             }
             finally
             {
@@ -253,122 +304,80 @@ public class WindowsVpnBackend : IVpnBackend
             }
         }
 
-        await _dohService.StopAsync();
-    }
-
-    private async Task AddRouteAsync(WindowsRoute route)
-    {
-        await RunCommandAsync($"Add TUN route {route.Destination}", "route.exe", route.Arguments("add"));
-        _addedRoutes.Push(route);
-    }
-
-    private static string GetHelperError(Queue<string> output)
-    {
-        string fallback = string.Empty;
-        foreach (string line in output)
+        if (!string.IsNullOrEmpty(_configPath))
         {
-            fallback = line;
-            if (!line.StartsWith('{'))
-                continue;
-            try
-            {
-                using var log = JsonDocument.Parse(line);
-                if (log.RootElement.TryGetProperty("level", out var level) &&
-                    level.ValueKind == JsonValueKind.String && level.ValueEquals("fatal") &&
-                    log.RootElement.TryGetProperty("msg", out var message) && message.ValueKind == JsonValueKind.String)
-                    return message.GetString() ?? line;
-            }
-            catch (JsonException)
-            {
-                // Keep the original text when the helper does not emit a complete JSON log entry.
-            }
-        }
-        return fallback;
-    }
-
-    private sealed record WindowsRoute(string Destination, string Mask, string Gateway, string? InterfaceIndex)
-    {
-        public string[] Arguments(string operation)
-        {
-            var arguments = new List<string> { operation, Destination, "mask", Mask, Gateway };
-            if (operation == "add")
-                arguments.AddRange(["metric", "1"]);
-            if (InterfaceIndex != null)
-                arguments.AddRange(["if", InterfaceIndex]);
-            return arguments.ToArray();
+            try { File.Delete(_configPath); } catch { }
+            _configPath = null;
         }
     }
 
-    private static async Task<string> GetDefaultGatewayAsync()
-    {
-        string output = await RunCommandAsync("Read default IPv4 routes", "route.exe", "print", "0.0.0.0");
-        string? gateway = null;
-        int bestMetric = int.MaxValue;
-        foreach (Match match in Regex.Matches(output,
-                     @"(?m)^[ \t]*0\.0\.0\.0[ \t]+0\.0\.0\.0[ \t]+([0-9.]+)[ \t]+[0-9.]+[ \t]+(\d+)[ \t]*\r?$"))
-        {
-            if (int.TryParse(match.Groups[2].Value, out int metric) && metric < bestMetric)
-            {
-                gateway = match.Groups[1].Value;
-                bestMetric = metric;
-            }
-        }
-        return gateway ?? throw new InvalidOperationException("Could not detect the Windows default IPv4 gateway.");
-    }
-
-    private static async Task<IPAddress?> ResolveServerIpAsync(string serverAddress, CancellationToken cancellationToken)
-    {
-        string host = MozUtil.NatUtils.MZRoamProtocol.ExtractHost(serverAddress);
-        if (string.IsNullOrWhiteSpace(host))
-            return null;
-        if (IPAddress.TryParse(host, out var ip))
-            return ip.AddressFamily == AddressFamily.InterNetwork ? ip : null;
-
-        var addresses = await Dns.GetHostAddressesAsync(host, cancellationToken);
-        return Array.Find(addresses, address => address.AddressFamily == AddressFamily.InterNetwork);
-    }
-
-    private static ProcessStartInfo CreateStartInfo(string fileName, params string[] arguments)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = Path.IsPathRooted(fileName) ? fileName : Path.Combine(Environment.SystemDirectory, fileName),
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        foreach (string argument in arguments)
-            startInfo.ArgumentList.Add(argument);
-        return startInfo;
-    }
-
-    private static async Task<string> RunCommandAsync(string stage, string fileName, params string[] arguments)
+    private static void TrySendCtrlC(int pid)
     {
         try
         {
-            MozUtil.Logger.Log($"[WinTun] {stage}");
-            using var process = Process.Start(CreateStartInfo(fileName, arguments))
-                ?? throw new InvalidOperationException($"Could not launch {fileName}.");
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
-            string output = (await stdout).Trim();
-            string error = (await stderr).Trim();
-            if (process.ExitCode != 0)
-                throw new InvalidOperationException(
-                    $"{fileName} exited with code {process.ExitCode}.{Environment.NewLine}{output}{Environment.NewLine}{error}".TrimEnd());
-            return output;
+            if (AttachConsole((uint)pid))
+            {
+                SetConsoleCtrlHandler(nint.Zero, true);
+                GenerateConsoleCtrlEvent(0, 0);
+                FreeConsole();
+                SetConsoleCtrlHandler(nint.Zero, false);
+            }
+        }
+        catch { }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AttachConsole(uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeConsole();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GenerateConsoleCtrlEvent(uint dwCtrlEvent, uint dwProcessGroupId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleCtrlHandler(nint handlerRoutine, bool add);
+
+    private static async Task<List<string>> ResolveBypassIpsAsync(string serverAddress, string? remotePeerIp, CancellationToken cancellationToken)
+    {
+        var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(remotePeerIp) && IPAddress.TryParse(remotePeerIp.Trim(), out var peerAddr) && !IPAddress.IsLoopback(peerAddr))
+        {
+            ips.Add(peerAddr.ToString());
+        }
+
+        try
+        {
+            string host = MozUtil.NatUtils.MZRoamProtocol.ExtractHost(serverAddress);
+            if (!string.IsNullOrWhiteSpace(host))
+            {
+                if (IPAddress.TryParse(host, out var ip))
+                {
+                    if (!IPAddress.IsLoopback(ip))
+                        ips.Add(ip.ToString());
+                }
+                else
+                {
+                    var addresses = await Dns.GetHostAddressesAsync(host, cancellationToken);
+                    foreach (var addr in addresses)
+                    {
+                        if (!IPAddress.IsLoopback(addr))
+                            ips.Add(addr.ToString());
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
-            throw new InvalidOperationException($"{stage} failed. {ex.Message}", ex);
+            MozUtil.Logger.Log($"[WinTun] Failed resolving server IPs for {serverAddress}: {ex.Message}");
         }
+
+        return new List<string>(ips);
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync();
-        await _dohService.DisposeAsync();
     }
 }

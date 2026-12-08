@@ -7,3 +7,6 @@
 [submodule "HttpToSocks5Proxy"]
 	path = HttpToSocks5Proxy
 	url = https://github.com/DarkDuck007/HttpToSocks5Proxy.git
+[submodule "sing-box"]
+	path = sing-box
+	url = https://github.com/SagerNet/sing-box.git

@@ -13,6 +13,7 @@ public partial class App : Application
 {
     private MainViewModel? _mainViewModel;
     public static IVpnServiceManager? VpnManager { get; set; }
+    public static IAppDiscoveryService? AppDiscovery { get; set; }
 #if ANDROID
     public static event Action<string>? AndroidStartupProgress;
 
@@ -40,6 +41,14 @@ public partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             VpnManager = new DesktopVpnServiceManager();
+            if (OperatingSystem.IsLinux())
+                AppDiscovery = new Services.Vpn.LinuxAppDiscoveryService();
+            else if (OperatingSystem.IsWindows())
+                AppDiscovery = new Services.Vpn.WindowsAppDiscoveryService();
+            if (OperatingSystem.IsLinux())
+                AppDiscovery = new Services.Vpn.LinuxAppDiscoveryService();
+            else if (OperatingSystem.IsWindows())
+                AppDiscovery = new Services.Vpn.WindowsAppDiscoveryService();
             ConfigureTray();
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             desktop.Exit += (_, _) =>
