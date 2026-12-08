@@ -1,0 +1,213 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:Moz_Avalonia.ViewModels"
+             x:Class="Moz_Avalonia.Views.SplitTunnelView"
+             x:DataType="vm:SplitTunnelViewModel"
+             Background="#09131D">
+  <UserControl.Styles>
+    <!-- Active container frame for Split Tunneling subsections -->
+    <Style Selector="Border.splitFrame">
+      <Setter Property="Background" Value="#101D29" />
+      <Setter Property="BorderBrush" Value="#24384A" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="3" />
+      <Setter Property="Padding" Value="8" />
+    </Style>
+    <!-- When Split Tunneling is OFF, ONLY the container frames turn neutral gray (controls stay editable) -->
+    <Style Selector="Border.splitFrame.inactive">
+      <Setter Property="Background" Value="#202226" />
+      <Setter Property="BorderBrush" Value="#4A4E55" />
+    </Style>
+    <Style Selector="ListBox.compactList ListBoxItem">
+      <Setter Property="Padding" Value="5,2" />
+      <Setter Property="MinHeight" Value="0" />
+    </Style>
+  </UserControl.Styles>
+
+  <Grid RowDefinitions="*,Auto">
+    <ScrollViewer x:Name="SettingsScrollViewer"
+                  Grid.Row="0"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="8" Spacing="8" HorizontalAlignment="Stretch" VerticalAlignment="Top">
+
+        <!-- TUN Settings thin-bordered container docked to top-left & expanded -->
+        <Border Background="#0D1924"
+                BorderBrush="#24384A"
+                BorderThickness="1"
+                CornerRadius="3"
+                Padding="8"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Top">
+          <StackPanel Spacing="6">
+            <TextBlock Text="TUN Settings" FontSize="13" FontWeight="SemiBold" Foreground="#4CC9F0" />
+
+
+            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <!-- Independent of Split Tunneling (always applied when checked) -->
+              <CheckBox Content="Bypass LAN" IsChecked="{Binding BypassLan}" FontSize="12" Padding="6,2,0,2" MinHeight="24"
+                        VerticalAlignment="Center" Margin="0,0,12,0"
+                        ToolTip.Tip="Bypass private/LAN IP addresses directly without routing through the VPN tunnel" />
+
+              <!-- Killswitch: keep TUN active if Moz disconnects -->
+              <CheckBox Content="Killswitch" IsChecked="{Binding KillSwitch}" FontSize="12" Padding="6,2,0,2" MinHeight="24"
+                        VerticalAlignment="Center" Margin="0,0,12,0"
+                        ToolTip.Tip="Keep the TUN tunnel active even if Moz disconnects, preventing IP leaks" />
+
+              <!-- Split Tunneling master switch -->
+              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <TextBlock Text="Split Tunneling" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <ToggleSwitch IsChecked="{Binding Enabled}" OnContent="On" OffContent="Off"
+                              FontSize="11" MinHeight="24" Padding="0" Margin="0" VerticalAlignment="Center" />
+              </StackPanel>
+            </WrapPanel>
+
+            <!-- Split Tunneling subsections: side-by-side when wide, stacked when narrow -->
+            <Grid x:Name="SplitSectionsGrid" ColumnDefinitions="*" RowDefinitions="Auto,Auto" ColumnSpacing="8" RowSpacing="8">
+
+              <!-- Apps section -->
+              <Border x:Name="AppsSection"
+                      Grid.Row="0" Grid.Column="0"
+                      Classes="splitFrame"
+                      Classes.inactive="{Binding !Enabled}">
+                <Grid RowDefinitions="Auto,Auto,Auto,Auto,*,Auto" RowSpacing="6">
+                  <TextBlock Grid.Row="0" Text="Apps" FontSize="12" FontWeight="SemiBold" />
+
+                  <!-- Mode header + Bypass / Tunnel radio buttons -->
+                  <StackPanel Grid.Row="1" Spacing="2">
+                    <TextBlock Text="Mode" Classes="muted" FontSize="10" />
+                    <StackPanel Orientation="Horizontal" Spacing="14">
+                      <RadioButton GroupName="AppSplitMode" Content="Bypass" IsChecked="{Binding IsAppExcludeMode}" FontSize="12" MinHeight="22" Padding="5,1,0,1" />
+                      <RadioButton GroupName="AppSplitMode" Content="Tunnel" IsChecked="{Binding IsAppIncludeMode}" FontSize="12" MinHeight="22" Padding="5,1,0,1" />
+                    </StackPanel>
+                  </StackPanel>
+
+                  <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                    <TextBox Text="{Binding AppSearchQuery}" PlaceholderText="Search apps..." FontSize="12" Padding="6,4" MinHeight="28" />
+                    <Button Grid.Column="1" Content="Refresh" Command="{Binding LoadAppsCommand}" FontSize="11" Padding="8,4" />
+                  </Grid>
+
+                  <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="10">
+                    <CheckBox IsVisible="{Binding IsDesktop}" Content="Running only" IsChecked="{Binding ShowRunningOnly}" FontSize="11" MinHeight="22" Padding="5,1,0,1" />
+                    <CheckBox IsVisible="{Binding IsAndroid}" Content="System apps" IsChecked="{Binding ShowSystemApps}" FontSize="11" MinHeight="22" Padding="5,1,0,1" />
+                    <TextBlock Text="Loading..." Classes="muted" FontSize="11" VerticalAlignment="Center" IsVisible="{Binding IsLoadingApps}" />
+                  </StackPanel>
+
+                  <ListBox Grid.Row="4"
+                           Classes="compactList"
+                           Height="210"
+                           ItemsSource="{Binding FilteredApps}"
+                           Background="#09131D"
+                           BorderBrush="#223548"
+                           BorderThickness="1"
+                           CornerRadius="3">
+                    <ListBox.ItemTemplate>
+                      <DataTemplate x:DataType="vm:SplitAppItemViewModel">
+                        <CheckBox IsChecked="{Binding IsSelected}" HorizontalAlignment="Stretch" MinHeight="22" Padding="6,1,0,1">
+                          <StackPanel Spacing="0">
+                            <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" FontSize="11" />
+                            <TextBlock Text="{Binding Subtitle}" Classes="muted" FontSize="9" TextTrimming="CharacterEllipsis" />
+                          </StackPanel>
+                        </CheckBox>
+                      </DataTemplate>
+                    </ListBox.ItemTemplate>
+                  </ListBox>
+
+                  <Grid Grid.Row="5" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                    <TextBox Text="{Binding ManualAppInput}" PlaceholderText="{Binding ManualAppPlaceholder}" FontSize="11" Padding="6,4" MinHeight="28" />
+                    <Button Grid.Column="1" Content="Add" Command="{Binding AddManualAppCommand}" FontSize="11" Padding="8,4" />
+                    <Button Grid.Column="2" Content="Browse" Click="OnBrowseExecutableClick" IsVisible="{Binding IsDesktop}" FontSize="11" Padding="8,4" />
+                  </Grid>
+                </Grid>
+              </Border>
+
+              <!-- Domain & IP section -->
+              <Border x:Name="DomainSection"
+                      Grid.Row="1" Grid.Column="0"
+                      Classes="splitFrame"
+                      Classes.inactive="{Binding !Enabled}">
+                <Grid RowDefinitions="Auto,Auto,*" RowSpacing="6">
+                  <TextBlock Grid.Row="0" Text="Domain &amp; IP" FontSize="12" FontWeight="SemiBold" />
+
+                  <!-- Mode header + Bypass / Tunnel radio buttons -->
+                  <StackPanel Grid.Row="1" Spacing="2">
+                    <TextBlock Text="Mode" Classes="muted" FontSize="10" />
+                    <StackPanel Orientation="Horizontal" Spacing="14">
+                      <RadioButton GroupName="DomainSplitMode" Content="Bypass" IsChecked="{Binding IsDomainExcludeMode}" FontSize="12" MinHeight="22" Padding="5,1,0,1" />
+                      <RadioButton GroupName="DomainSplitMode" Content="Tunnel" IsChecked="{Binding IsDomainIncludeMode}" FontSize="12" MinHeight="22" Padding="5,1,0,1" />
+                    </StackPanel>
+                  </StackPanel>
+
+                  <Grid Grid.Row="2" ColumnDefinitions="155,*" ColumnSpacing="8">
+                    <!-- Dictionary list -->
+                    <Grid Grid.Column="0" RowDefinitions="*,Auto,Auto" RowSpacing="4">
+                      <ListBox Grid.Row="0"
+                               Classes="compactList"
+                               Height="210"
+                               ItemsSource="{Binding Dictionaries}"
+                               SelectedItem="{Binding SelectedDictionary}"
+                               Background="#09131D"
+                               BorderBrush="#223548"
+                               BorderThickness="1"
+                               CornerRadius="3">
+                        <ListBox.ItemTemplate>
+                          <DataTemplate x:DataType="vm:SplitDictionaryItemViewModel">
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="4">
+                              <CheckBox IsChecked="{Binding Enabled}" VerticalAlignment="Center" MinHeight="20" Padding="0" />
+                              <StackPanel Grid.Column="1" Spacing="0" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding EntryCountSummary}" Classes="muted" FontSize="9" />
+                              </StackPanel>
+                            </Grid>
+                          </DataTemplate>
+                        </ListBox.ItemTemplate>
+                      </ListBox>
+
+                      <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="3">
+                        <TextBox Text="{Binding NewDictionaryName}" PlaceholderText="New list" FontSize="11" Padding="5,3" MinHeight="26" />
+                        <Button Grid.Column="1" Content="+" Command="{Binding AddDictionaryCommand}" FontSize="11" Padding="7,3" />
+                      </Grid>
+
+                      <Grid Grid.Row="2" ColumnDefinitions="*,*,*" ColumnSpacing="3">
+                        <Button Content="Imp" ToolTip.Tip="Import dictionary" Click="OnImportDictionaryClick" FontSize="10" Padding="3,4" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="1" Content="Exp" ToolTip.Tip="Export dictionary" Click="OnExportDictionaryClick" FontSize="10" Padding="3,4" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                        <Button Grid.Column="2" Content="Del" Classes="danger" ToolTip.Tip="Delete selected dictionary" Command="{Binding DeleteSelectedDictionaryCommand}" FontSize="10" Padding="3,4" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+                      </Grid>
+                    </Grid>
+
+                    <!-- Dictionary Editor -->
+                    <Grid Grid.Column="1" RowDefinitions="Auto,*,Auto,*,Auto" RowSpacing="4"
+                          IsEnabled="{Binding SelectedDictionary, Converter={x:Static ObjectConverters.IsNotNull}}">
+                      <TextBlock Grid.Row="0" Text="Domains" Classes="muted" FontSize="10"
+                                 ToolTip.Tip="One per line: example.com, .ir / *.example.com, keyword:bank" />
+                      <TextBox Grid.Row="1" MinHeight="96" Text="{Binding SelectedDictionary.DomainsText, FallbackValue=''}"
+                               PlaceholderText="example.com, .ir, keyword:text"
+                               AcceptsReturn="True" TextWrapping="NoWrap" FontFamily="Consolas,Menlo,monospace" FontSize="11" Padding="6,4" />
+
+                      <TextBlock Grid.Row="2" Text="IPs &amp; CIDRs" Classes="muted" FontSize="10"
+                                 ToolTip.Tip="One per line: 192.168.0.0/16, 1.2.3.4" />
+                      <TextBox Grid.Row="3" MinHeight="96" Text="{Binding SelectedDictionary.IpCidrsText, FallbackValue=''}"
+                               PlaceholderText="192.168.0.0/16, 1.2.3.4"
+                               AcceptsReturn="True" TextWrapping="NoWrap" FontFamily="Consolas,Menlo,monospace" FontSize="11" Padding="6,4" />
+
+                      <TextBlock Grid.Row="4" Text="{Binding SelectedDictionary.ValidationSummary, FallbackValue=''}" Classes="muted" FontSize="10" TextTrimming="CharacterEllipsis" />
+                    </Grid>
+                  </Grid>
+                </Grid>
+              </Border>
+            </Grid>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </ScrollViewer>
+
+    <!-- Compact Footer -->
+    <Border Grid.Row="1" Background="#0D1924" BorderBrush="#223548" BorderThickness="0,1,0,0" Padding="10,7">
+      <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+        <TextBlock Text="{Binding StatusBanner}" Classes="muted" FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        <Button Grid.Column="1" Content="Cancel" Command="{Binding CancelCommand}" FontSize="12" Padding="12,5" MinWidth="76" HorizontalContentAlignment="Center" />
+        <Button Grid.Column="2" Content="Save &amp; Apply" Classes="accent" Command="{Binding SaveCommand}" FontSize="12" Padding="14,5" MinWidth="104" HorizontalContentAlignment="Center" />
+      </Grid>
+    </Border>
+  </Grid>
+</UserControl>
