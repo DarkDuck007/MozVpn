@@ -71,6 +71,8 @@ public sealed class VoMProxyRunner : IAsyncDisposable
             psi.ArgumentList.Add("run");
             psi.ArgumentList.Add("-c");
             psi.ArgumentList.Add(configPath);
+            if (OperatingSystem.IsWindows())
+                WindowsChildProcess.Prepare(psi);
 
             var readyTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var recentOutput = new Queue<string>();
@@ -98,6 +100,8 @@ public sealed class VoMProxyRunner : IAsyncDisposable
                 throw new InvalidOperationException("Failed to start sing-box VoM proxy process.");
             }
 
+            if (OperatingSystem.IsWindows())
+                WindowsChildProcess.TieLifetimeToCurrentProcess(proc);
             _process = proc;
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
@@ -161,7 +165,11 @@ public sealed class VoMProxyRunner : IAsyncDisposable
             _process = null;
             try
             {
-                if (!proc.HasExited)
+                if (OperatingSystem.IsWindows())
+                {
+                    await WindowsChildProcess.StopAsync(proc, TimeSpan.FromSeconds(2));
+                }
+                else if (!proc.HasExited)
                 {
                     try { proc.Kill(entireProcessTree: true); } catch { }
                     using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));

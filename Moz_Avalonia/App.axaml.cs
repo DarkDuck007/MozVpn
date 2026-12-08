@@ -40,7 +40,10 @@ public partial class App : Application
 #else
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            VpnManager = new DesktopVpnServiceManager();
+            var desktopVpn = new DesktopVpnServiceManager();
+            desktopVpn.TunnelStoppedUnexpectedly += (profile, reason) =>
+                _mainViewModel.OnTunnelStoppedUnexpectedly(profile, reason);
+            VpnManager = desktopVpn;
             if (OperatingSystem.IsLinux())
                 AppDiscovery = new Services.Vpn.LinuxAppDiscoveryService();
             else if (OperatingSystem.IsWindows())

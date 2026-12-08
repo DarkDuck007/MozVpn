@@ -58,14 +58,36 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
     private readonly Action<string, string> _notify;
     private readonly Action<bool> _setVpnActive;
     private readonly Func<Task<bool>> _ensureWindowsAdminForTun;
+    private readonly Func<string, string, Exception?, string?, Task>? _showError;
+
+    /// <summary>
+    /// Re-reads whether the system tunnel really runs (it may have failed during a settings restart, or sing-box
+    /// exited) and updates the TUN switch and state to match, so the switch can never be stuck on a dead tunnel.
+    /// </summary>
+    public void SyncTunState()
+    {
+        var vpn = App.VpnManager;
+        bool running = vpn is { IsVpnRunning: true };
+        if (!running && _easyTunProfileName is not null)
+        {
+            _easyTunProfileName = null;
+            IsKillSwitchHoldingTun = false;
+            if (UseTun && State == EasyState.Connected)
+                SetUseTunSilently(false);
+        }
+        _setVpnActive(running);
+        ActiveConnection?.RefreshVpnButtonText();
+    }
     private CancellationTokenSource? _raceCts;
     private bool _userDisconnecting;
     private string? _easyTunProfileName;
 
     public EasyModeViewModel(IReadOnlyList<EasyServer> catalog, Func<AppSettings> settings, Func<Task> save,
         Func<Task<string>> resolveStun, Func<ConnectionViewModel, Task> clearSystemProxy, Func<bool> isUiVisible,
-        Action<string, string> notify, Action<bool> setVpnActive, Func<Task<bool>> ensureWindowsAdminForTun)
+        Action<string, string> notify, Action<bool> setVpnActive, Func<Task<bool>> ensureWindowsAdminForTun,
+        Func<string, string, Exception?, string?, Task>? showError = null)
     {
+        _showError = showError;
         _catalog = catalog;
         _settings = settings;
         _save = save;
@@ -75,6 +97,12 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         _notify = notify;
         _setVpnActive = setVpnActive;
         _ensureWindowsAdminForTun = ensureWindowsAdminForTun;
+
+        ConnectedWork.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(ActivityTracker.IsActive))
+                OnPropertyChanged(nameof(ConnectRingActivity));
+        };
 
         ServerOptions.Add(new EasyServerOption(null));
         foreach (var server in catalog) ServerOptions.Add(new EasyServerOption(server));
@@ -120,6 +148,29 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         _ => "Connect"
     };
 
+    /// <summary>
+    /// Slow work that runs while the Moz connection stays up (tunnel restart, TUN switch…). Wrap it in
+    /// <c>using (ConnectedWork.Begin("…"))</c> and the connect button shows the yellow-on-green ring meanwhile.
+    /// </summary>
+    public ActivityTracker ConnectedWork { get; } = new();
+
+    /// <summary>
+    /// Set while Moz re-establishes a dropped connection: the connect button shows the yellow-on-red ring.
+    /// Nothing sets it yet; automatic reconnection will.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ConnectRingActivity))]
+    private bool _isReconnecting;
+
+    /// <summary>What the ring around the connect button shows. Priority: reconnecting, connecting, then background work.</summary>
+    public Controls.RingActivity ConnectRingActivity =>
+        IsReconnecting ? Controls.RingActivity.Reconnecting
+        : State == EasyState.Connecting ? Controls.RingActivity.Connecting
+        : State == EasyState.Connected && ConnectedWork.IsActive ? Controls.RingActivity.Working
+        : Controls.RingActivity.None;
+
+    partial void OnStateChanged(EasyState value) => OnPropertyChanged(nameof(ConnectRingActivity));
+
     /// <summary>Restores the persisted pick and TUN preference. Call after settings are loaded.</summary>
     public void Load()
     {
@@ -164,6 +215,7 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
 
     private async Task ApplyTunToLiveConnectionAsync(ConnectionViewModel connection, bool enable)
     {
+        using var work = ConnectedWork.Begin(enable ? "Starting the system-wide tunnel" : "Stopping the system-wide tunnel");
         IsTunBusy = true;
         try
         {
@@ -187,8 +239,17 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            MozUtil.Logger.Log($"[EasyMode] TUN switch failed: {ex.Message}");
             if (enable) SetUseTunSilently(false);
+            SyncTunState();
+            if (_showError is not null)
+            {
+                var (what, hint) = MainViewModel.DescribeTunFailure(ex);
+                await _showError(enable ? "VPN tunnel could not start" : "VPN tunnel could not stop", what, ex, hint);
+            }
+            else
+            {
+                MozUtil.Logger.Log($"[EasyMode] TUN switch failed: {ex}");
+            }
         }
         finally
         {
@@ -662,7 +723,16 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
             _easyTunProfileName = null;
             IsKillSwitchHoldingTun = false;
             _setVpnActive(false);
-            StatusDetail = $"Connected, but the system-wide tunnel failed: {ex.Message}. The proxy below still works.";
+            StatusDetail = "Connected; the system-wide tunnel is off. The proxy below still works.";
+            if (_showError is not null)
+            {
+                var (what, hint) = MainViewModel.DescribeTunFailure(ex);
+                await _showError("VPN tunnel could not start", what, ex, hint);
+            }
+            else
+            {
+                MozUtil.Logger.Log($"[EasyMode] TUN start failed: {ex}");
+            }
         }
     }
 

@@ -24,9 +24,23 @@ public class DesktopVpnServiceManager : IVpnServiceManager
         }
         else if (OperatingSystem.IsWindows())
         {
-            _backend = new WindowsVpnBackend();
+            var windows = new WindowsVpnBackend();
+            windows.HelperExitedUnexpectedly += code =>
+            {
+                string? profile = ActiveProfileName;
+                ActiveProfileName = null;
+                ActiveSocksPort = 0;
+                ActiveServerAddress = null;
+                ActiveRemotePeerIp = null;
+                ActiveVlessOutbound = null;
+                TunnelStoppedUnexpectedly?.Invoke(profile, $"The tunnel helper (sing-box) exited with code {code}.");
+            };
+            _backend = windows;
         }
     }
+
+    /// <summary>Raised on a worker thread when the tunnel stops without being asked to (profile name, reason).</summary>
+    public event Action<string?, string>? TunnelStoppedUnexpectedly;
 
     public async Task StartVpnAsync(string profileName, int socksPort, string? serverAddress = null, SplitTunnelSettings? splitTunnel = null, string? remotePeerIp = null, VlessOutboundConfig? vlessOutbound = null)
     {

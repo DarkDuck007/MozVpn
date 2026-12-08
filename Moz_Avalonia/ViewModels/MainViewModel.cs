@@ -52,7 +52,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         foreach (var channel in Enumerable.Range(1, 64)) ChannelOptions.Add(channel);
         Easy = new EasyModeViewModel(EasyServerCatalog.Load(), () => _settings, SaveAsync, ResolveAutoStunAsync,
             ClearSystemProxyForConnectionAsync, () => IsUiVisible, NotifyConnectionStatus,
-            active => IsVpnActive = active, EnsureWindowsAdminForTunAsync);
+            active => IsVpnActive = active, EnsureWindowsAdminForTunAsync,
+            (title, what, ex, hint) => ShowErrorAsync(title, what, ex, hint));
         if (!OperatingSystem.IsAndroid())
         {
             ApplyCatalogs(ResourceCatalog.LoadServers(), ResourceCatalog.Load("StunList.txt"));
@@ -367,7 +368,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         _lastDraftSaveSucceeded = false;
         if (!ValidateDraft(out var error))
         {
-            StatusMessage = error;
+            await ShowErrorAsync("Connection not saved", error, hint: "Fix the highlighted field and save again.");
             return;
         }
         var profile = CreateDraftProfile();
@@ -431,6 +432,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     private async Task ToggleVpnModeAsync(ConnectionViewModel? connection)
     {
         if (connection is null || App.VpnManager is null) return;
+        using var work = Easy.ConnectedWork.Begin("Switching the system-wide tunnel");
 
         // Case 1: Tapping a running profile -> Disconnect only the OS tunnel, keep backend connection alive
         if (App.VpnManager.IsVpnRunning && App.VpnManager.ActiveProfileName == connection.Name)
@@ -501,16 +503,25 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
                     connection.IsVoM ? connection.SocksPort : 0, connection.IsVoM ? connection.HttpPort : 0);
             }
 
-            IsVpnActive = App.VpnManager.IsVpnRunning;
-            foreach (var c in Connections) c.RefreshVpnButtonText();
-            StatusMessage = IsVpnActive ? $"TUN Tunnel active: {connection.Name}" : "TUN Tunnel failed to start";
+            SyncVpnState();
+            if (IsVpnActive)
+            {
+                StatusMessage = $"TUN Tunnel active: {connection.Name}";
+            }
+            else
+            {
+                StatusMessage = "TUN tunnel is off.";
+                await ShowErrorAsync("VPN tunnel did not start",
+                    $"The system-wide tunnel for '{connection.Name}' stopped right after starting.",
+                    hint: "Your Moz connection is still up. Try again; if it keeps failing, check the log.");
+            }
         }
         catch (Exception ex)
         {
-            IsVpnActive = false;
-            foreach (var c in Connections) c.RefreshVpnButtonText();
-            StatusMessage = $"TUN Error: {ex.Message}";
-            MozUtil.Logger.Log($"[MainViewModel TUN] Error: {ex.Message}");
+            SyncVpnState();
+            StatusMessage = "TUN tunnel is off.";
+            var (what, hint) = DescribeTunFailure(ex);
+            await ShowErrorAsync("VPN tunnel could not start", what, ex, hint);
         }
     }
 
@@ -541,9 +552,10 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             return false;
         }
 
-        StatusMessage = error ?? "Could not relaunch MozVPN as Administrator.";
-        await ShowMessageAsync("Administrator Rights Required",
-            $"{StatusMessage}\n\nYou can also right-click MozVPN and choose \"Run as administrator\".");
+        StatusMessage = "TUN requires administrator rights on Windows.";
+        await ShowErrorAsync("Could not restart as administrator",
+            error ?? "MozVPN could not relaunch itself with administrator rights.",
+            hint: "Right-click MozVPN and choose \"Run as administrator\", then turn the tunnel on again.");
         return false;
     }
 
@@ -655,15 +667,23 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         if (App.VpnManager is { IsVpnRunning: true } vpn)
         {
             StatusMessage = "Applying TUN & split-tunneling settings to active tunnel…";
+            using var work = Easy.ConnectedWork.Begin("Restarting the tunnel with the new settings");
             try
             {
                 await vpn.RestartIfRunningAsync(_settings.SplitTunnel);
-                StatusMessage = $"Settings updated ({SplitTunnelSummary}).";
+                SyncVpnState();
+                StatusMessage = IsVpnActive ? $"Settings updated ({SplitTunnelSummary})." : "Settings saved; TUN tunnel is off.";
             }
             catch (Exception ex)
             {
-                StatusMessage = $"Saved settings, but tunnel restart failed: {ex.Message}";
-                MozUtil.Logger.Log($"[SplitTunnel] Restart error: {ex.Message}");
+                // The restart stops the old tunnel first, so on failure it is off: make every toggle say so,
+                // or the UI keeps showing an active tunnel that can then be neither stopped nor started.
+                SyncVpnState();
+                StatusMessage = $"Settings saved ({SplitTunnelSummary}); TUN tunnel is off.";
+                var (what, hint) = DescribeTunFailure(ex);
+                await ShowErrorAsync("Tunnel could not restart with the new settings",
+                    "Your settings were saved, but the tunnel had to restart to apply them and did not come back up. " + what,
+                    ex, "Turn the tunnel on again to retry with the new settings. " + hint);
             }
         }
         else
@@ -748,12 +768,12 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     {
         if (!IsWindows)
         {
-            StatusMessage = "Automatic system proxy configuration is available only on Windows.";
+            await ShowErrorAsync("System proxy not available", "Automatic system proxy configuration is available only on Windows.");
             return;
         }
         if (connection is null || !connection.IsConnected)
         {
-            StatusMessage = "Connect that profile before using its system proxy.";
+            await ShowErrorAsync("Not connected", "Connect that profile before using it as the system proxy.");
             return;
         }
         try
@@ -770,7 +790,12 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             ClearSystemProxyFlags();
             connection.IsSystemProxy = true;
         }
-        catch (Exception ex) { StatusMessage = ex.Message; }
+        catch (Exception ex)
+        {
+            await ShowErrorAsync("System proxy could not be changed",
+                "Windows did not accept the proxy setting change.", ex,
+                "Your connection is unaffected. You can set the proxy manually in Windows Settings > Network > Proxy.");
+        }
     }
 
     [RelayCommand]
@@ -783,7 +808,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         }
         if (SelectedBrowser is null)
         {
-            StatusMessage = "No Chromium-family browser was detected. Install Chromium, Chrome, Brave, Edge, or Vivaldi.";
+            await ShowErrorAsync("No supported browser found", "No Chromium-family browser was detected.",
+                hint: "Install Chromium, Chrome, Brave, Edge, or Vivaldi, then try again.");
             return;
         }
         try
@@ -791,7 +817,10 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             StatusMessage = _desktop.LaunchBrowser(SelectedBrowser, connection.HttpPort,
                 connection.Profile.BrowserProfileId, BrowserUrl);
         }
-        catch (Exception ex) { StatusMessage = ex.Message; }
+        catch (Exception ex)
+        {
+            await ShowErrorAsync("Browser could not be opened", $"{SelectedBrowser} could not be started with the proxy settings.", ex);
+        }
     }
 
     [RelayCommand]
@@ -871,7 +900,10 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             }
             await SelectFastestStunResultAsync(true);
         }
-        catch (Exception ex) { StatusMessage = ex.Message; }
+        catch (Exception ex)
+        {
+            await ShowErrorAsync("STUN test failed", "The STUN server test stopped because of an error.", ex);
+        }
         finally
         {
             IsTestingStun = false;
@@ -913,7 +945,17 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         if (successful.Length == 0)
         {
             StunTestSummary = partialRun ? "Testing stopped; no completed probe succeeded." : "No server responded.";
-            StatusMessage = partialRun ? "STUN testing stopped before a server responded." : "No tested STUN server responded.";
+            if (partialRun)
+            {
+                StatusMessage = "STUN testing stopped before a server responded.";
+            }
+            else
+            {
+                StatusMessage = "STUN test finished: no server responded.";
+                await ShowErrorAsync("No STUN server responded",
+                    "None of the tested STUN servers answered, so your NAT type could not be determined.",
+                    hint: "Check that this network allows outgoing UDP. Connections can still work in Auto mode, or with an HTTP proxy.");
+            }
             return;
         }
 
@@ -963,7 +1005,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             var host = MZRoamProtocol.ExtractHost(ServerAddress);
             if (string.IsNullOrWhiteSpace(host))
             {
-                StatusMessage = "Enter a valid Moz server address or hostname.";
+                await ShowErrorAsync("Invalid server address", "Enter a valid Moz server address or hostname.");
                 return;
             }
             ServerAddress = ServerAddress.Trim();
@@ -974,7 +1016,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
 
         if (!Uri.TryCreate(NormalizeServer(ServerAddress), UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
         {
-            StatusMessage = "Enter a valid HTTP or HTTPS Moz server URL.";
+            await ShowErrorAsync("Invalid server address", "Enter a valid HTTP or HTTPS Moz server URL, for example http://203.0.113.5:6889/.");
             return;
         }
         ServerAddress = uri.AbsoluteUri;
@@ -985,7 +1027,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [RelayCommand]
     private async Task AddCustomStunAsync()
     {
-        if (!LooksLikeEndpoint(StunServer)) { StatusMessage = "Enter a STUN server as host:port."; return; }
+        if (!LooksLikeEndpoint(StunServer)) { await ShowErrorAsync("Invalid STUN server", "Enter a STUN server as host:port, for example stun.l.google.com:19302."); return; }
         AddUnique(StunOptions, StunServer.Trim());
         await SaveAsync();
     }
@@ -993,7 +1035,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [RelayCommand]
     private async Task AddCustomHttpProxyAsync()
     {
-        if (string.IsNullOrWhiteSpace(HttpProxy)) { StatusMessage = "Enter an HTTP proxy address."; return; }
+        if (string.IsNullOrWhiteSpace(HttpProxy)) { await ShowErrorAsync("Missing HTTP proxy", "Enter an HTTP proxy address before adding it."); return; }
         AddUnique(HttpProxyOptions, HttpProxy.Trim());
         await SaveAsync();
     }
@@ -1045,6 +1087,134 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         {
             await ConfirmAsync(title, message, "OK");
         }
+    }
+
+    private readonly SemaphoreSlim _errorDialogGate = new(1, 1);
+
+    /// <summary>
+    /// Reports a failure the user needs to know about as a popup (never in the status bar, which is for progress and
+    /// informational messages). Shows what failed in plain words, an optional hint on what to do, and the technical
+    /// detail separately. Dialogs are queued, so several errors never collide. The full exception goes to the log.
+    /// </summary>
+    public Task ShowErrorAsync(string title, string whatHappened, Exception? ex = null, string? hint = null)
+    {
+        if (ex is not null)
+            MozUtil.Logger.Log($"[Error] {title}: {whatHappened}{Environment.NewLine}{ex}");
+        else
+            MozUtil.Logger.Log($"[Error] {title}: {whatHappened}");
+
+        return Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            await _errorDialogGate.WaitAsync();
+            try
+            {
+                // Another (non-error) dialog may be open; DialogHost shows one at a time.
+                while (DialogHostAvalonia.DialogHost.IsDialogOpen("MobileDialogHost"))
+                    await Task.Delay(200);
+
+                var content = new StackPanel { Spacing = 12, Width = 360 };
+                content.Children.Add(new TextBlock
+                {
+                    Text = "⚠ " + title, FontWeight = FontWeight.Bold, FontSize = 16,
+                    Foreground = Brush.Parse("#FF8A80"), TextWrapping = TextWrapping.Wrap
+                });
+                content.Children.Add(new TextBlock
+                {
+                    Text = whatHappened, TextWrapping = TextWrapping.Wrap, FontSize = 13, Foreground = Brush.Parse("White")
+                });
+                if (!string.IsNullOrWhiteSpace(hint))
+                {
+                    content.Children.Add(new TextBlock
+                    {
+                        Text = hint, TextWrapping = TextWrapping.Wrap, FontSize = 13, Foreground = Brush.Parse("#B8CAD9")
+                    });
+                }
+                if (ex is not null)
+                {
+                    content.Children.Add(new TextBlock { Text = "Details", FontSize = 11, Foreground = Brush.Parse("#7F93A6") });
+                    content.Children.Add(new Border
+                    {
+                        Background = Brush.Parse("#1AFFFFFF"), CornerRadius = new CornerRadius(4), Padding = new Thickness(8),
+                        MaxHeight = 160,
+                        Child = new ScrollViewer
+                        {
+                            Content = new SelectableTextBlock
+                            {
+                                Text = UnwrapMessage(ex), TextWrapping = TextWrapping.Wrap, FontSize = 11,
+                                Foreground = Brush.Parse("#B8CAD9"), FontFamily = new FontFamily("Consolas, Menlo, monospace")
+                            }
+                        }
+                    });
+                }
+
+                var ok = new Button { Content = "OK", Classes = { "accent" }, MinWidth = 80, HorizontalContentAlignment = HorizontalAlignment.Center };
+                ok.Click += (_, _) => DialogHostAvalonia.DialogHost.Close("MobileDialogHost", true);
+                content.Children.Add(new StackPanel
+                {
+                    Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+                    Margin = new Thickness(0, 6, 0, 0), Children = { ok }
+                });
+
+                await DialogHostAvalonia.DialogHost.Show(content, "MobileDialogHost");
+            }
+            catch (Exception dialogEx)
+            {
+                MozUtil.Logger.Log($"[Error] Could not show error dialog: {dialogEx.Message}");
+            }
+            finally
+            {
+                _errorDialogGate.Release();
+            }
+        });
+
+        static string UnwrapMessage(Exception e)
+        {
+            var parts = new List<string>();
+            for (var cur = e; cur is not null; cur = cur.InnerException)
+                if (!parts.Contains(cur.Message)) parts.Add(cur.Message);
+            return string.Join(Environment.NewLine, parts);
+        }
+    }
+
+    /// <summary>Plain-language explanation and next step for a TUN start/restart failure.</summary>
+    internal static (string What, string Hint) DescribeTunFailure(Exception ex)
+    {
+        string msg = ex.Message;
+        if (msg.Contains("administrator", StringComparison.OrdinalIgnoreCase))
+            return ("The system-wide tunnel needs administrator rights, and MozVPN is not running as administrator.",
+                "Close MozVPN, then right-click it and choose \"Run as administrator\".");
+        if (msg.Contains("Application Control", StringComparison.OrdinalIgnoreCase) || msg.Contains("blocked", StringComparison.OrdinalIgnoreCase))
+            return ("Windows blocked the tunnel helper (sing-box.exe) from running.",
+                "Smart App Control or antivirus software is blocking it. Allow MozVPN in your security software, or use a signed MozVPN build.");
+        if (ex is TimeoutException)
+            return ("The virtual network adapter did not come up in time.",
+                "Another VPN, or security software, may be holding the network stack. Try again; if it keeps failing, disconnect other VPNs and check the log.");
+        if (msg.Contains("exited with code", StringComparison.OrdinalIgnoreCase))
+            return ("The tunnel helper (sing-box) stopped while setting up the tunnel.",
+                "The details below show its last output. Another VPN adapter or leftover tunnel can cause this; try again after closing other VPN software.");
+        return ("The system-wide tunnel could not be started.",
+            "Your Moz connection is still up, and its proxy keeps working. Try turning the tunnel on again; if it keeps failing, check the log.");
+    }
+
+    /// <summary>The tunnel died on its own (sing-box crashed, adapter removed): fix the toggles and tell the user.</summary>
+    public void OnTunnelStoppedUnexpectedly(string? profileName, string reason)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            SyncVpnState();
+            StatusMessage = "TUN tunnel is off.";
+            _ = ShowErrorAsync("VPN tunnel stopped unexpectedly",
+                $"The system-wide tunnel{(string.IsNullOrEmpty(profileName) ? "" : $" for '{profileName}'")} stopped on its own, so traffic now goes directly to the internet. {reason}",
+                hint: "Your Moz connection may still be up. Turn the tunnel on again; if it keeps stopping, check the log.");
+        });
+    }
+
+    /// <summary>Re-reads whether the tunnel really runs and updates every toggle and button to match.</summary>
+    public void SyncVpnState()
+    {
+        IsVpnActive = App.VpnManager?.IsVpnRunning ?? false;
+        foreach (var c in Connections) c.RefreshVpnButtonText();
+        Easy.SyncTunState();
     }
 
     public async Task ShowStartupStunDialogAsync()
@@ -1216,7 +1386,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Failed to open update link: {ex.Message}";
+            _ = ShowErrorAsync("Link could not be opened", "The update page could not be opened.", ex);
         }
 #else
         try
@@ -1229,7 +1399,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Failed to open link: {ex.Message}";
+            _ = ShowErrorAsync("Link could not be opened", "The link could not be opened in your browser.", ex);
         }
 #endif
     }

@@ -124,6 +124,9 @@
           <TextBlock Text="{Binding Easy.StatusDetail}" Classes="muted" FontSize="12" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MinHeight="18" />
         </StackPanel>
 
+        <!-- Activity ring around the button: yellow on green while connected work runs, yellow on red while reconnecting. -->
+        <Panel Width="214" Height="214" HorizontalAlignment="Center">
+        <controls:ActivityRing Activity="{Binding Easy.ConnectRingActivity}" StrokeThickness="5" />
         <Button Classes="easyConnect"
                 Classes.connected="{Binding Easy.IsConnected}"
                 Classes.failed="{Binding Easy.IsFailedArt}"
@@ -144,6 +147,7 @@
             <Image Source="{StaticResource MozDuckFailedImage}" IsVisible="{Binding Easy.IsFailedArt}" Stretch="Uniform" />
           </Panel>
         </Button>
+        </Panel>
         <TextBlock Text="{Binding Easy.ButtonCaption}" FontWeight="SemiBold" FontSize="14" HorizontalAlignment="Center" Foreground="#DDE7F0" />
 
         <Button Content="Stop tunnel (disable killswitch)"

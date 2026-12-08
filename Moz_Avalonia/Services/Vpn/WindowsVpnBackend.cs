@@ -23,6 +23,9 @@ public class WindowsVpnBackend : IVpnBackend
 
     public bool IsRunning => _isRunning && _helperProcess != null && !_helperProcess.HasExited;
 
+    /// <summary>Raised (on a worker thread) when sing-box exits on its own while the tunnel is up; arg = exit code.</summary>
+    public event Action<int>? HelperExitedUnexpectedly;
+
     public static bool IsAdministrator()
     {
         if (!OperatingSystem.IsWindows())
@@ -116,7 +119,6 @@ public class WindowsVpnBackend : IVpnBackend
 
             try
             {
-                var (singBoxPath, _) = BinaryExtractorService.EnsureWindowsSingBoxExtracted();
                 var bypassIps = await ResolveBypassIpsAsync(serverAddress, remotePeerIp, startupToken);
 
                 string? selfPath = Environment.ProcessPath;
@@ -132,82 +134,11 @@ public class WindowsVpnBackend : IVpnBackend
                     SelfProcessPath: selfPath,
                     SelfProcessName: selfName,
                     BypassIps: bypassIps,
-                    VlessOutbound: vlessOutbound));
+                    VlessOutbound: vlessOutbound,
+                    ServerHostnames: GetServerHostnames(serverAddress)));
 
-                string configPath = Path.Combine(BinaryExtractorService.GetRunDirectory(), $"singbox-{Guid.NewGuid():N}.json");
-                await File.WriteAllTextAsync(configPath, configJson, startupToken);
-                _configPath = configPath;
-
-                startupToken.ThrowIfCancellationRequested();
-                var readyTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var recentOutput = new Queue<string>();
-
-                void CaptureOutput(string? line, string prefix)
-                {
-                    if (string.IsNullOrWhiteSpace(line))
-                        return;
-
-                    lock (recentOutput)
-                    {
-                        if (recentOutput.Count == 20)
-                            recentOutput.Dequeue();
-                        recentOutput.Enqueue(line);
-                    }
-
-                    MozUtil.Logger.Log($"[{prefix}] {line}");
-                    if (line.Contains("sing-box started", StringComparison.OrdinalIgnoreCase))
-                        readyTcs.TrySetResult();
-                }
-
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = singBoxPath,
-                    WorkingDirectory = Path.GetDirectoryName(singBoxPath),
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                startInfo.ArgumentList.Add("run");
-                startInfo.ArgumentList.Add("-c");
-                startInfo.ArgumentList.Add(configPath);
-
-                var helper = new Process { StartInfo = startInfo };
-                helper.OutputDataReceived += (_, e) => CaptureOutput(e.Data, "WinTun");
-                helper.ErrorDataReceived += (_, e) => CaptureOutput(e.Data, "WinTun");
-                try
-                {
-                    if (!helper.Start())
-                        throw new InvalidOperationException("Failed to start sing-box.exe.");
-                }
-                catch
-                {
-                    helper.Dispose();
-                    throw;
-                }
-
-                _helperProcess = helper;
-                helper.BeginOutputReadLine();
-                helper.BeginErrorReadLine();
-                var helperExit = helper.WaitForExitAsync();
-
-                await Task.WhenAny(readyTcs.Task, helperExit).WaitAsync(startupToken);
-                if (helper.HasExited)
-                {
-                    await helperExit;
-                    string output;
-                    lock (recentOutput)
-                        output = string.Join(Environment.NewLine, recentOutput);
-                    throw new InvalidOperationException(
-                        $"Windows TUN helper exited with code {helper.ExitCode}.{Environment.NewLine}{output}".TrimEnd());
-                }
-
-                if (!readyTcs.Task.IsCompletedSuccessfully)
-                    throw new TimeoutException("Timed out waiting for sing-box Wintun adapter and network setup.");
-
-                _isRunning = true;
+                await StartHelperAsync(configJson, startupToken);
                 MozUtil.Logger.Log("[WinTun] sing-box Wintun interface and routes ready.");
-                _ = CleanupAfterExitAsync(helper, helperExit);
             }
             catch (OperationCanceledException) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
@@ -226,6 +157,89 @@ public class WindowsVpnBackend : IVpnBackend
         }
     }
 
+    /// <summary>Writes the config, launches sing-box and waits for "sing-box started". Returns the helper's pid.</summary>
+    private async Task<int> StartHelperAsync(string configJson, CancellationToken startupToken)
+    {
+        var (singBoxPath, _) = BinaryExtractorService.EnsureWindowsSingBoxExtracted();
+
+        string configPath = Path.Combine(BinaryExtractorService.GetRunDirectory(), $"singbox-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(configPath, configJson, startupToken);
+        _configPath = configPath;
+
+        startupToken.ThrowIfCancellationRequested();
+        var readyTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recentOutput = new Queue<string>();
+
+        void CaptureOutput(string? line, string prefix)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+                return;
+
+            lock (recentOutput)
+            {
+                if (recentOutput.Count == 20)
+                    recentOutput.Dequeue();
+                recentOutput.Enqueue(line);
+            }
+
+            MozUtil.Logger.Log($"[{prefix}] {line}");
+            if (line.Contains("sing-box started", StringComparison.OrdinalIgnoreCase))
+                readyTcs.TrySetResult();
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = singBoxPath,
+            WorkingDirectory = Path.GetDirectoryName(singBoxPath),
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        startInfo.ArgumentList.Add("run");
+        startInfo.ArgumentList.Add("-c");
+        startInfo.ArgumentList.Add(configPath);
+        WindowsChildProcess.Prepare(startInfo);
+
+        var helper = new Process { StartInfo = startInfo };
+        helper.OutputDataReceived += (_, e) => CaptureOutput(e.Data, "WinTun");
+        helper.ErrorDataReceived += (_, e) => CaptureOutput(e.Data, "WinTun");
+        try
+        {
+            if (!helper.Start())
+                throw new InvalidOperationException("Failed to start sing-box.exe.");
+        }
+        catch
+        {
+            helper.Dispose();
+            throw;
+        }
+
+        WindowsChildProcess.TieLifetimeToCurrentProcess(helper);
+        _helperProcess = helper;
+        helper.BeginOutputReadLine();
+        helper.BeginErrorReadLine();
+        var helperExit = helper.WaitForExitAsync();
+
+        await Task.WhenAny(readyTcs.Task, helperExit).WaitAsync(startupToken);
+        if (helper.HasExited)
+        {
+            await helperExit;
+            string output;
+            lock (recentOutput)
+                output = string.Join(Environment.NewLine, recentOutput);
+            throw new InvalidOperationException(
+                $"Windows TUN helper exited with code {helper.ExitCode}.{Environment.NewLine}{output}".TrimEnd());
+        }
+
+        if (!readyTcs.Task.IsCompletedSuccessfully)
+            throw new TimeoutException("Timed out waiting for sing-box Wintun adapter and network setup.");
+
+        _isRunning = true;
+        _ = CleanupAfterExitAsync(helper, helperExit);
+        return helper.Id;
+    }
+
     private async Task CleanupAfterExitAsync(Process helper, Task exit)
     {
         try
@@ -236,8 +250,11 @@ public class WindowsVpnBackend : IVpnBackend
             {
                 if (ReferenceEquals(helper, _helperProcess))
                 {
-                    MozUtil.Logger.Log($"[WinTun] sing-box exited with code {helper.ExitCode} while TUN was active.");
+                    int code = helper.ExitCode;
+                    MozUtil.Logger.Log($"[WinTun] sing-box exited with code {code} while TUN was active.");
                     await StopInternalAsync();
+                    try { HelperExitedUnexpectedly?.Invoke(code); }
+                    catch (Exception ex) { MozUtil.Logger.Log($"[WinTun] HelperExitedUnexpectedly handler failed: {ex.Message}"); }
                 }
             }
             finally
@@ -274,25 +291,9 @@ public class WindowsVpnBackend : IVpnBackend
             _helperProcess = null;
             try
             {
-                if (!helper.HasExited)
-                {
-                    // Attempt graceful console CTRL_C first so sing-box cleanly restores Wintun routes and DNS.
-                    TrySendCtrlC(helper.Id);
-                    using var gracefulTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    try
-                    {
-                        await helper.WaitForExitAsync(gracefulTimeout.Token);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        if (!helper.HasExited)
-                        {
-                            helper.Kill(entireProcessTree: true);
-                            using var killTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                            try { await helper.WaitForExitAsync(killTimeout.Token); } catch { }
-                        }
-                    }
-                }
+                // Graceful CTRL_BREAK (sing-box restores Wintun routes and DNS), then hard kill after 3 s.
+                if (!await WindowsChildProcess.StopAsync(helper, TimeSpan.FromSeconds(3)))
+                    MozUtil.Logger.Log("[WinTun] sing-box did not stop gracefully and was killed.");
             }
             catch (Exception ex)
             {
@@ -311,32 +312,22 @@ public class WindowsVpnBackend : IVpnBackend
         }
     }
 
-    private static void TrySendCtrlC(int pid)
+    /// <summary>
+    /// Hostnames Moz must resolve while the tunnel is up (reconnects, MZRoam). On Windows every DNS query is sent by the
+    /// Dnscache service rather than MozVPN, so the process-based self rule cannot catch them.
+    /// </summary>
+    private static List<string> GetServerHostnames(string serverAddress)
     {
+        var hosts = new List<string>();
         try
         {
-            if (AttachConsole((uint)pid))
-            {
-                SetConsoleCtrlHandler(nint.Zero, true);
-                GenerateConsoleCtrlEvent(0, 0);
-                FreeConsole();
-                SetConsoleCtrlHandler(nint.Zero, false);
-            }
+            string host = MozUtil.NatUtils.MZRoamProtocol.ExtractHost(serverAddress);
+            if (!string.IsNullOrWhiteSpace(host) && !IPAddress.TryParse(host, out _))
+                hosts.Add(host.TrimEnd('.'));
         }
         catch { }
+        return hosts;
     }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool AttachConsole(uint dwProcessId);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool FreeConsole();
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GenerateConsoleCtrlEvent(uint dwCtrlEvent, uint dwProcessGroupId);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetConsoleCtrlHandler(nint handlerRoutine, bool add);
 
     private static async Task<List<string>> ResolveBypassIpsAsync(string serverAddress, string? remotePeerIp, CancellationToken cancellationToken)
     {

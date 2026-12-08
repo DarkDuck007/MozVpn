@@ -1,0 +1,41 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Windows test harness for Moz_Avalonia's TUN / split-tunnel layer.
+    It compiles the production sources below directly (no Avalonia dependency), so it builds even where
+    Smart App Control blocks the Avalonia source generators, and it uses no third-party test framework.
+    Build: dotnet build Moz_Avalonia.WinTests -c Release
+    Run:   Moz_Avalonia.WinTests.exe unit    (no admin; no network changes)
+           Moz_Avalonia.WinTests.exe live    (admin; creates a TUN adapter, see LiveTests.cs safety notes)
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>Moz_Avalonia.WinTests</RootNamespace>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Moz_Avalonia\Models\SplitTunnelSettings.cs" Link="Linked\SplitTunnelSettings.cs" />
+    <Compile Include="..\Moz_Avalonia\Models\AppSettings.cs" Link="Linked\AppSettings.cs" />
+    <Compile Include="..\Moz_Avalonia\Services\Vpn\IVpnBackend.cs" Link="Linked\IVpnBackend.cs" />
+    <Compile Include="..\Moz_Avalonia\Services\Vpn\SingBoxConfigBuilder.cs" Link="Linked\SingBoxConfigBuilder.cs" />
+    <Compile Include="..\Moz_Avalonia\Services\Vpn\WindowsVpnBackend.cs" Link="Linked\WindowsVpnBackend.cs" />
+    <Compile Include="..\Moz_Avalonia\Services\Vpn\BinaryExtractorService.cs" Link="Linked\BinaryExtractorService.cs" />
+    <Compile Include="..\Moz_Avalonia\Services\Vpn\VoMProxyRunner.cs" Link="Linked\VoMProxyRunner.cs" />
+    <Compile Include="..\Moz_Avalonia\Services\Vpn\WindowsChildProcess.cs" Link="Linked\WindowsChildProcess.cs" />
+    <Compile Include="..\Moz_Avalonia\Services\DesktopVpnServiceManager.cs" Link="Linked\DesktopVpnServiceManager.cs" />
+    <Compile Include="..\Moz_Avalonia\Services\IVpnServiceManager.cs" Link="Linked\IVpnServiceManager.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Same logical-name suffixes the app uses (win-x64.sing-box.exe / win-x64.wintun.dll). -->
+    <EmbeddedResource Include="..\Moz_Avalonia\Resources\Binaries\win-x64\sing-box.exe" LogicalName="Moz_Avalonia.Resources.Binaries.win-x64.sing-box.exe" />
+    <EmbeddedResource Include="..\Moz_Avalonia\Resources\Binaries\win-x64\wintun.dll" LogicalName="Moz_Avalonia.Resources.Binaries.win-x64.wintun.dll" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MozUtil\MozUtil.csproj" />
+  </ItemGroup>
+</Project>

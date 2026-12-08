@@ -28,7 +28,8 @@ public sealed record SingBoxBuildOptions(
     bool LinuxDnsListenIpv6 = false,
     VlessOutboundConfig? VlessOutbound = null,
     int ProxySocksInboundPort = 0,
-    int ProxyHttpInboundPort = 0);
+    int ProxyHttpInboundPort = 0,
+    IReadOnlyList<string>? ServerHostnames = null);
 
 /// <summary>
 /// Generates sing-box 1.12+ JSON configurations using Utf8JsonWriter (zero reflection, NativeAOT/R8 trim-safe).
@@ -95,6 +96,20 @@ public static class SingBoxConfigBuilder
             processNames = processNames.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
 
+        // Windows file names are case-insensitive but sing-box compares process_name/process_path byte-for-byte, so a
+        // rule for "Chrome.EXE" (Start-menu scan, typed by hand) silently never matched chrome.exe. Use (?i) regexes.
+        var processRegexes = new List<string>();
+        var selfRegexes = new List<string>();
+        if (options.Platform == SingBoxPlatform.Windows)
+        {
+            processRegexes = WindowsProcessRegexes(processPaths, processNames);
+            processPaths = [];
+            processNames = [];
+            selfRegexes = WindowsProcessRegexes(
+                string.IsNullOrWhiteSpace(options.SelfProcessPath) ? [] : [options.SelfProcessPath.Trim()],
+                string.IsNullOrWhiteSpace(options.SelfProcessName) ? [] : [options.SelfProcessName.Trim()]);
+        }
+
         var allDomainsRaw = new List<string>();
         var allIpsRaw = new List<string>();
         if (splitEnabled)
@@ -129,13 +144,13 @@ public static class SingBoxConfigBuilder
             w.WriteEndObject();
 
             WriteDns(w, options, split, useDirectFinal, appInclude, appExclude, domainInclude, domainExclude,
-                processNames, processPaths, androidPackages, domains);
+                processNames, processPaths, androidPackages, processRegexes, selfRegexes, domains);
 
             WriteInbounds(w, options, split, bypassCidrs);
             WriteOutbounds(w, options);
 
             WriteRoute(w, options, split, useDirectFinal, appInclude, appExclude, domainInclude, domainExclude,
-                processNames, processPaths, androidPackages, domains, ips, bypassCidrs);
+                processNames, processPaths, androidPackages, processRegexes, selfRegexes, domains, ips, bypassCidrs);
 
             w.WriteEndObject();
         }
@@ -223,6 +238,8 @@ public static class SingBoxConfigBuilder
         List<string> processNames,
         List<string> processPaths,
         List<string> androidPackages,
+        List<string> processRegexes,
+        List<string> selfRegexes,
         ParsedDomainRules domains)
     {
         w.WriteStartObject("dns");
@@ -261,8 +278,15 @@ public static class SingBoxConfigBuilder
 
         w.WriteStartArray("rules");
 
-        // 0. Anti-loop: ALWAYS resolve MozVpn's own DNS lookups directly (Desktop)
-        if (options.Platform != SingBoxPlatform.Android)
+        // 0. Anti-loop: the Moz server hostname always resolves directly, or a reconnect after the tunnel drops would need
+        //    the (dead) tunnel to find the server. Required on Windows, where the Dnscache service sends every query.
+        var serverHosts = (options.ServerHostnames ?? []).Where(h => !string.IsNullOrWhiteSpace(h))
+            .Select(h => h.Trim().TrimEnd('.').ToLowerInvariant()).Distinct().ToList();
+        WriteSingleCriterionDnsRule(w, "domain", serverHosts, "direct-dns", ipv4Only: false);
+
+        // 0b. Anti-loop: ALWAYS resolve MozVpn's own DNS lookups directly (Desktop)
+        WriteSingleCriterionDnsRule(w, "process_path_regex", selfRegexes, "direct-dns", ipv4Only: false);
+        if (options.Platform != SingBoxPlatform.Android && selfRegexes.Count == 0)
         {
             if (!string.IsNullOrWhiteSpace(options.SelfProcessPath))
                 WriteSingleCriterionDnsRule(w, "process_path", [options.SelfProcessPath.Trim()], "direct-dns", ipv4Only: false);
@@ -273,7 +297,7 @@ public static class SingBoxConfigBuilder
         // 1. Exclude rules first so explicit bypasses always take precedence
         if (appExclude)
         {
-            WriteAppDnsRules(w, processNames, processPaths, androidPackages, "direct-dns", ipv4Only: false);
+            WriteAppDnsRules(w, processNames, processPaths, androidPackages, processRegexes, "direct-dns", ipv4Only: false);
         }
         if (domainExclude)
         {
@@ -285,7 +309,7 @@ public static class SingBoxConfigBuilder
         {
             if (appInclude)
             {
-                WriteAppDnsRules(w, processNames, processPaths, androidPackages, "tunnel-dns", ipv4Only: true);
+                WriteAppDnsRules(w, processNames, processPaths, androidPackages, processRegexes, "tunnel-dns", ipv4Only: true);
             }
             if (domainInclude)
             {
@@ -310,9 +334,11 @@ public static class SingBoxConfigBuilder
         List<string> processNames,
         List<string> processPaths,
         List<string> androidPackages,
+        List<string> processRegexes,
         string serverTag,
         bool ipv4Only)
     {
+        WriteSingleCriterionDnsRule(w, "process_path_regex", processRegexes, serverTag, ipv4Only);
         WriteSingleCriterionDnsRule(w, "process_path", processPaths, serverTag, ipv4Only);
         WriteSingleCriterionDnsRule(w, "process_name", processNames, serverTag, ipv4Only);
         WriteSingleCriterionDnsRule(w, "package_name", androidPackages, serverTag, ipv4Only);
@@ -514,6 +540,8 @@ public static class SingBoxConfigBuilder
         List<string> processNames,
         List<string> processPaths,
         List<string> androidPackages,
+        List<string> processRegexes,
+        List<string> selfRegexes,
         ParsedDomainRules domains,
         ParsedIpRules ips,
         List<string> bypassCidrs)
@@ -533,6 +561,25 @@ public static class SingBoxConfigBuilder
         w.WriteString("default_domain_resolver", "direct-dns");
 
         w.WriteStartArray("rules");
+
+        // 0. Windows: decide IPv6 TCP before sniffing. A reject placed after "sniff" only fires once the gVisor stack has
+        //    already completed the TCP handshake, so the app sees "connected, then reset" and never falls back to IPv4
+        //    (curl/browsers to dual-stack sites failed outright in app-Include mode, and in full tunnel with cached AAAA).
+        //    Rules before sniff are pre-matched at SYN time, which turns the reject into a clean refusal.
+        //    Only IPv6 TCP is touched here; DNS hijack and every IPv4/UDP decision below are unchanged.
+        if (options.Platform == SingBoxPlatform.Windows)
+        {
+            WriteIpv6TcpRule(w, "process_path_regex", selfRegexes, "direct");
+            WriteIpv6TcpRule(w, "ip_cidr", bypassCidrs.Where(c => c.Contains(':')).ToList(), "direct");
+            if (split.BypassLan)
+                WriteIpv6TcpRule(w, "ip_is_private", null, "direct");
+            if (appExclude)
+                WriteIpv6TcpRule(w, "process_path_regex", processRegexes, "direct");
+            if (!useDirectFinal)
+                WriteIpv6TcpRule(w, null, null, null);
+            else if (appInclude)
+                WriteIpv6TcpRule(w, "process_path_regex", processRegexes, null);
+        }
 
         // 1. Sniff TLS SNI / HTTP Host / DNS so domain rules work reliably
         w.WriteStartObject();
@@ -562,7 +609,8 @@ public static class SingBoxConfigBuilder
         }
 
         // 3. Anti-loop: ALWAYS bypass MozVpn's own process (Desktop)
-        if (options.Platform != SingBoxPlatform.Android)
+        WriteSingleCriterionOutboundRule(w, "process_path_regex", selfRegexes, "direct");
+        if (options.Platform != SingBoxPlatform.Android && selfRegexes.Count == 0)
         {
             if (!string.IsNullOrWhiteSpace(options.SelfProcessPath))
                 WriteSingleCriterionOutboundRule(w, "process_path", [options.SelfProcessPath.Trim()], "direct");
@@ -589,6 +637,7 @@ public static class SingBoxConfigBuilder
         //    apps/domains always go direct with UDP & IPv6 intact, even when the other section is Include).
         if (appExclude)
         {
+            WriteSingleCriterionOutboundRule(w, "process_path_regex", processRegexes, "direct");
             WriteSingleCriterionOutboundRule(w, "process_path", processPaths, "direct");
             WriteSingleCriterionOutboundRule(w, "process_name", processNames, "direct");
             WriteSingleCriterionOutboundRule(w, "package_name", androidPackages, "direct");
@@ -610,6 +659,7 @@ public static class SingBoxConfigBuilder
         {
             if (appInclude)
             {
+                WriteIncludedCriterionWithLeakGuards(w, split, "process_path_regex", processRegexes, supportsUdp);
                 WriteIncludedCriterionWithLeakGuards(w, split, "process_path", processPaths, supportsUdp);
                 WriteIncludedCriterionWithLeakGuards(w, split, "process_name", processNames, supportsUdp);
                 WriteIncludedCriterionWithLeakGuards(w, split, "package_name", androidPackages, supportsUdp);
@@ -680,6 +730,24 @@ public static class SingBoxConfigBuilder
         WriteSingleCriterionOutboundRule(w, field, values, "proxy");
     }
 
+    /// <summary>IPv6 TCP rule; field null = match all IPv6 TCP. outbound null = reject.</summary>
+    private static void WriteIpv6TcpRule(Utf8JsonWriter w, string? field, List<string>? values, string? outbound)
+    {
+        if (field is not null && field != "ip_is_private" && (values is null || values.Count == 0)) return;
+        w.WriteStartObject();
+        if (field == "ip_is_private")
+            w.WriteBoolean("ip_is_private", true);
+        else if (field is not null)
+            WriteStringArray(w, field, values!);
+        w.WriteNumber("ip_version", 6);
+        w.WriteString("network", "tcp");
+        if (outbound is null)
+            w.WriteString("action", "reject");
+        else
+            w.WriteString("outbound", outbound);
+        w.WriteEndObject();
+    }
+
     private static void WriteSingleCriterionOutboundRule(
         Utf8JsonWriter w,
         string field,
@@ -691,6 +759,36 @@ public static class SingBoxConfigBuilder
         WriteStringArray(w, field, values);
         w.WriteString("outbound", outbound);
         w.WriteEndObject();
+    }
+
+    /// <summary>Case-insensitive, anchored RE2 patterns: full paths match exactly, bare names match the last path segment.</summary>
+    internal static List<string> WindowsProcessRegexes(IEnumerable<string> paths, IEnumerable<string> names)
+    {
+        var result = new List<string>();
+        foreach (string path in paths.Where(p => !string.IsNullOrWhiteSpace(p)))
+            result.Add("(?i)^" + EscapeRe2(path.Trim().Replace('/', '\\')) + "$");
+        foreach (string name in names.Where(n => !string.IsNullOrWhiteSpace(n)))
+        {
+            string exe = name.Trim().Replace('/', '\\');
+            exe = exe[(exe.LastIndexOf('\\') + 1)..];
+            if (!exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                exe += ".exe";
+            result.Add(@"(?i)(^|\\)" + EscapeRe2(exe) + "$");
+        }
+        return result.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    // Go RE2 rejects escapes of non-punctuation characters (Regex.Escape emits "\ " for spaces), so escape only metacharacters.
+    private static string EscapeRe2(string literal)
+    {
+        var sb = new StringBuilder(literal.Length + 8);
+        foreach (char ch in literal)
+        {
+            if (@"\.+*?()|[]{}^$".IndexOf(ch) >= 0)
+                sb.Append('\\');
+            sb.Append(ch);
+        }
+        return sb.ToString();
     }
 
     private static void WriteStringArray(Utf8JsonWriter w, string propertyName, IReadOnlyList<string> values)

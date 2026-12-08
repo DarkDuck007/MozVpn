@@ -76,19 +76,38 @@ public partial class SplitDictionaryItemViewModel : ViewModelBase
         UpdateValidation();
     }
 
-    partial void OnDomainsTextChanged(string value) => UpdateValidation();
-    partial void OnIpCidrsTextChanged(string value) => UpdateValidation();
+    private int _validRuleCount;
 
-    private void UpdateValidation()
+    /// <summary>Raised when adding rules switched this dictionary on (it was off, so they would have been ignored).</summary>
+    public event Action<SplitDictionaryItemViewModel>? AutoEnabled;
+
+    partial void OnDomainsTextChanged(string value) => UpdateValidation(userEdit: true);
+    partial void OnIpCidrsTextChanged(string value) => UpdateValidation(userEdit: true);
+    partial void OnEnabledChanged(bool value) => UpdateValidation(userEdit: false);
+
+    private void UpdateValidation(bool userEdit = false)
     {
         var d = SplitRuleParser.ParseDomains(SplitLines(DomainsText));
         var ip = SplitRuleParser.ParseIpCidrs(SplitLines(IpCidrsText));
         int domCount = d.Exact.Count + d.Suffix.Count + d.Keyword.Count;
         int invalidCount = d.Invalid.Count + ip.Invalid.Count;
+        int validCount = domCount + ip.ValidCidrs.Count;
 
-        ValidationSummary = invalidCount == 0
+        // Rules typed into a dictionary that is switched off were silently ignored (e.g. a domain added to the
+        // disabled built-in "Local & Intranet" list). Adding rules is a clear intent to use them: switch it on.
+        if (userEdit && !Enabled && validCount > _validRuleCount)
+        {
+            _validRuleCount = validCount;
+            Enabled = true; // re-enters UpdateValidation via OnEnabledChanged
+            AutoEnabled?.Invoke(this);
+            return;
+        }
+        _validRuleCount = validCount;
+
+        string summary = invalidCount == 0
             ? $"{domCount} valid domain rules, {ip.ValidCidrs.Count} valid IP/CIDR rules."
             : $"{domCount} domains, {ip.ValidCidrs.Count} IPs · {invalidCount} invalid line(s) will be ignored.";
+        ValidationSummary = Enabled ? summary : "Dictionary is OFF: these rules are ignored. " + summary;
         OnPropertyChanged(nameof(EntryCountSummary));
     }
 
@@ -163,6 +182,11 @@ public partial class SplitTunnelViewModel : ViewModelBase
     {
         _working = current.Clone();
         _working.EnsureDefaultDictionaries();
+        Dictionaries.CollectionChanged += (_, e) =>
+        {
+            foreach (SplitDictionaryItemViewModel item in e.NewItems ?? Array.Empty<SplitDictionaryItemViewModel>())
+                item.AutoEnabled += d => StatusBanner = $"Turned on '{d.Name}' so its new rules take effect.";
+        };
 
         enabled = _working.Enabled;
         isAppExcludeMode = _working.AppMode == SplitTunnelMode.Exclude;
@@ -174,7 +198,10 @@ public partial class SplitTunnelViewModel : ViewModelBase
 
         foreach (var dict in _working.Dictionaries)
             Dictionaries.Add(new SplitDictionaryItemViewModel(dict));
-        SelectedDictionary = Dictionaries.FirstOrDefault();
+        // Open on a dictionary whose rules actually apply: the user's own first, never a disabled built-in.
+        SelectedDictionary = Dictionaries.FirstOrDefault(d => d.Enabled && !d.IsBuiltIn)
+            ?? Dictionaries.FirstOrDefault(d => d.Enabled)
+            ?? Dictionaries.FirstOrDefault();
 
         _ = LoadAppsAsync();
     }

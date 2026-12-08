@@ -275,7 +275,24 @@ cp "$mozvpn_release/win-x64-framework-dependent/Moz_Avalonia.exe" "$mozvpn_relea
 
 Users need the .NET 11 Desktop Runtime installed. `EnableCompressionInSingleFile=false` is required because single-file compression is only allowed for self-contained builds. The file is about 63 MB. ReadyToRun precompiled code roughly doubles the size of the managed assemblies, and the 12 MB Windows TUN helper is embedded. Drop `-p:PublishReadyToRun=true` for a much smaller file that starts more slowly.
 
-Neither Windows build has been run on Windows from this pipeline. Check the system-proxy toggle and the TUN helper there before publishing.
+Neither Windows build has been run on Windows from this pipeline. Check the system-proxy toggle and the TUN helper there before publishing. The TUN and split-tunnel layer has an automated Windows test suite; see [Windows TUN tests](#windows-tun-tests).
+
+### Windows code signing (required for release)
+
+Sign every Windows release executable before publishing it. Windows 11 **Smart App Control** (SAC), which is on by default on clean installs, blocks unsigned executables and DLLs that have no cloud reputation. An unsigned `MozVPN-*.exe` simply fails to start on those machines, with "An Application Control policy has blocked this file". Users can turn SAC off, but they cannot turn it back on without resetting Windows, so do not tell them to do that.
+
+- Sign with a certificate that chains to a Microsoft-trusted CA: an OV/EV code-signing certificate, or Azure Trusted Signing. A self-signed certificate does not satisfy SAC.
+- Sign the **bundled `sing-box.exe` as well** (`Moz_Avalonia/Resources/Binaries/win-x64/`). The app extracts it to `%LOCALAPPDATA%\MozVpn\bin` and runs it, and SAC evaluates it separately. `wintun.dll` is already signed by WireGuard LLC.
+- Sign `sing-box.exe` before the publish that embeds it, then sign the final single-file `.exe`. Use an RFC 3161 timestamp so signatures stay valid after the certificate expires:
+
+```powershell
+signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a Moz_Avalonia\Resources\Binaries\win-x64\sing-box.exe
+# ... dotnet publish ...
+signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a artifacts\Moz_Avalonia\v1.2\MozVPN-1.2-win-x64.exe
+signtool verify /pa /v artifacts\Moz_Avalonia\v1.2\MozVPN-1.2-win-x64.exe
+```
+
+SAC also blocks **building** on a developer machine: the Avalonia source generator (`Avalonia.Generators.dll`) is unsigned, so `InitializeComponent` is missing and the build fails with `CS0103`. Freshly built unsigned test assemblies are blocked as well. Windows development needs SAC off, or a VM or Windows Sandbox.
 
 ### Android ARM64 NativeAOT APK
 
@@ -313,3 +330,38 @@ XDG_CACHE_HOME="$mozvpn_smoke/cache" XDG_DATA_HOME="$mozvpn_smoke/data" \
 ls "$mozvpn_smoke/cache/MozVpn/native/"*/                              # libHarfBuzzSharp.so libSkiaSharp.so
 tar -tzf "$mozvpn_release/MozVPN-1.2-linux-x64.tar.gz"                   # only Moz_Avalonia
 ```
+
+## Windows TUN tests
+
+`Moz_Avalonia.WinTests` compiles the production TUN and split-tunnel sources (`SingBoxConfigBuilder`, `SplitTunnelSettings`, `WindowsVpnBackend`, `WindowsChildProcess`, `VoMProxyRunner`, `DesktopVpnServiceManager`) without Avalonia and uses no third-party test framework. Run it on Windows from the repository root:
+
+```powershell
+dotnet build Moz_Avalonia.WinTests -c Release
+# No admin and no network changes: config semantics, sing-box check, process lifecycle.
+dotnet Moz_Avalonia.WinTests\bin\Release\net11.0-windows\Moz_Avalonia.WinTests.dll unit
+# Admin (one UAC prompt): real Wintun adapter, full tunnel and split-tunnel routing.
+powershell -ExecutionPolicy Bypass -File Moz_Avalonia.WinTests\run-live.ps1   # [-Filter "a|b"] [-Raw]
+# Admin + internet: the real MozManager against a public Moz server (JP-Mirai, falling back to JP-Oracle).
+powershell -ExecutionPolicy Bypass -File Moz_Avalonia.WinTests\run-live.ps1 -Mode real -WatchdogSeconds 420
+```
+
+The live suite runs its own local SOCKS5 server in place of MozVPN's local port and dials out directly, so the machine keeps internet access during full-tunnel tests. `run-live.ps1` starts an elevated watchdog that kills the harness and sing-box after 240 seconds. sing-box also sits in a kill-on-close Job Object, so it never outlives the harness. The log goes to `%TEMP%\moz-wintests\live.log` (`-Log` to change it), and its last line reports any leftover `sing-box` process or `MozTun` adapter.
+
+| Suite | What it covers |
+| --- | --- |
+| `unit` (22 tests) | Generated sing-box config checked with a first-match route simulator: full tunnel (SOCKS and VLESS), app include/exclude, domain include/exclude, mixed modes, LAN bypass, case-insensitive process rules, server-hostname direct DNS, IPv6 decided before sniff, rule parsers, and `sing-box check` on every config. Process lifecycle: 25 stop/start cycles, no orphan after a crash, VoM runner start/stop. |
+| `live` (10 tests) | Real Wintun adapter: full tunnel with DNS and UDP-leak guards, app include/exclude, domain include/exclude with `curl` **and with headless Edge** (browser ClientHello, judged from sing-box's routing log because `--dump-dom` output cannot be captured on Windows), four restarts while connected, stop restores routing, app crash restores internet. |
+| `real` (4 tests) | Reliable (LiteNet) SOCKS + full TUN + app-include split, MZRoam port roaming for 40 s, VoM proxy and TUN with UDP. Egress is checked via `https://www.cloudflare.com/cdn-cgi/trace`. |
+
+The 25-cycle lifecycle test starts its child process the way Explorer starts MozVPN (`UseShellExecute`, no inherited console or standard handles). A child with redirected pipes hides the GUI-only bug where every tunnel start after the first stop failed with "The handle is invalid", so keep it that way.
+
+## Linux follow-ups (verify on the Linux machine)
+
+The Windows fixes from the Windows test pass changed shared code. The Linux behaviour below was **not** verified, because those tests ran only on Windows. Check each item on Linux and fix it there if needed:
+
+1. **IPv6 reject after sniff.** On Windows, the IPv6 leak-guard `reject` rules ran after the `sniff` action. By then gVisor had already completed the TCP handshake, so apps saw "connected, then reset" and never fell back to IPv4. Apps in app-*Include* mode failed outright on dual-stack sites. The fix (a pre-sniff IPv6-TCP block in `SingBoxConfigBuilder.WriteRoute`) is limited to `SingBoxPlatform.Windows`. Linux also uses the gVisor stack and probably has the same problem. To test: on an IPv6-capable network, put `curl` in app-Include mode and run `curl https://www.example.com/`. A TLS or connection reset with no IPv4 retry means the bug is present. Extending the pre-sniff block to Linux needs a check that it does not disturb the `dns-in` hijack or the `default_mark` 2022 rules.
+2. **Case-sensitive process matching.** Linux keeps exact `process_name` and `process_path` matching, which is correct for Linux filesystems. Confirm that `LinuxAppDiscoveryService` stores names exactly as the kernel reports them (`/proc/<pid>/exe`), including for AppImage, Flatpak and snap wrappers.
+3. **Server hostname direct DNS.** `SingBoxBuildOptions.ServerHostnames` (the Moz server host always resolves via `direct-dns`) is only passed by `WindowsVpnBackend`. Check whether a Linux reconnect while TUN is up can resolve the server hostname. MozVPN's own queries go through the redirected `dns-in`, where the process rule may not match. If not, pass `ServerHostnames` from `LinuxVpnBackend` too.
+4. **Helper lifetime after a crash.** Windows now kills sing-box through a Job Object when MozVPN dies. On Linux, `moz-tun-run.sh` tears down when stdin reaches EOF. Verify this after `kill -9` of MozVPN: the `moz-tun` link, the policy rules (pref 8900-8960) and the `MOZ_DNS` iptables chain should all be gone, and internet access should be restored.
+5. **Graceful stop.** Windows used to broadcast CTRL_C to its own process group, which killed MozVPN. Linux uses signals and should not be affected, but confirm that repeated tunnel restarts (applying split-tunnel settings while connected) leave no stray `sing-box` processes behind.
+6. **Tunnel toggle after a failure or helper exit.** `DesktopVpnServiceManager.TunnelStoppedUnexpectedly` (it resets the TUN toggles and shows the "VPN tunnel stopped unexpectedly" popup) is raised only by `WindowsVpnBackend.HelperExitedUnexpectedly`. `LinuxVpnBackend` has no such event yet. To test: with TUN on, `kill` the `sing-box` process. If the toggle still shows the tunnel as on, or no popup appears, add the event to `LinuxVpnBackend` and wire it up in the `DesktopVpnServiceManager` constructor. Also turn the tunnel off and on several times from a desktop-launched (not terminal) MozVPN, and apply split-tunnel settings while connected; every start must succeed.

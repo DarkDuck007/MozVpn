@@ -1,0 +1,16 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Moz_Avalonia.Models;
+
+namespace Moz_Avalonia.Services.Vpn;
+
+// DesktopVpnServiceManager references LinuxVpnBackend; the Windows harness never constructs it.
+public sealed class LinuxVpnBackend : IVpnBackend
+{
+    public bool IsRunning => false;
+    public Task StartAsync(string serverAddress, int socksPort, SplitTunnelSettings? splitTunnel = null, string? remotePeerIp = null,
+        VlessOutboundConfig? vlessOutbound = null, CancellationToken cancellationToken = default) => throw new PlatformNotSupportedException();
+    public Task StopAsync() => Task.CompletedTask;
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}

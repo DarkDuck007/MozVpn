@@ -71,7 +71,9 @@ namespace MozUtil
       {
          if (message == null)
             return;
-         Console.WriteLine(DateTime.Now.ToString("HH:mm:ss:fff")+" " + message);
+         // Logging must never throw into callers: a GUI process can have no console or a stale console handle
+         // ("The handle is invalid"), which previously aborted tunnel start-up.
+         try { Console.WriteLine(DateTime.Now.ToString("HH:mm:ss:fff")+" " + message); } catch (IOException) { } catch (ObjectDisposedException) { }
          //LogString += message + "\n";
          AppendLog(message);
          //LogPath.Write(Encoding.UTF8.GetBytes(message));
@@ -92,7 +94,7 @@ namespace MozUtil
       public static void Log(byte[] message)
       {
          string LogText = Encoding.UTF8.GetString(message);
-         Console.WriteLine(LogText);
+         try { Console.WriteLine(LogText); } catch (IOException) { } catch (ObjectDisposedException) { }
          //LogPath.Write(message);
          //LogString += LogText + "\n";
          AppendLog(LogText);
