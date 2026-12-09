@@ -57,7 +57,8 @@ public class LinuxVpnBackend : IVpnBackend
                 LinuxDnsListenPort: dnsPort,
                 LinuxDnsListenIpv6: dnsIpv6,
                 VlessOutbound: vlessOutbound,
-                ServerHostnames: SingBoxConfigBuilder.GetServerHostnames(serverAddress)));
+                ServerHostnames: SingBoxConfigBuilder.GetServerHostnames(serverAddress),
+                SingBoxProcessPath: singBoxPath));
 
             string configDir = Directory.Exists("/dev/shm") ? "/dev/shm" : BinaryExtractorService.GetRunDirectory();
             string configPath = Path.Combine(configDir, $"moz-singbox-{Guid.NewGuid():N}.json");

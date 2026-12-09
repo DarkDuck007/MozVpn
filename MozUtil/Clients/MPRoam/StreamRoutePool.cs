@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using MozUtil.NatUtils;
+using MozUtil.Types;
 
 namespace MozUtil.Clients.MPRoam
 {
@@ -366,6 +367,57 @@ namespace MozUtil.Clients.MPRoam
             {
                 RebuildReady();
             }
+        }
+
+        /// <summary>
+        /// Appends one row per stream connection: each slot's live connection, its replacement while it is being brought
+        /// up, a dial in progress, then connections still draining after a rotation.
+        /// </summary>
+        public void CollectStats(List<LinkStat> into)
+        {
+            long now = Stopwatch.GetTimestamp();
+            lock (_lock)
+            {
+                StreamRouteConnection[] ready = _ready;
+                double bestRtt = StreamRouteProbe.BestRtt(ready);
+                for (int i = 0; i < _slots.Length; i++)
+                {
+                    Slot slot = _slots[i];
+                    MPRoamEndpoint endpoint = _endpoints[slot.EndpointIndex];
+                    if (slot.Current is { } current)
+                    {
+                        string state = current.IsClosed ? "closed"
+                            : current.Probe.IsStalled(now, bestRtt) ? "stall"
+                            : Array.IndexOf(ready, current) < 0 ? "wait"
+                            : current.RttMs > 0 ? $"{current.RttMs:0}ms" : "up";
+                        into.Add(Row(current, endpoint, state, !current.IsClosed));
+                    }
+                    if (slot.Pending is { } pending)
+                        into.Add(Row(pending, endpoint, slot.PendingReady ? "swap" : "hello", true));
+                    else if (slot.Connecting)
+                        into.Add(new LinkStat("d" + i, ShortKind(endpoint) + " …", "dial", 0, 0, true));
+                    else if (slot.Current == null)
+                        into.Add(new LinkStat("d" + i, ShortKind(endpoint) + " …", "retry", 0, 0, false));
+                }
+                foreach (StreamRouteConnection draining in _draining)
+                {
+                    if (!draining.IsClosed)
+                        into.Add(Row(draining, null, "drain", false));
+                }
+            }
+
+            LinkStat Row(StreamRouteConnection c, MPRoamEndpoint? endpoint, string state, bool active) =>
+                new LinkStat("s" + c.Id, (endpoint != null ? ShortKind(endpoint) : ShortKind(c.Description)) + "#" + c.Id, state,
+                    Interlocked.Read(ref c.BytesSent), Interlocked.Read(ref c.BytesReceived), active);
+        }
+
+        private static string ShortKind(MPRoamEndpoint endpoint) =>
+            endpoint.Kind == MPRoamRouteKind.Tcp ? "tcp" : endpoint.Tls ? "wss" : "ws";
+
+        private static string ShortKind(string description)
+        {
+            int colon = description.IndexOf("://", StringComparison.Ordinal);
+            return colon > 0 ? description.Substring(0, colon) : "conn";
         }
 
         public string DescribeState()

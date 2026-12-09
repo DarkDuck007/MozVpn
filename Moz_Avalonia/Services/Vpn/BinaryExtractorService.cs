@@ -112,7 +112,7 @@ public static class BinaryExtractorService
                 return
             fi
             for fam in -4 -6; do
-                for p in $(ip "$fam" rule show 2>/dev/null | awk -F: '$1+0 >= 8900 && $1+0 <= 8960 { print $1+0 }' | sort -rn | uniq); do
+                for p in $(ip "$fam" rule show 2>/dev/null | awk -F: '$1+0 >= 8900 && $1+0 <= 8961 { print $1+0 }' | sort -rn | uniq); do
                     while ip "$fam" rule del pref "$p" 2>/dev/null; do :; done
                 done
             done
@@ -174,6 +174,10 @@ public static class BinaryExtractorService
                     esac
                 done
                 ip "$fam" rule add fwmark 2022 lookup main pref 8960 2>/dev/null || true
+                # 3. sing-box's own sockets must never fall through to its auto_route table (pref 9000+): with no route
+                #    in main (e.g. no native IPv6), a "direct" dial would enter moz-tun, come back to sing-box as a new
+                #    connection, be dialed direct again, and loop at 100% CPU. Fail it instead (apps fall back to IPv4).
+                ip "$fam" rule add fwmark 2022 unreachable pref 8961 2>/dev/null || true
             done
         }
 

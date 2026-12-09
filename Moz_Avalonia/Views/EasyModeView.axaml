@@ -2,9 +2,45 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:Moz_Avalonia.ViewModels"
              xmlns:controls="using:Moz_Avalonia.Controls"
+             xmlns:models="using:Moz_Avalonia.Models"
              x:Class="Moz_Avalonia.Views.EasyModeView"
              x:DataType="vm:MainViewModel">
+  <UserControl.Resources>
+    <!-- One row of the live link table: label, state, down/s, up/s, total. Tiny font, no padding: ~9 rows per box. -->
+    <DataTemplate x:Key="LinkRowTemplate" x:DataType="models:LinkStatRow">
+      <Grid ColumnDefinitions="*,38,26,26,28" Classes="linkRow" Opacity="{Binding RowOpacity}">
+        <TextBlock Grid.Column="0" Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+        <TextBlock Grid.Column="1" Text="{Binding State}" Classes="linkState" />
+        <TextBlock Grid.Column="2" Text="{Binding Down}" Classes="linkNum" Foreground="#4CC9F0" />
+        <TextBlock Grid.Column="3" Text="{Binding Up}" Classes="linkNum" Foreground="#F72585" />
+        <TextBlock Grid.Column="4" Text="{Binding Total}" Classes="linkNum" />
+      </Grid>
+    </DataTemplate>
+  </UserControl.Resources>
+
   <UserControl.Styles>
+    <!-- Live link table (tap the graph). Fixed columns keep both halves aligned; numbers are right-aligned. -->
+    <Style Selector="Grid.linkRow">
+      <Setter Property="Height" Value="11" />
+    </Style>
+    <Style Selector="Grid.linkRow > TextBlock">
+      <Setter Property="FontSize" Value="8.5" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="Margin" Value="0" />
+      <Setter Property="Padding" Value="0" />
+    </Style>
+    <Style Selector="Grid.linkRow > TextBlock.linkNum">
+      <Setter Property="TextAlignment" Value="Right" />
+    </Style>
+    <Style Selector="Grid.linkRow > TextBlock.linkState">
+      <Setter Property="Foreground" Value="#9FB3C6" />
+      <Setter Property="Margin" Value="2,0,0,0" />
+    </Style>
+    <Style Selector="Grid.linkHeader > TextBlock">
+      <Setter Property="Foreground" Value="#8FA4B7" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
     <!-- Gentle "breathing" while a connection race is running. -->
     <Style Selector="Image.breathing">
       <Style.Animations>
@@ -50,14 +86,18 @@
     <!-- Window-width responsive layout: Vertical when narrow, Horizontal when wide -->
     <Style Selector="StackPanel.easyLayout">
       <Setter Property="Orientation" Value="Vertical" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="Margin" Value="10,14" />
     </Style>
     <Style Selector="StackPanel.easyLayout.wide">
       <Setter Property="Orientation" Value="Horizontal" />
+      <Setter Property="HorizontalAlignment" Value="Center" />
+      <Setter Property="Margin" Value="16,14" />
     </Style>
 
     <!-- Narrow mode: connected card expands vertically underneath & shifts UI smoothly upward -->
     <Style Selector="Border.easyStatsHost">
-      <Setter Property="MaxWidth" Value="400" />
+      <Setter Property="MaxWidth" Value="480" />
       <Setter Property="MaxHeight" Value="0" />
       <Setter Property="Opacity" Value="0" />
       <Setter Property="Margin" Value="0" />
@@ -72,7 +112,7 @@
       </Setter>
     </Style>
     <Style Selector="Border.easyStatsHost.connected">
-      <Setter Property="MaxWidth" Value="400" />
+      <Setter Property="MaxWidth" Value="480" />
       <Setter Property="MaxHeight" Value="520" />
       <Setter Property="Opacity" Value="1" />
       <Setter Property="Margin" Value="0,12,0,0" />
@@ -103,22 +143,22 @@
     </Style>
     <Style Selector="StackPanel.easyConnectColumn">
       <Setter Property="MinWidth" Value="240" />
-      <Setter Property="MaxWidth" Value="360" />
+      <Setter Property="MaxWidth" Value="480" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
     </Style>
     <Style Selector="StackPanel.easyLayout.wide > StackPanel.easyConnectColumn">
       <Setter Property="Width" Value="300" />
+      <Setter Property="HorizontalAlignment" Value="Center" />
     </Style>
   </UserControl.Styles>
 
   <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
     <StackPanel x:Name="EasyLayoutPanel"
                 Classes="easyLayout"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Center"
-                Margin="16,14">
+                VerticalAlignment="Center">
 
       <!-- Connect Column (centered when disconnected; slides left on wide / up on narrow when connected) -->
-      <StackPanel Classes="easyConnectColumn" Spacing="10" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <StackPanel Classes="easyConnectColumn" Spacing="10" VerticalAlignment="Center">
         <StackPanel Spacing="3" HorizontalAlignment="Center">
           <TextBlock Text="{Binding Easy.StatusTitle}" FontSize="20" FontWeight="Bold" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
           <TextBlock Text="{Binding Easy.StatusDetail}" Classes="muted" FontSize="12" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MinHeight="18" />
@@ -240,7 +280,41 @@
             </Grid>
 
             <!-- Mini Bandwidth Graph with 1-decimal Y-axis numbering -->
-            <controls:BandwidthGraph Height="110" Connection="{Binding Easy.ActiveConnection}" />
+            <!-- Tap/click to switch to the live per-link table: UDP on the left; LiteNet channels (Reliable/MZRoam) or
+                 TCP stream connections (MPRoam) on the right. -->
+            <Border Height="118" Background="Transparent" Cursor="Hand" Tapped="OnLinkAreaTapped"
+                    ToolTip.Tip="Tap to switch between the graph and the per-connection table">
+              <Panel>
+                <controls:BandwidthGraph Connection="{Binding Easy.ActiveConnection}" IsVisible="{Binding !Easy.ShowLinkStats}" />
+                <Grid ColumnDefinitions="*,7,*" IsVisible="{Binding Easy.ShowLinkStats}">
+              <DockPanel Grid.Column="0">
+                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,38,26,26,28" Classes="linkRow linkHeader">
+                  <TextBlock Grid.Column="0" Text="{Binding Easy.ActiveConnection.LeftLinksTitle, FallbackValue=UDP}" />
+                  <TextBlock Grid.Column="1" Text="state" Classes="linkState" />
+                  <TextBlock Grid.Column="2" Text="↓/s" Classes="linkNum" />
+                  <TextBlock Grid.Column="3" Text="↑/s" Classes="linkNum" />
+                  <TextBlock Grid.Column="4" Text="total" Classes="linkNum" />
+                </Grid>
+                <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                  <ItemsControl ItemsSource="{Binding Easy.ActiveConnection.LeftLinks}" ItemTemplate="{StaticResource LinkRowTemplate}" Margin="0,0,3,0" />
+                </ScrollViewer>
+              </DockPanel>
+              <Border Grid.Column="1" Width="1" Background="#223548" HorizontalAlignment="Center" />
+              <DockPanel Grid.Column="2">
+                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,38,26,26,28" Classes="linkRow linkHeader">
+                  <TextBlock Grid.Column="0" Text="{Binding Easy.ActiveConnection.RightLinksTitle, FallbackValue=Channels}" />
+                  <TextBlock Grid.Column="1" Text="state" Classes="linkState" />
+                  <TextBlock Grid.Column="2" Text="↓/s" Classes="linkNum" />
+                  <TextBlock Grid.Column="3" Text="↑/s" Classes="linkNum" />
+                  <TextBlock Grid.Column="4" Text="total" Classes="linkNum" />
+                </Grid>
+                <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                  <ItemsControl ItemsSource="{Binding Easy.ActiveConnection.RightLinks}" ItemTemplate="{StaticResource LinkRowTemplate}" Margin="0,0,3,0" />
+                </ScrollViewer>
+              </DockPanel>
+                </Grid>
+              </Panel>
+            </Border>
 
             <!-- Total counters -->
             <Grid ColumnDefinitions="*,*" ColumnSpacing="12">

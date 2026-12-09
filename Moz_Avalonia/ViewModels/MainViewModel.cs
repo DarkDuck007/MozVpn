@@ -81,7 +81,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public ObservableCollection<string> ServerOptions { get; } = [];
     public ObservableCollection<string> StunOptions { get; } = [];
     public ObservableCollection<string> HttpProxyOptions { get; } = [];
-    public ObservableCollection<string> TransportOptions { get; } = ["Reliable", "VoM", "MZRoam", "MPRoam", "Unreliable", "TCP", "BALETUN"];
+    public ObservableCollection<string> TransportOptions { get; } = ["Reliable", "VoM", "MZRoam", "MPRoam", TransportNames.VoMOverMZRoam, TransportNames.VoMOverMPRoam, "Unreliable", "TCP", "BALETUN"];
     public ObservableCollection<int> ChannelOptions { get; } = [];
     public ObservableCollection<ConnectionViewModel> Connections { get; } = [];
     public ObservableCollection<StunProbeResult> StunResults { get; } = [];
@@ -142,10 +142,10 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty] private int _stunTestTimeoutMs = 1800;
     [ObservableProperty] private string _stunTestSummary = "Ready to test all configured STUN servers.";
 
-    /// <summary>MZRoam or MPRoam (MZRoam plus stream routes): both use the roam seed/port/interval fields.</summary>
-    public bool IsMZRoamSelected => SelectedTransport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase) || IsMPRoamSelected;
-    public bool IsMPRoamSelected => SelectedTransport.Equals("MPRoam", StringComparison.OrdinalIgnoreCase);
-    public bool IsVoMSelected => SelectedTransport.Equals("VoM", StringComparison.OrdinalIgnoreCase);
+    /// <summary>MZRoam or MPRoam (MZRoam plus stream routes), with or without VoM: all use the roam seed/port/interval fields.</summary>
+    public bool IsMZRoamSelected => TransportNames.IsRoam(SelectedTransport);
+    public bool IsMPRoamSelected => TransportNames.IsMPRoam(SelectedTransport);
+    public bool IsVoMSelected => TransportNames.IsVoM(SelectedTransport);
     public string RoamSeedPlaceholder => FindBuiltInServer(ServerAddress)?.HasRoamSeed == true
         ? "Using predefined server seed (optional override)"
         : "Shared server seed";

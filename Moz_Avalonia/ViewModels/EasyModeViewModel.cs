@@ -129,6 +129,23 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
     public bool IsSystemProxyActive => ActiveConnection?.IsSystemProxy == true;
     public string SystemProxyButtonText => IsSystemProxyActive ? "Stop Windows proxy" : "Use as Windows proxy";
     [ObservableProperty] private string _activeServerName = string.Empty;
+
+    /// <summary>The connected card shows the per-link table instead of the bandwidth graph (tap either to switch).</summary>
+    [ObservableProperty] private bool _showLinkStats;
+
+    [RelayCommand]
+    private void ToggleLinkStats() => ShowLinkStats = !ShowLinkStats;
+
+    partial void OnShowLinkStatsChanged(bool value)
+    {
+        if (ActiveConnection is { } connection) connection.LinkStatsRequested = value;
+    }
+
+    partial void OnActiveConnectionChanged(ConnectionViewModel? oldValue, ConnectionViewModel? newValue)
+    {
+        if (oldValue is not null) oldValue.LinkStatsRequested = false;
+        if (newValue is not null) newValue.LinkStatsRequested = ShowLinkStats;
+    }
     [ObservableProperty] private EasyServerOption _selectedOption;
     [ObservableProperty] private bool _useTun = true;
     [ObservableProperty] private bool _isKillSwitchHoldingTun;

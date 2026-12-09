@@ -69,8 +69,9 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     public string ServerAddress => Profile.ServerAddress;
     public string? ConnectedRemoteIp => _manager?.ConnectedRemoteIp?.ToString();
     public string Transport => Profile.Transport;
-    public bool IsVoM => Profile.Transport.Equals("VoM", StringComparison.OrdinalIgnoreCase);
-    public bool IsMPRoam => Profile.Transport.Equals("MPRoam", StringComparison.OrdinalIgnoreCase);
+    public bool IsVoM => TransportNames.IsVoM(Profile.Transport);
+    public bool IsMPRoam => TransportNames.IsMPRoam(Profile.Transport);
+    public bool IsRoam => TransportNames.IsRoam(Profile.Transport);
 
     /// <summary>
     /// MPRoam = MZRoam plus TCP/WebSocket stream routes, described to MozManager as a server line
@@ -133,6 +134,72 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     public ObservableCollection<StatItem> ServerStats { get; } = [];
 
     [ObservableProperty] private string _name;
+
+    // Live link table (easy mode: tap the graph). Rows are updated in place so the list keeps its scroll position.
+    public ObservableCollection<LinkStatRow> LeftLinks { get; } = new();
+    public ObservableCollection<LinkStatRow> RightLinks { get; } = new();
+    [ObservableProperty] private string _leftLinksTitle = "UDP";
+    [ObservableProperty] private string _rightLinksTitle = "Channels";
+    private readonly LinkStatsSnapshot _linkSnapshot = new();
+    private readonly System.Diagnostics.Stopwatch _linkStatsClock = new();
+    private int _linkStatsRequested;
+
+    /// <summary>Set while the link table is on screen; the table is only collected then.</summary>
+    public bool LinkStatsRequested
+    {
+        get => Volatile.Read(ref _linkStatsRequested) != 0;
+        set
+        {
+            if (Interlocked.Exchange(ref _linkStatsRequested, value ? 1 : 0) == (value ? 1 : 0)) return;
+            if (value) Dispatcher.UIThread.Post(RefreshLinkStats);
+        }
+    }
+
+    /// <summary>UI thread: collects one snapshot and updates the rows (rates use the time since the previous refresh).</summary>
+    private void RefreshLinkStats()
+    {
+        var manager = _manager;
+        if (manager is null || !IsConnected)
+        {
+            LeftLinks.Clear();
+            RightLinks.Clear();
+            return;
+        }
+        double seconds = _linkStatsClock.IsRunning ? _linkStatsClock.Elapsed.TotalSeconds : 0;
+        _linkStatsClock.Restart();
+        try { manager.CollectLinkStats(_linkSnapshot); }
+        catch { return; }
+        LeftLinksTitle = _linkSnapshot.LeftTitle;
+        RightLinksTitle = _linkSnapshot.RightTitle;
+        SyncLinkRows(LeftLinks, _linkSnapshot.Left, seconds);
+        SyncLinkRows(RightLinks, _linkSnapshot.Right, seconds);
+    }
+
+    private static void SyncLinkRows(ObservableCollection<LinkStatRow> rows, List<LinkStat> stats, double seconds)
+    {
+        for (int i = 0; i < stats.Count; i++)
+        {
+            LinkStat stat = stats[i];
+            int existing = -1;
+            for (int j = i; j < rows.Count; j++)
+            {
+                if (rows[j].Key == stat.Key) { existing = j; break; }
+            }
+            LinkStatRow row;
+            if (existing < 0)
+            {
+                row = new LinkStatRow(stat.Key);
+                rows.Insert(i, row);
+            }
+            else
+            {
+                row = rows[existing];
+                if (existing != i) rows.Move(existing, i);
+            }
+            row.Update(stat, seconds);
+        }
+        while (rows.Count > stats.Count) rows.RemoveAt(rows.Count - 1);
+    }
     [ObservableProperty] private string _udpStatus = "Disconnected";
     [ObservableProperty] private string _httpStatus = "Disconnected";
     [ObservableProperty] private IBrush _statusBrush = Brushes.IndianRed;
@@ -181,13 +248,11 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         DisconnectCommand.NotifyCanExecuteChanged();
         try
         {
-            var mode = Profile.Transport switch
+            var mode = IsRoam ? TransportMode.MZRoam : Profile.Transport switch
             {
                 "Unreliable" => TransportMode.Normal,
                 "TCP" => TransportMode.TCP,
                 "BALETUN" => TransportMode.BaleTun,
-                "MZRoam" => TransportMode.MZRoam,
-                "MPRoam" => TransportMode.MZRoam,
                 _ => TransportMode.LiteNet
             };
             var isRoam = mode == TransportMode.MZRoam;
@@ -297,6 +362,8 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
             ActiveConnections = 0;
             Channels = 0;
             ServerStatsStatus = "Not receiving";
+            _linkStatsClock.Reset();
+            Dispatcher.UIThread.Post(() => { LeftLinks.Clear(); RightLinks.Clear(); });
             if (_onDisconnected is not null)
             {
                 try { await _onDisconnected(this); }
@@ -386,7 +453,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                         _ = EnsureVoMProxyStartedAsync();
                     }
                     Notify($"{Name} connected", "The UDP tunnel is ready.");
-                    if (_manager is not null && !Profile.Transport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase) && !IsMPRoam)
+                    if (_manager is not null && !IsRoam)
                     {
                         var stunSrv = _manager.StunServerAddress;
                         var natT = _manager.NatType;
@@ -564,6 +631,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                     Uptime = (_connectedAt is null ? TimeSpan.Zero : DateTimeOffset.UtcNow - _connectedAt.Value).ToString(@"dd\.hh\:mm\:ss");
                     ActiveConnections = Safe(() => _manager.TotalConnections);
                     Channels = Safe(() => _manager.TotalChannels);
+                    if (LinkStatsRequested) RefreshLinkStats();
                     AddSample((List<double>)InboundHistory, deltaIn);
                     AddSample((List<double>)OutboundHistory, deltaOut);
                     GraphVersion++;

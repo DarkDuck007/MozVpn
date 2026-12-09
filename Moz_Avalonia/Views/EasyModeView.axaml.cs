@@ -1,5 +1,9 @@
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.VisualTree;
 using Moz_Avalonia.ViewModels;
 
 namespace Moz_Avalonia.Views;
@@ -22,6 +26,13 @@ public partial class EasyModeView : UserControl
     {
         if (width <= 0) return;
         EasyLayoutPanel.Classes.Set("wide", width >= 780);
+    }
+
+    /// <summary>Tap/click the graph to show the per-link table, and the table to go back (scroll bar clicks excluded).</summary>
+    private void OnLinkAreaTapped(object? sender, TappedEventArgs e)
+    {
+        if (e.Source is Visual source && source.FindAncestorOfType<ScrollBar>(includeSelf: true) is not null) return;
+        if (DataContext is MainViewModel viewModel) viewModel.Easy.ToggleLinkStatsCommand.Execute(null);
     }
 
     private void OnOpenBrowserClick(object? sender, RoutedEventArgs e)

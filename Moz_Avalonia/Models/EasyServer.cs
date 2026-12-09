@@ -40,6 +40,8 @@ public sealed class EasyServer
         "Reliable" => "UDP",
         "MZRoam" => "Roam",
         "MPRoam" => "MPRoam",
+        TransportNames.VoMOverMZRoam => "VoM Roam",
+        TransportNames.VoMOverMPRoam => "VoM MPRoam",
         _ => Protocol
     };
 
@@ -57,7 +59,7 @@ public sealed class EasyServer
         RoamIntervalSeconds = Math.Clamp(RoamIntervalSeconds, 1, 3600),
         VlessUuid = VlessUuid ?? string.Empty,
         VlessPath = VlessPath ?? string.Empty,
-        StreamWsPath = WsPath ?? (Protocol == "MPRoam" ? "/mproam" : string.Empty),
+        StreamWsPath = WsPath ?? (TransportNames.IsMPRoam(Protocol) ? "/mproam" : string.Empty),
         StreamTcpPort = Math.Clamp(TcpPort, 0, 65535),
         HttpProxy = HttpProxy ?? string.Empty,
         UseHttpProxy = !string.IsNullOrWhiteSpace(HttpProxy),
@@ -82,7 +84,7 @@ internal partial class EasyServerJsonContext : JsonSerializerContext
 public static class EasyServerCatalog
 {
 
-    private static readonly string[] KnownProtocols = ["Reliable", "VoM", "MZRoam", "MPRoam", "TCP", "Unreliable", "BALETUN"];
+    private static readonly string[] KnownProtocols = ["Reliable", "VoM", "MZRoam", "MPRoam", TransportNames.VoMOverMZRoam, TransportNames.VoMOverMPRoam, "TCP", "Unreliable", "BALETUN"];
 
     public static IReadOnlyList<EasyServer> Load()
     {

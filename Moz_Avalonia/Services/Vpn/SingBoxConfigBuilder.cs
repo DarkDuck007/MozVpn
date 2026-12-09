@@ -30,7 +30,8 @@ public sealed record SingBoxBuildOptions(
     VlessOutboundConfig? VlessOutbound = null,
     int ProxySocksInboundPort = 0,
     int ProxyHttpInboundPort = 0,
-    IReadOnlyList<string>? ServerHostnames = null);
+    IReadOnlyList<string>? ServerHostnames = null,
+    string? SingBoxProcessPath = null);
 
 /// <summary>
 /// Generates sing-box 1.12+ JSON configurations using Utf8JsonWriter (zero reflection, NativeAOT/R8 trim-safe).
@@ -562,6 +563,18 @@ public static class SingBoxConfigBuilder
         w.WriteString("default_domain_resolver", "direct-dns");
 
         w.WriteStartArray("rules");
+
+        // 0a. Linux anti-loop guard: sing-box's own outbound sockets carry default_mark and are routed around moz-tun by
+        //     moz-tun-run.sh. If one still reaches tun-in (a routing gap), dialing it "direct" again re-enters the TUN
+        //     and loops forever, so refuse it outright (before sniff, so TCP gets a clean refusal at SYN time).
+        if (options.Platform == SingBoxPlatform.Linux && !string.IsNullOrWhiteSpace(options.SingBoxProcessPath))
+        {
+            w.WriteStartObject();
+            WriteStringArray(w, "inbound", ["tun-in"]);
+            WriteStringArray(w, "process_path", [options.SingBoxProcessPath.Trim()]);
+            w.WriteString("action", "reject");
+            w.WriteEndObject();
+        }
 
         // 0. Windows: decide IPv6 TCP before sniffing. A reject placed after "sniff" only fires once the gVisor stack has
         //    already completed the TCP handshake, so the app sees "connected, then reset" and never falls back to IPv4

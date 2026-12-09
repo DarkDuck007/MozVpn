@@ -480,6 +480,7 @@ namespace MozUtil.Clients
             try
             {
                 _remoteSocket?.SendTo(open.ToArray(), SocketFlags.None, new IPEndPoint(_serverIp!, port));
+                CountControlTx(port, open.Length, nowTicks);
             }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
             {
@@ -631,6 +632,12 @@ namespace MozUtil.Clients
 #else
                     remote.SendTo(buffer, 0, headerLength + received, SocketFlags.None, _currentTarget!);
 #endif
+                    int sentPort = Volatile.Read(ref _currentPort);
+                    PortCounter? tx = _txCounter;
+                    if (tx == null || tx.Port != sentPort)
+                        _txCounter = tx = GetPortCounter(sentPort);
+                    Interlocked.Add(ref tx.Tx, headerLength + received);
+                    Volatile.Write(ref tx.LastTxTicks, now);
                 }
                 catch (ObjectDisposedException)
                 {
@@ -683,6 +690,12 @@ namespace MozUtil.Clients
                 if (_udpBlackhole.IsActive)
                     continue;
 
+                PortCounter? rx = _rxCounter;
+                if (rx == null || rx.Port != sourcePort)
+                    _rxCounter = rx = GetPortCounter(sourcePort);
+                Interlocked.Add(ref rx.Rx, received);
+                Volatile.Write(ref rx.LastRxTicks, DateTime.UtcNow.Ticks);
+
                 ReadOnlySpan<byte> packet = buffer.AsSpan(0, received);
                 if (MZRoamProtocol.TryReadDataHeader(packet, _typeMask, _sessionMask, out uint sessionId))
                 {
@@ -733,6 +746,7 @@ namespace MozUtil.Clients
                     try
                     {
                         remote.SendTo(confirm, SocketFlags.None, new IPEndPoint(_serverIp!, sourcePort));
+                        CountControlTx(sourcePort, confirm.Length, DateTime.UtcNow.Ticks);
                     }
                     catch (ObjectDisposedException)
                     {
@@ -751,6 +765,125 @@ namespace MozUtil.Clients
             if (Volatile.Read(ref _udpAnsweredSinceTicks) == 0)
                 Volatile.Write(ref _udpAnsweredSinceTicks, DateTime.UtcNow.Ticks);
         }
+
+        // Per-server-port traffic for the live link table. The upstream and downstream threads each cache the counter of
+        // the port they last used, so the data path pays one compare + Interlocked.Add per packet; lookups (and the lock)
+        // happen only when the port changes, or for control packets.
+        private sealed class PortCounter
+        {
+            public PortCounter(int port, long nowTicks)
+            {
+                Port = port;
+                FirstTicks = nowTicks;
+            }
+
+            public readonly int Port;
+            public readonly long FirstTicks;
+            public long Tx;
+            public long Rx;
+            public long LastTxTicks;
+            public long LastRxTicks;
+        }
+
+        private readonly Dictionary<int, PortCounter> _portCounters = new();
+        private PortCounter? _txCounter; // upstream thread only
+        private PortCounter? _rxCounter; // downstream thread only
+        private static readonly long PortStatRetainTicks = TimeSpan.FromSeconds(90).Ticks;
+        private static readonly long PortStatActiveTicks = TimeSpan.FromSeconds(3).Ticks;
+
+        private PortCounter GetPortCounter(int port)
+        {
+            lock (_portCounters)
+            {
+                if (!_portCounters.TryGetValue(port, out PortCounter? counter))
+                {
+                    counter = new PortCounter(port, DateTime.UtcNow.Ticks);
+                    _portCounters[port] = counter;
+                }
+                return counter;
+            }
+        }
+
+        private void CountControlTx(int port, int bytes, long nowTicks)
+        {
+            if (port == 0)
+                return;
+            PortCounter counter = GetPortCounter(port);
+            Interlocked.Add(ref counter.Tx, bytes);
+            Volatile.Write(ref counter.LastTxTicks, nowTicks);
+        }
+
+        /// <summary>
+        /// Appends one row per server UDP port seen recently: the data port first, then the one being opened, then older
+        /// ports by recency. Ports unused for 90 s are forgotten.
+        /// </summary>
+        public void CollectPortStats(List<LinkStat> into)
+        {
+            long now = DateTime.UtcNow.Ticks;
+            int current = Volatile.Read(ref _currentPort);
+            int pending = Volatile.Read(ref _pendingPort);
+            int probed = Volatile.Read(ref _probedPort);
+            bool onStreams = _pool != null && RouteClass == MPRoamRouteClass.Stream;
+            bool unanswered = Volatile.Read(ref _firstUnansweredSendTicks) is long first && first != 0 &&
+                              now - first > TimeSpan.TicksPerSecond;
+            var rows = new List<(int Order, long Recent, LinkStat Stat)>();
+            // The data port and the one being opened are always listed, even before their first packet.
+            if (current != 0)
+                GetPortCounter(current);
+            if (pending != 0)
+                GetPortCounter(pending);
+            lock (_portCounters)
+            {
+                List<int>? stale = null;
+                foreach (PortCounter c in _portCounters.Values)
+                {
+                    long last = Math.Max(Math.Max(Volatile.Read(ref c.LastTxTicks), Volatile.Read(ref c.LastRxTicks)), c.FirstTicks);
+                    if (c.Port != current && c.Port != pending && now - last > PortStatRetainTicks)
+                    {
+                        (stale ??= new List<int>()).Add(c.Port);
+                        continue;
+                    }
+
+                    int order;
+                    string state;
+                    bool active = true;
+                    if (_udpBlackhole.IsActive)
+                    {
+                        order = c.Port == current ? 0 : 2;
+                        state = "blocked";
+                        active = c.Port == current;
+                    }
+                    else if (c.Port == current)
+                    {
+                        order = 0;
+                        state = onStreams ? (unanswered ? "dead" : "standby") : unanswered ? "no ans" : "data";
+                    }
+                    else if (c.Port == pending)
+                    {
+                        order = 1;
+                        state = probed == pending ? "ready" : "opening";
+                    }
+                    else
+                    {
+                        order = 2;
+                        bool recent = now - Volatile.Read(ref c.LastRxTicks) < PortStatActiveTicks;
+                        state = recent ? "drain" : "idle";
+                        active = recent;
+                    }
+                    rows.Add((order, last, new LinkStat("u" + c.Port, ":" + c.Port, state,
+                        Interlocked.Read(ref c.Tx), Interlocked.Read(ref c.Rx), active)));
+                }
+                if (stale != null)
+                    foreach (int port in stale)
+                        _portCounters.Remove(port);
+            }
+            rows.Sort((a, b) => a.Order != b.Order ? a.Order.CompareTo(b.Order) : b.Recent.CompareTo(a.Recent));
+            foreach (var row in rows)
+                into.Add(row.Stat);
+        }
+
+        /// <summary>MPRoam only: one row per stream connection (empty for plain MZRoam).</summary>
+        public void CollectStreamStats(List<LinkStat> into) => _pool?.CollectStats(into);
 
         /// <summary>Test knob: drops all UDP (both ways), to simulate a network that blocks or loses UDP.</summary>
         private readonly struct UdpBlackhole

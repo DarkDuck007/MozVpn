@@ -51,6 +51,62 @@ namespace MozUtil.Clients
         internal NetManager LiteNetManager;
         private volatile bool _reorderTolerantPath;
 
+        // Payload bytes per LiteNet channel (both directions), for the live link table.
+        private readonly long[] _channelTx = new long[256];
+        private readonly long[] _channelRx = new long[256];
+
+        /// <summary>Left column for direct (non-roaming) LiteNet: the server peer itself.</summary>
+        public void CollectPeerStats(List<LinkStat> into)
+        {
+            NetManager? manager = LiteNetManager;
+            if (manager == null)
+                return;
+            var peers = new List<NetPeer>(2);
+            manager.GetPeersNonAlloc(peers, ConnectionState.Any);
+            foreach (NetPeer peer in peers)
+            {
+                ConnectionState state = peer.ConnectionState;
+                string text = state switch
+                {
+                    ConnectionState.Connected => peer.RoundTripTime > 0 ? peer.RoundTripTime + "ms" : "<1ms",
+                    ConnectionState.Outgoing => "connect",
+                    ConnectionState.ShutdownRequested => "closing",
+                    ConnectionState.EndPointChange => "moving",
+                    _ => "down"
+                };
+                into.Add(new LinkStat("p" + peer.Id, ":" + peer.EndPoint.Port, text,
+                    peer.Statistics.BytesSent, peer.Statistics.BytesReceived, state == ConnectionState.Connected));
+            }
+        }
+
+        /// <summary>Right column for Reliable/MZRoam: one row per LiteNet channel (open streams, send queue, payload bytes).</summary>
+        public void CollectChannelStats(List<LinkStat> into)
+        {
+            NetManager? manager = LiteNetManager;
+            NetPeer? peer = null;
+            if (manager != null)
+            {
+                var peers = new List<NetPeer>(1);
+                manager.GetPeersNonAlloc(peers, ConnectionState.Connected);
+                if (peers.Count > 0)
+                    peer = peers[0];
+            }
+            var streams = new short[ChannelsCount];
+            lock (ChannelConnectionCount)
+            {
+                foreach (var pair in ChannelConnectionCount)
+                    if (pair.Key < streams.Length)
+                        streams[pair.Key] = pair.Value;
+            }
+            for (int ch = 0; ch < ChannelsCount; ch++)
+            {
+                int queued = peer?.GetPacketsCountInReliableQueue((byte)ch, true) ?? 0;
+                string state = queued > 0 ? $"{streams[ch]}c q{queued}" : $"{streams[ch]}c";
+                into.Add(new LinkStat("c" + ch, "ch" + ch, state, Interlocked.Read(ref _channelTx[ch]),
+                    Interlocked.Read(ref _channelRx[ch]), streams[ch] > 0 || queued > 0));
+            }
+        }
+
         /// <summary>MPRoam: the server peer is reached over striped stream routes (see NetPeer.ReorderTolerantPath).</summary>
         public void SetReorderTolerantPath(bool tolerant)
         {
@@ -328,6 +384,7 @@ namespace MozUtil.Clients
            DeliveryMethod deliveryMethod)
         {
             byte[] RecData = reader.RawData[reader.UserDataOffset..(reader.UserDataSize + reader.UserDataOffset)];
+            Interlocked.Add(ref _channelRx[channelNumber], RecData.Length);
             if (RecData.Length < 2)
             {
                 Logger.Log($"Discarded malformed LiteNet packet ({RecData.Length} byte(s)).");
@@ -1156,6 +1213,7 @@ namespace MozUtil.Clients
                     {
                         LiteNetManager.GetPeerById(e.PeerID).Send(rawData, e.StartIndex, e.Length,
                             e.ChannelID, DeliveryMethod.ReliableUnordered);
+                        Interlocked.Add(ref _channelTx[e.ChannelID], e.Length);
                         return;
                     }
 
@@ -1164,6 +1222,7 @@ namespace MozUtil.Clients
                     //Logger.Log($"Client is sending ({e.Length - 2}) {e.Length} bytes to server Con ID {((MozLiteNetReliableConnection)sender).ConnectionID} channel {e.ChannelID}");
                     LiteNetManager.GetPeerById(e.PeerID).Send(rawData, e.StartIndex, e.Length, e.ChannelID,
                        DeliveryMethod.ReliableOrdered);
+                    Interlocked.Add(ref _channelTx[e.ChannelID], e.Length);
                     //ResetEvent.Set();
                 }
                 catch (Exception ex)

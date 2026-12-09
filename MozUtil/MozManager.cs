@@ -178,6 +178,32 @@ namespace MozUtil
         }
 
 
+        /// <summary>
+        /// Fills the live link table. Left: the UDP side (the server peer for Reliable, every recent server port for
+        /// MZRoam/MPRoam). Right: stream connections for MPRoam, LiteNet channels otherwise.
+        /// </summary>
+        public void CollectLinkStats(LinkStatsSnapshot snapshot)
+        {
+            snapshot.Clear();
+            MZRoamClientRelay? relay = _roamRelay;
+            LiteNetMozClient? client = MClient;
+            if (relay != null)
+            {
+                relay.CollectPortStats(snapshot.Left);
+                if (relay.HasStreamRoutes)
+                {
+                    snapshot.RightTitle = "TCP";
+                    relay.CollectStreamStats(snapshot.Right);
+                    return;
+                }
+            }
+            else
+            {
+                client?.CollectPeerStats(snapshot.Left);
+            }
+            client?.CollectChannelStats(snapshot.Right);
+        }
+
         public int TotalConnections => MClient.ConnectiounsCount;
         public byte TotalChannels => MClient.ChannelsCount;
         private bool _ForceSymmetric { get; }
