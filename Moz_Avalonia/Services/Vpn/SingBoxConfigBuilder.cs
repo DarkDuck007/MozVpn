@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using Moz_Avalonia.Models;
@@ -759,6 +760,23 @@ public static class SingBoxConfigBuilder
         WriteStringArray(w, field, values);
         w.WriteString("outbound", outbound);
         w.WriteEndObject();
+    }
+
+    /// <summary>
+    /// Hostnames Moz must resolve while the tunnel is up (reconnects, MZRoam). The OS resolver (Windows Dnscache, Linux systemd-resolved)
+    /// sends the query rather than MozVPN, so the process-based self rule cannot catch them.
+    /// </summary>
+    internal static List<string> GetServerHostnames(string serverAddress)
+    {
+        var hosts = new List<string>();
+        try
+        {
+            string host = MozUtil.NatUtils.MZRoamProtocol.ExtractHost(serverAddress);
+            if (!string.IsNullOrWhiteSpace(host) && !IPAddress.TryParse(host, out _))
+                hosts.Add(host.TrimEnd('.'));
+        }
+        catch { }
+        return hosts;
     }
 
     /// <summary>Case-insensitive, anchored RE2 patterns: full paths match exactly, bare names match the last path segment.</summary>

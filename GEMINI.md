@@ -61,4 +61,4 @@ The specific configuration for the signaling server URL and STUN server addresse
 
 ## Open Linux follow-ups
 
-Fixes made during the Windows pass have not been verified on Linux. That covers IPv6 reject-after-sniff, process-name case handling, direct DNS for the server hostname, helper cleanup after a crash, restart leftovers, and resetting the tunnel toggle when the helper exits on its own. Details and test steps are in `BUILD_INSTRUCTIONS.md` → "Linux follow-ups (verify on the Linux machine)". Work through them on the Linux machine.
+Fixes made during the Windows pass have not been verified on Linux. That covers IPv6 reject-after-sniff, process-name case handling, direct DNS for the server hostname, helper cleanup after a crash, restart leftovers, and resetting the tunnel toggle when the helper exits on its own. Details and test steps are in `BUILD_INSTRUCTIONS.md` → "Linux follow-ups (verify on the Linux machine)". Work through them on the Linux machine. Status (2026-12-08): items 2, 3 and 6 fixed in code on Linux; items 1, 4 and 5 still need a live TUN test.

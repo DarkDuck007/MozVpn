@@ -124,6 +124,7 @@ public sealed class SplitTunnelSettings
                 DisplayName = a.DisplayName,
                 Identifier = a.Identifier,
                 ExecutablePath = a.ExecutablePath,
+                FlatpakAppId = a.FlatpakAppId,
                 Enabled = a.Enabled
             }).ToList(),
             Dictionaries = Dictionaries.Select(d => new SplitRuleDictionary
@@ -169,6 +170,7 @@ public sealed class SplitAppRule
     public string DisplayName { get; set; } = string.Empty;
     public string Identifier { get; set; } = string.Empty; // Android packageName or desktop process name
     public string? ExecutablePath { get; set; } // Optional full path for desktop
+    public string? FlatpakAppId { get; set; } // Linux: Flatpak app id; its processes are found by cgroup at tunnel start
     public bool Enabled { get; set; } = true;
 }
 

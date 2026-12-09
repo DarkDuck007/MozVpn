@@ -167,7 +167,22 @@ public sealed class LinuxAppDiscoveryService : IAppDiscoveryService
             string? command = ExtractExecutableFromExec(exec);
             if (string.IsNullOrWhiteSpace(command)) return null;
 
+            if (Path.GetFileName(command) == "flatpak")
+                return TryParseFlatpakExec(name, exec);
+
             string? resolvedPath = ResolveOnPath(command, pathDirs);
+
+            // Snap launchers are symlinks to /usr/bin/snap; the app runs from a versioned /snap/<name>/<rev>/ path,
+            // so only its process name is usable.
+            if (command.StartsWith("/snap/bin/", StringComparison.Ordinal) || resolvedPath?.EndsWith("/snap", StringComparison.Ordinal) == true)
+            {
+                string snapName = Path.GetFileName(command).Split('.')[^1];
+                return string.IsNullOrWhiteSpace(snapName) ? null : new DiscoveredApp(name, snapName, null);
+            }
+
+            // Desktop entries usually start wrapper scripts (microsoft-edge -> msedge, chromium -> /usr/lib/chromium/chromium);
+            // sing-box only ever sees the program the script finally executes.
+            resolvedPath = LinuxExecutableResolver.FollowLauncher(resolvedPath) ?? resolvedPath;
             string identifier = Path.GetFileName(resolvedPath ?? command);
             if (string.IsNullOrWhiteSpace(identifier)) return null;
 
@@ -187,6 +202,28 @@ public sealed class LinuxAppDiscoveryService : IAppDiscoveryService
         {
             return null;
         }
+    }
+
+    private static DiscoveredApp? TryParseFlatpakExec(string displayName, string exec)
+    {
+        var tokens = TokenizeExec(exec);
+        int run = tokens.IndexOf("run");
+        if (run < 0) return null;
+        string? command = null;
+        string? appId = null;
+        for (int i = run + 1; i < tokens.Count; i++)
+        {
+            string tok = tokens[i];
+            if (tok.StartsWith("--command=", StringComparison.Ordinal)) command = tok["--command=".Length..];
+            else if (tok.StartsWith('-')) continue;
+            else { appId = tok; break; }
+        }
+        if (string.IsNullOrWhiteSpace(appId)) return null;
+
+        var target = LinuxExecutableResolver.ResolveFlatpak(appId, command);
+        return target is null
+            ? new DiscoveredApp(displayName, appId, null, FlatpakAppId: appId)
+            : new DiscoveredApp(displayName, target.Name, target.Path, FlatpakAppId: appId);
     }
 
     private static string? ExtractExecutableFromExec(string exec)

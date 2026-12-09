@@ -45,8 +45,8 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
     private static readonly TimeSpan AttemptTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan LoserMeasurementGrace = TimeSpan.FromSeconds(2);
     private const int PortOrdinalBase = 100;
-    // Easy-mode browser launches share one isolated browser profile regardless of the server.
-    private static readonly string EasyBrowserProfileId =
+    // The simple view's old shared browser profile; it became the "Default" browser session.
+    internal static readonly string EasyBrowserProfileId =
         new Guid(MD5.HashData(Encoding.UTF8.GetBytes("moz-easy-mode-browser"))).ToString("N");
 
     private readonly IReadOnlyList<EasyServer> _catalog;

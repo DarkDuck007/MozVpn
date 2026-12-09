@@ -59,7 +59,13 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             ApplyCatalogs(ResourceCatalog.LoadServers(), ResourceCatalog.Load("StunList.txt"));
             foreach (var browser in _desktop.FindBrowsers()) Browsers.Add(browser);
         }
+        BrowserSessions = new BrowserSessionsViewModel(() => _settings, SaveAsync, Browsers, LaunchBrowserSessionAsync);
     }
+
+    public BrowserSessionsViewModel BrowserSessions { get; }
+
+    // HTTP proxy port each browser session was last opened through (Chromium keeps the proxy it started with).
+    private readonly Dictionary<string, int> _browserSessionPorts = new(StringComparer.Ordinal);
 
     private void ApplyCatalogs(IReadOnlyList<MozServerDescriptor> servers, IReadOnlyList<string> stunServers)
     {
@@ -798,28 +804,77 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         }
     }
 
+    /// <summary>Opens the last used browser session (the desktop views open the sessions popup instead).</summary>
     [RelayCommand]
     private async Task LaunchBrowserAsync(ConnectionViewModel? connection)
     {
+        var session = BrowserSessions.LastUsedSession();
+        if (session is null)
+        {
+            await ShowMessageAsync("No browser session", "Create a browser session first.");
+            return;
+        }
+        await LaunchBrowserSessionAsync(connection, session);
+    }
+
+    private async Task LaunchBrowserSessionAsync(ConnectionViewModel? connection, BrowserSession session)
+    {
         if (connection is null || !connection.IsConnected)
         {
-            await ShowMessageAsync("Not Connected", "Connect that profile before launching a proxied browser.");
+            await ShowMessageAsync("Not Connected", "Connect before opening a proxied browser.");
             return;
         }
-        if (SelectedBrowser is null)
+        var browser = Browsers.FirstOrDefault(b => b.Executable == session.BrowserExecutable);
+        if (browser is null && string.IsNullOrWhiteSpace(session.BrowserExecutable))
+            browser = Browsers.FirstOrDefault(b => b.Executable == _settings.PreferredBrowser) ?? Browsers.FirstOrDefault();
+        if (browser is null)
         {
-            await ShowErrorAsync("No supported browser found", "No Chromium-family browser was detected.",
-                hint: "Install Chromium, Chrome, Brave, Edge, or Vivaldi, then try again.");
+            if (Browsers.Count == 0)
+                await ShowErrorAsync("No supported browser found", "No Chromium-family browser was detected.",
+                    hint: "Install Chromium, Chrome, Brave, Edge, or Vivaldi, then try again.");
+            else
+                await ShowErrorAsync("Browser not found", $"{session.BrowserName} ({session.BrowserExecutable}) is no longer installed.",
+                    hint: $"Edit \"{session.Name}\" with the pencil button and choose another browser.");
             return;
         }
+
+        var via = connection.NotificationName ?? connection.Name;
+        if (DesktopIntegrationService.IsBrowserProfileInUse(session.Id, out _) &&
+            (!_browserSessionPorts.TryGetValue(session.Id, out var port) || port != connection.HttpPort))
+        {
+            // A running Chromium ignores --proxy-server from a second launch and opens the window in its existing
+            // process, which still uses the proxy it started with.
+            bool reopen = await ConfirmAsync($"\"{session.Name}\" is already open",
+                $"That browser window is not using {via}. A running browser keeps the proxy it started with. " +
+                $"Close it and reopen it through {via}? Your tabs are restored if the browser is set to continue where you left off.",
+                "Close and reopen");
+            if (!reopen) return;
+            if (!await _desktop.CloseBrowserProfileAsync(session.Id, TimeSpan.FromSeconds(10)))
+            {
+                await ShowErrorAsync("Browser is still open", $"\"{session.Name}\" did not close.",
+                    hint: "Close that browser window yourself, then open the session again.");
+                return;
+            }
+        }
+
         try
         {
-            StatusMessage = _desktop.LaunchBrowser(SelectedBrowser, connection.HttpPort,
-                connection.Profile.BrowserProfileId, BrowserUrl);
+            if (session.BrowserExecutable != browser.Executable)
+            {
+                session.BrowserExecutable = browser.Executable;
+                session.BrowserName = browser.Name;
+            }
+            StatusMessage = $"{session.Name}: {_desktop.LaunchBrowser(browser, connection.HttpPort, session.Id, BrowserUrl)}";
+            _browserSessionPorts[session.Id] = connection.HttpPort;
+            session.LastUsedUtc = DateTimeOffset.UtcNow;
+            _settings.LastBrowserSessionId = session.Id;
+            _settings.PreferredBrowser = browser.Executable;
+            SelectedBrowser = browser;
+            await SaveAsync();
         }
         catch (Exception ex)
         {
-            await ShowErrorAsync("Browser could not be opened", $"{SelectedBrowser} could not be started with the proxy settings.", ex);
+            await ShowErrorAsync("Browser could not be opened", $"{browser.Name} could not be started with the proxy settings.", ex);
         }
     }
 
@@ -1372,7 +1427,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         }
         catch { }
 #endif
-        return typeof(MainViewModel).Assembly.GetName().Version ?? new Version(1, 2, 0);
+        return typeof(MainViewModel).Assembly.GetName().Version ?? new Version(1, 3, 0);
     }
 
     private void OpenUrl(string url)

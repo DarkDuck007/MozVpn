@@ -20,23 +20,27 @@ public class DesktopVpnServiceManager : IVpnServiceManager
     {
         if (OperatingSystem.IsLinux())
         {
-            _backend = new LinuxVpnBackend();
+            var linux = new LinuxVpnBackend();
+            linux.HelperExitedUnexpectedly += OnHelperExitedUnexpectedly;
+            _backend = linux;
         }
         else if (OperatingSystem.IsWindows())
         {
             var windows = new WindowsVpnBackend();
-            windows.HelperExitedUnexpectedly += code =>
-            {
-                string? profile = ActiveProfileName;
-                ActiveProfileName = null;
-                ActiveSocksPort = 0;
-                ActiveServerAddress = null;
-                ActiveRemotePeerIp = null;
-                ActiveVlessOutbound = null;
-                TunnelStoppedUnexpectedly?.Invoke(profile, $"The tunnel helper (sing-box) exited with code {code}.");
-            };
+            windows.HelperExitedUnexpectedly += OnHelperExitedUnexpectedly;
             _backend = windows;
         }
+    }
+
+    private void OnHelperExitedUnexpectedly(int code)
+    {
+        string? profile = ActiveProfileName;
+        ActiveProfileName = null;
+        ActiveSocksPort = 0;
+        ActiveServerAddress = null;
+        ActiveRemotePeerIp = null;
+        ActiveVlessOutbound = null;
+        TunnelStoppedUnexpectedly?.Invoke(profile, $"The tunnel helper (sing-box) exited with code {code}.");
     }
 
     /// <summary>Raised on a worker thread when the tunnel stops without being asked to (profile name, reason).</summary>

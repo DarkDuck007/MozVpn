@@ -1,4 +1,6 @@
 using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Moz_Avalonia.ViewModels;
 
 namespace Moz_Avalonia.Views;
 
@@ -20,5 +22,11 @@ public partial class EasyModeView : UserControl
     {
         if (width <= 0) return;
         EasyLayoutPanel.Classes.Set("wide", width >= 780);
+    }
+
+    private void OnOpenBrowserClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Control anchor && DataContext is MainViewModel viewModel)
+            BrowserSessionsWindow.ShowFor(anchor, viewModel, viewModel.Easy.ActiveConnection);
     }
 }

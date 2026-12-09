@@ -19,6 +19,7 @@ public partial class SplitAppItemViewModel : ViewModelBase
     public string? ExecutablePath { get; }
     public bool IsRunning { get; }
     public bool IsSystemApp { get; }
+    public string? FlatpakAppId { get; }
 
     public string Subtitle => string.IsNullOrWhiteSpace(ExecutablePath)
         ? Identifier
@@ -32,7 +33,8 @@ public partial class SplitAppItemViewModel : ViewModelBase
         string? executablePath,
         bool isSelected,
         bool isRunning = false,
-        bool isSystemApp = false)
+        bool isSystemApp = false,
+        string? flatpakAppId = null)
     {
         DisplayName = displayName;
         Identifier = identifier;
@@ -40,6 +42,7 @@ public partial class SplitAppItemViewModel : ViewModelBase
         this.isSelected = isSelected;
         IsRunning = isRunning;
         IsSystemApp = isSystemApp;
+        FlatpakAppId = flatpakAppId;
     }
 }
 
@@ -322,7 +325,8 @@ public partial class SplitTunnelViewModel : ViewModelBase
                     string.IsNullOrWhiteSpace(saved.DisplayName) ? saved.Identifier : saved.DisplayName,
                     saved.Identifier,
                     saved.ExecutablePath,
-                    isSelected: selectedKeys.Contains(key)));
+                    isSelected: selectedKeys.Contains(key),
+                    flatpakAppId: saved.FlatpakAppId));
             }
 
             foreach (var app in discovered)
@@ -335,7 +339,8 @@ public partial class SplitTunnelViewModel : ViewModelBase
                     app.ExecutablePath,
                     isSelected: selectedKeys.Contains(key),
                     isRunning: app.IsRunning,
-                    isSystemApp: app.IsSystemApp));
+                    isSystemApp: app.IsSystemApp,
+                    flatpakAppId: app.FlatpakAppId));
             }
 
             _appsLoaded = true;
@@ -456,6 +461,7 @@ public partial class SplitTunnelViewModel : ViewModelBase
                 DisplayName = a.DisplayName,
                 Identifier = a.Identifier,
                 ExecutablePath = a.ExecutablePath,
+                FlatpakAppId = a.FlatpakAppId,
                 Enabled = a.Enabled
             }).ToList();
         }
@@ -474,6 +480,7 @@ public partial class SplitTunnelViewModel : ViewModelBase
                     DisplayName = app.DisplayName,
                     Identifier = app.Identifier,
                     ExecutablePath = app.ExecutablePath,
+                    FlatpakAppId = app.FlatpakAppId,
                     Enabled = true
                 });
             }

@@ -17,6 +17,9 @@ public class LinuxVpnBackend : IVpnBackend
     private volatile bool _isRunning;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    /// <summary>Raised (worker thread) when sing-box exits on its own while the tunnel is up; argument is its exit code.</summary>
+    public event Action<int>? HelperExitedUnexpectedly;
+
     public bool IsRunning => _isRunning && _helperProcess != null && !_helperProcess.HasExited;
 
     public async Task StartAsync(
@@ -47,13 +50,14 @@ public class LinuxVpnBackend : IVpnBackend
                 Platform: SingBoxPlatform.Linux,
                 SocksPort: socksPort,
                 ServerIp: bypassIps.Count > 0 ? bypassIps[0] : null,
-                SplitTunnel: splitTunnel,
+                SplitTunnel: LinuxExecutableResolver.ExpandForTunnel(splitTunnel),
                 SelfProcessPath: selfPath,
                 SelfProcessName: selfName,
                 BypassIps: bypassIps,
                 LinuxDnsListenPort: dnsPort,
                 LinuxDnsListenIpv6: dnsIpv6,
-                VlessOutbound: vlessOutbound));
+                VlessOutbound: vlessOutbound,
+                ServerHostnames: SingBoxConfigBuilder.GetServerHostnames(serverAddress)));
 
             string configDir = Directory.Exists("/dev/shm") ? "/dev/shm" : BinaryExtractorService.GetRunDirectory();
             string configPath = Path.Combine(configDir, $"moz-singbox-{Guid.NewGuid():N}.json");
@@ -167,11 +171,13 @@ public class LinuxVpnBackend : IVpnBackend
         try
         {
             await exitTask;
+            int? unexpectedCode = null;
             await _gate.WaitAsync();
             try
             {
                 if (ReferenceEquals(proc, _helperProcess))
                 {
+                    unexpectedCode = proc.ExitCode;
                     MozUtil.Logger.Log($"[LinuxTun] sing-box exited with code {proc.ExitCode} while TUN was active.");
                     await StopInternalAsync();
                 }
@@ -179,6 +185,12 @@ public class LinuxVpnBackend : IVpnBackend
             finally
             {
                 _gate.Release();
+            }
+
+            if (unexpectedCode is int code)
+            {
+                try { HelperExitedUnexpectedly?.Invoke(code); }
+                catch (Exception ex) { MozUtil.Logger.Log($"[LinuxTun] HelperExitedUnexpectedly handler failed: {ex.Message}"); }
             }
         }
         catch (Exception ex)

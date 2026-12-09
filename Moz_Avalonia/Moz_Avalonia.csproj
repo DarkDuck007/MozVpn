@@ -10,7 +10,7 @@
         <Nullable>enable</Nullable>
         <ApplicationManifest Condition="'$(TargetFramework)' == 'net11.0'">app.manifest</ApplicationManifest>
         <ApplicationIcon Condition="'$(TargetFramework)' == 'net11.0'">Assets/moz-icon.ico</ApplicationIcon>
-        <Version>1.2.0</Version>
+        <Version>1.3.0</Version>
     </PropertyGroup>
 
     <!-- Desktop publish size and single-file compression optimizations -->

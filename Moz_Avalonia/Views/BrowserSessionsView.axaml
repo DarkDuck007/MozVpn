@@ -1,0 +1,192 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:Moz_Avalonia.ViewModels"
+             xmlns:services="using:Moz_Avalonia.Services"
+             x:Class="Moz_Avalonia.Views.BrowserSessionsView"
+             x:DataType="vm:BrowserSessionsViewModel">
+  <UserControl.Styles>
+    <Style Selector="Border.sessionRow">
+      <Setter Property="Background" Value="#121F2C" />
+      <Setter Property="BorderBrush" Value="#24384A" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="10,8" />
+    </Style>
+    <Style Selector="Button.icon">
+      <Setter Property="Width" Value="30" />
+      <Setter Property="Height" Value="30" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Button.addRow">
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="#24384A" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="8" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+  </UserControl.Styles>
+
+  <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Spacing="8" Margin="2">
+      <StackPanel Spacing="2">
+        <TextBlock Text="Browser sessions" FontSize="16" FontWeight="SemiBold" />
+        <TextBlock Text="{Binding TargetText}" Classes="muted" FontSize="11" TextWrapping="Wrap" />
+      </StackPanel>
+
+      <ItemsControl ItemsSource="{Binding Sessions}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Spacing="6" />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:BrowserSessionItemViewModel">
+            <Border Classes="sessionRow">
+              <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                  <StackPanel VerticalAlignment="Center" Spacing="1">
+                    <Panel>
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                 IsVisible="{Binding !IsRenaming}" Background="Transparent"
+                                 ToolTip.Tip="Double-click to rename"
+                                 DoubleTapped="OnNameDoubleTapped" />
+                      <TextBox Classes="rename" Text="{Binding RenameText}" IsVisible="{Binding IsRenaming}"
+                               Padding="4,2" MinHeight="0"
+                               KeyDown="OnRenameKeyDown" LostFocus="OnRenameLostFocus" />
+                    </Panel>
+                    <TextBlock Text="{Binding Subtitle}" Classes="muted" FontSize="11" TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                    <Button Content="Open" Classes="accent" Padding="12,4" Margin="0,0,4,0"
+                            Command="{Binding OpenCommand}"
+                            IsEnabled="{Binding $parent[ItemsControl].((vm:BrowserSessionsViewModel)DataContext).Target.IsConnected, FallbackValue=False}"
+                            ToolTip.Tip="Open this session through the connection" />
+                    <Button Classes="icon" Command="{Binding BeginEditCommand}" ToolTip.Tip="Edit name and browser"
+                            AutomationProperties.Name="Edit">
+                      <PathIcon Width="14" Height="14"
+                                Data="M3,17.25 L3,21 L6.75,21 L17.81,9.94 L14.06,6.19 Z M20.71,7.04 C21.1,6.65 21.1,6.02 20.71,5.63 L18.37,3.29 C17.98,2.9 17.35,2.9 16.96,3.29 L15.13,5.12 L18.88,8.87 Z" />
+                    </Button>
+                    <Button Classes="icon danger" Command="{Binding RequestDeleteCommand}" ToolTip.Tip="Delete session and its data"
+                            AutomationProperties.Name="Delete">
+                      <PathIcon Width="12" Height="12" Foreground="#FF8A8A"
+                                Data="M19,6.41 L17.59,5 L12,10.59 L6.41,5 L5,6.41 L10.59,12 L5,17.59 L6.41,19 L12,13.41 L17.59,19 L19,17.59 L13.41,12 Z" />
+                    </Button>
+                  </StackPanel>
+                </Grid>
+
+                <!-- Expanded editor -->
+                <StackPanel Classes="editPanel" Spacing="6" IsVisible="{Binding IsEditing}">
+                  <TextBlock Text="Name" Classes="muted" FontSize="11" />
+                  <TextBox Text="{Binding EditName}" KeyDown="OnEditKeyDown" />
+                  <TextBlock Text="Browser" Classes="muted" FontSize="11" />
+                  <ComboBox ItemsSource="{Binding Browsers}" SelectedItem="{Binding EditBrowser}" HorizontalAlignment="Stretch"
+                            PlaceholderText="No supported browser found">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate x:DataType="services:BrowserInfo">
+                        <TextBlock Text="{Binding Name}" />
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+                  <TextBlock IsVisible="{Binding ShowBrowserChangeWarning}" TextWrapping="Wrap" FontSize="11" Foreground="#F2C14E"
+                             Text="This session already has data from another browser. Browsers can corrupt each other's profiles; a new session is safer." />
+                  <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                    <Button Content="Cancel" Command="{Binding CancelEditCommand}" />
+                    <Button Content="Save" Classes="accent" Command="{Binding SaveEditCommand}" />
+                  </StackPanel>
+                </StackPanel>
+
+                <!-- Delete confirmation -->
+                <StackPanel Spacing="6" IsVisible="{Binding IsConfirmingDelete}">
+                  <TextBlock Text="{Binding DeletePrompt}" TextWrapping="Wrap" FontSize="12" />
+                  <TextBlock Text="This browser session is open. Close it before deleting." IsVisible="{Binding IsRunning}"
+                             TextWrapping="Wrap" FontSize="11" Foreground="#F2C14E" />
+                  <TextBlock Text="{Binding DeleteError}" IsVisible="{Binding DeleteError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                             TextWrapping="Wrap" FontSize="11" Foreground="#FF8A8A" />
+                  <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                    <Button Content="Cancel" Command="{Binding CancelDeleteCommand}" />
+                    <Button Content="Delete" Classes="danger" Command="{Binding ConfirmDeleteCommand}" />
+                  </StackPanel>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+
+      <Button Classes="addRow" Command="{Binding AddSessionCommand}" ToolTip.Tip="Add a browser session"
+              AutomationProperties.Name="Add browser session">
+        <TextBlock Text="＋" FontSize="16" />
+      </Button>
+
+      <!-- Folders left by older builds, which kept one browser profile per connection -->
+      <StackPanel Spacing="6" IsVisible="{Binding HasLegacy}" Margin="0,6,0,0">
+        <Border Height="1" Background="#223548" />
+        <Grid ColumnDefinitions="*,Auto">
+          <StackPanel>
+            <TextBlock Text="Old browser data" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding LegacySummary}" Classes="muted" FontSize="11" />
+          </StackPanel>
+          <Button Grid.Column="1" Content="Delete all" Classes="danger" VerticalAlignment="Center"
+                  Command="{Binding RequestDeleteAllLegacyCommand}" />
+        </Grid>
+        <TextBlock Classes="muted" FontSize="11" TextWrapping="Wrap"
+                   Text="Earlier versions kept a separate browser profile for every connection. Keep one to turn it into a session, or delete it to free the space." />
+        <StackPanel Spacing="6" IsVisible="{Binding IsConfirmingDeleteAllLegacy}">
+          <TextBlock TextWrapping="Wrap" FontSize="12"
+                     Text="Delete all old browser data? Logins, history and cookies stored in these folders are lost." />
+          <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+            <Button Content="Cancel" Command="{Binding CancelDeleteAllLegacyCommand}" />
+            <Button Content="Delete all" Classes="danger" Command="{Binding ConfirmDeleteAllLegacyCommand}" />
+          </StackPanel>
+        </StackPanel>
+
+        <ItemsControl ItemsSource="{Binding LegacyItems}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <StackPanel Spacing="6" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:LegacyBrowserDataItemViewModel">
+              <Border Classes="sessionRow" Opacity="0.9">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                    <StackPanel VerticalAlignment="Center" Spacing="1">
+                      <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="11" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                      <Button Content="Keep" Padding="10,4" Margin="0,0,4,0" Command="{Binding KeepCommand}"
+                              ToolTip.Tip="Turn this folder into a browser session" />
+                      <Button Classes="icon danger" Command="{Binding RequestDeleteCommand}" ToolTip.Tip="Delete this folder"
+                              AutomationProperties.Name="Delete">
+                        <PathIcon Width="12" Height="12" Foreground="#FF8A8A"
+                                  Data="M19,6.41 L17.59,5 L12,10.59 L6.41,5 L5,6.41 L10.59,12 L5,17.59 L6.41,19 L12,13.41 L17.59,19 L19,17.59 L13.41,12 Z" />
+                      </Button>
+                    </StackPanel>
+                  </Grid>
+                  <TextBlock Text="{Binding Error}" IsVisible="{Binding Error, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                             TextWrapping="Wrap" FontSize="11" Foreground="#FF8A8A" />
+                  <StackPanel Spacing="6" IsVisible="{Binding IsConfirmingDelete}">
+                    <TextBlock Text="Delete this folder and the browsing data in it?" TextWrapping="Wrap" FontSize="12" />
+                    <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                      <Button Content="Cancel" Command="{Binding CancelDeleteCommand}" />
+                      <Button Content="Delete" Classes="danger" Command="{Binding DeleteCommand}" />
+                    </StackPanel>
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

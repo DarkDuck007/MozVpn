@@ -9,7 +9,8 @@ public sealed record DiscoveredApp(
     string Identifier,
     string? ExecutablePath = null,
     bool IsRunning = false,
-    bool IsSystemApp = false);
+    bool IsSystemApp = false,
+    string? FlatpakAppId = null);
 
 public interface IAppDiscoveryService
 {

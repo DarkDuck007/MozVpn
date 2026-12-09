@@ -30,11 +30,30 @@ public sealed class DesktopIntegrationService
             {
                 new BrowserInfo("Chromium", "chromium"), new BrowserInfo("Chromium", "chromium-browser"),
                 new BrowserInfo("Google Chrome", "google-chrome"), new BrowserInfo("Google Chrome", "google-chrome-stable"),
-                new BrowserInfo("Brave", "brave-browser"), new BrowserInfo("Microsoft Edge", "microsoft-edge"),
-                new BrowserInfo("Vivaldi", "vivaldi")
+                new BrowserInfo("Google Chrome Beta", "google-chrome-beta"),
+                new BrowserInfo("Brave", "brave-browser"), new BrowserInfo("Brave", "brave-browser-stable"),
+                new BrowserInfo("Brave Beta", "brave-browser-beta"),
+                new BrowserInfo("Microsoft Edge", "microsoft-edge"), new BrowserInfo("Microsoft Edge", "microsoft-edge-stable"),
+                new BrowserInfo("Microsoft Edge Beta", "microsoft-edge-beta"), new BrowserInfo("Microsoft Edge Dev", "microsoft-edge-dev"),
+                new BrowserInfo("Vivaldi", "vivaldi"), new BrowserInfo("Vivaldi", "vivaldi-stable"),
+                new BrowserInfo("Thorium", "thorium-browser")
             };
 
-        return candidates.Where(x => IsExecutableAvailable(x.Executable)).DistinctBy(x => x.Executable).ToArray();
+        // Several names usually point at one install (microsoft-edge and microsoft-edge-stable are both symlinks to
+        // /opt/microsoft/msedge/microsoft-edge), so keep one entry per real program and per browser name.
+        return candidates
+            .Select(x => (Browser: x, Path: ResolveExecutable(x.Executable)))
+            .Where(x => x.Path is not null)
+            .DistinctBy(x => RealPath(x.Path!), OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+            .DistinctBy(x => x.Browser.Name)
+            .Select(x => x.Browser)
+            .ToArray();
+    }
+
+    private static string RealPath(string path)
+    {
+        try { return File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path; }
+        catch { return path; }
     }
 
     public async Task<string> SetSystemProxyAsync(int httpPort, int socksPort)
@@ -77,15 +96,127 @@ public sealed class DesktopIntegrationService
         return "No supported desktop-wide proxy backend was detected.";
     }
 
-    public string LaunchBrowser(BrowserInfo browser, int httpPort, string browserProfileId, string? url = null)
+    // Browsers started by this process, by profile id (Windows closes them through their main window).
+    private readonly Dictionary<string, Process> _launched = new(StringComparer.Ordinal);
+
+    public static string BrowserProfileRoot => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MozVpn", "browser-profiles");
+
+    public static string GetBrowserProfilePath(string browserProfileId)
     {
         if (!Guid.TryParseExact(browserProfileId, "N", out _))
             throw new ArgumentException("The browser profile identifier is invalid.", nameof(browserProfileId));
+        return Path.Combine(BrowserProfileRoot, browserProfileId);
+    }
 
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var profileRoot = Path.Combine(appData, "MozVpn", "browser-profiles");
-        var profilePath = Path.Combine(profileRoot, browserProfileId);
+    /// <summary>Profile folders on disk (folder name is the id), including ones no session refers to.</summary>
+    public static IReadOnlyList<(string Id, DateTime LastWriteUtc)> ListBrowserProfileFolders()
+    {
+        try
+        {
+            if (!Directory.Exists(BrowserProfileRoot)) return [];
+            return Directory.EnumerateDirectories(BrowserProfileRoot)
+                .Select(d => (Id: Path.GetFileName(d), LastWriteUtc: Directory.GetLastWriteTimeUtc(d)))
+                .Where(x => Guid.TryParseExact(x.Id, "N", out _))
+                .ToArray();
+        }
+        catch { return []; }
+    }
+
+    public static long GetBrowserProfileSize(string browserProfileId)
+    {
+        var path = GetBrowserProfilePath(browserProfileId);
+        if (!Directory.Exists(path)) return 0;
+        long total = 0;
+        var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        try
+        {
+            foreach (var file in new DirectoryInfo(path).EnumerateFiles("*", options))
+            {
+                try { total += file.Length; } catch { }
+            }
+        }
+        catch { }
+        return total;
+    }
+
+    /// <summary>
+    /// Whether a browser currently has the profile open. Chromium holds <c>SingletonLock</c> (Linux/macOS: a symlink to
+    /// "host-pid") or an exclusively opened <c>lockfile</c> (Windows) for as long as it runs.
+    /// </summary>
+    public static bool IsBrowserProfileInUse(string browserProfileId, out int? pid)
+    {
+        pid = null;
+        var path = GetBrowserProfilePath(browserProfileId);
+        if (OperatingSystem.IsWindows())
+        {
+            var lockFile = Path.Combine(path, "lockfile");
+            if (!File.Exists(lockFile)) return false;
+            try
+            {
+                using var _ = new FileStream(lockFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                return false;
+            }
+            catch (IOException) { return true; }
+            catch { return false; }
+        }
+
+        string? target;
+        try { target = new FileInfo(Path.Combine(path, "SingletonLock")).LinkTarget; }
+        catch { return false; }
+        if (string.IsNullOrEmpty(target)) return false;
+        int dash = target.LastIndexOf('-');
+        if (dash < 0 || !int.TryParse(target[(dash + 1)..], out var lockPid)) return false;
+        var host = target[..dash];
+        if (!string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase) && !string.Equals(host, System.Net.Dns.GetHostName(), StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!Directory.Exists($"/proc/{lockPid}") && !OperatingSystem.IsMacOS()) return false;
+        pid = lockPid;
+        return true;
+    }
+
+    /// <summary>Asks the browser using the profile to quit and waits for it to release the profile.</summary>
+    public async Task<bool> CloseBrowserProfileAsync(string browserProfileId, TimeSpan timeout)
+    {
+        if (!IsBrowserProfileInUse(browserProfileId, out var pid)) return true;
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                if (_launched.TryGetValue(browserProfileId, out var process) && !process.HasExited)
+                    process.CloseMainWindow();
+            }
+            else if (pid is int p)
+            {
+                // SIGTERM makes Chromium shut down cleanly and save its session.
+                using var kill = Process.Start(new ProcessStartInfo("kill") { ArgumentList = { "-TERM", p.ToString() }, UseShellExecute = false });
+                if (kill is not null) await kill.WaitForExitAsync();
+            }
+        }
+        catch { }
+
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(250);
+            if (!IsBrowserProfileInUse(browserProfileId, out _)) return true;
+        }
+        return false;
+    }
+
+    public static void DeleteBrowserProfile(string browserProfileId)
+    {
+        var path = GetBrowserProfilePath(browserProfileId);
+        if (IsBrowserProfileInUse(browserProfileId, out _))
+            throw new IOException("The browser using this session is still open.");
+        if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+    }
+
+    public string LaunchBrowser(BrowserInfo browser, int httpPort, string browserProfileId, string? url = null)
+    {
+        var profilePath = GetBrowserProfilePath(browserProfileId);
         Directory.CreateDirectory(profilePath);
+        bool alreadyRunning = IsBrowserProfileInUse(browserProfileId, out _);
         var startInfo = new ProcessStartInfo(browser.Executable) { UseShellExecute = false };
         startInfo.ArgumentList.Add($"--proxy-server=http://127.0.0.1:{httpPort}");
         startInfo.ArgumentList.Add($"--user-data-dir={profilePath}");
@@ -96,16 +227,26 @@ public sealed class DesktopIntegrationService
         startInfo.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
         if (!string.IsNullOrWhiteSpace(url))
             startInfo.ArgumentList.Add(url);
-        Process.Start(startInfo);
-        return $"Launched {browser.Name} in this connection's isolated profile through port {httpPort}.";
+        var process = Process.Start(startInfo);
+        // A second launch only hands the URL to the running browser and exits, so keep tracking the first process.
+        if (process is not null && !alreadyRunning)
+        {
+            if (_launched.Remove(browserProfileId, out var previous)) previous.Dispose();
+            _launched[browserProfileId] = process;
+        }
+        return $"Launched {browser.Name} through port {httpPort}.";
     }
 
-    private static bool IsExecutableAvailable(string executable)
+    private static bool IsExecutableAvailable(string executable) => ResolveExecutable(executable) is not null;
+
+    private static string? ResolveExecutable(string executable)
     {
         if (Path.IsPathRooted(executable))
-            return File.Exists(executable);
+            return File.Exists(executable) ? executable : null;
         var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
-        return path.Split(Path.PathSeparator).Any(directory => File.Exists(Path.Combine(directory, executable)));
+        return path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => Path.Combine(directory, executable))
+            .FirstOrDefault(File.Exists);
     }
 
     private static BrowserInfo[] WindowsCandidates()
@@ -113,14 +254,47 @@ public sealed class DesktopIntegrationService
         var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         var programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return
-        [
-            new("Google Chrome", Path.Combine(programFiles, "Google", "Chrome", "Application", "chrome.exe")),
-            new("Google Chrome", Path.Combine(programFilesX86, "Google", "Chrome", "Application", "chrome.exe")),
-            new("Microsoft Edge", Path.Combine(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe")),
-            new("Brave", Path.Combine(programFiles, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")),
-            new("Chromium", Path.Combine(local, "Chromium", "Application", "chrome.exe"))
-        ];
+        string[] roots = [programFiles, programFilesX86, local];
+        var list = new List<BrowserInfo>();
+        void Add(string name, params string[] relative)
+        {
+            foreach (var root in roots)
+                if (!string.IsNullOrEmpty(root)) list.Add(new BrowserInfo(name, Path.Combine([root, .. relative])));
+        }
+        // Chrome, Brave and Vivaldi also install per user under %LOCALAPPDATA%; Edge lives in either Program Files.
+        Add("Google Chrome", "Google", "Chrome", "Application", "chrome.exe");
+        Add("Microsoft Edge", "Microsoft", "Edge", "Application", "msedge.exe");
+        Add("Brave", "BraveSoftware", "Brave-Browser", "Application", "brave.exe");
+        Add("Vivaldi", "Vivaldi", "Application", "vivaldi.exe");
+        Add("Chromium", "Chromium", "Application", "chrome.exe");
+        Add("Google Chrome Beta", "Google", "Chrome Beta", "Application", "chrome.exe");
+        Add("Microsoft Edge Beta", "Microsoft", "Edge Beta", "Application", "msedge.exe");
+        // App Paths is where installers register their executable, wherever they were installed.
+        if (OperatingSystem.IsWindows())
+        {
+            foreach (var (name, exe) in new[] { ("Google Chrome", "chrome.exe"), ("Microsoft Edge", "msedge.exe"), ("Brave", "brave.exe"), ("Vivaldi", "vivaldi.exe") })
+                if (ReadAppPath(exe) is { } registered) list.Add(new BrowserInfo(name, registered));
+        }
+        return [.. list];
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static string? ReadAppPath(string exe)
+    {
+        foreach (var hive in new[] { Microsoft.Win32.Registry.CurrentUser, Microsoft.Win32.Registry.LocalMachine })
+        {
+            try
+            {
+                using var key = hive.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+                if (key?.GetValue(null) is string value)
+                {
+                    value = value.Trim().Trim('"');
+                    if (File.Exists(value)) return value;
+                }
+            }
+            catch { }
+        }
+        return null;
     }
 
     private static async Task RunAsync(string fileName, params string[] arguments)

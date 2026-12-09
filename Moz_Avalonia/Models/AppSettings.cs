@@ -25,6 +25,10 @@ public sealed class AppSettings
     public int StunTestBatchSize { get; set; } = 12;
     public int StunTestTimeoutMs { get; set; } = 1800;
     public string PreferredBrowser { get; set; } = string.Empty;
+    // Desktop: named, persistent isolated browser profiles, independent of the connection used to open them.
+    public List<BrowserSession> BrowserSessions { get; set; } = [];
+    public bool BrowserSessionsInitialized { get; set; }
+    public string? LastBrowserSessionId { get; set; }
     public List<string> CustomServers { get; set; } = [];
     public List<string> CustomStunServers { get; set; } = [];
     public List<string> CustomHttpProxies { get; set; } = [];
@@ -64,6 +68,16 @@ public sealed class ConnectionProfile
     public string? StunSpoofLocalAddr { get; set; }
     public string? StunSpoofPublicAddr { get; set; }
     public string? StunSpoofNatType { get; set; }
+}
+
+public sealed class BrowserSession
+{
+    // Also the folder name under browser-profiles/.
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "Default";
+    public string BrowserExecutable { get; set; } = string.Empty;
+    public string BrowserName { get; set; } = string.Empty;
+    public DateTimeOffset? LastUsedUtc { get; set; }
 }
 
 public sealed class EasyServerStats

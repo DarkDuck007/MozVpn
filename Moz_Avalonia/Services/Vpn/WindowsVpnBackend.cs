@@ -135,7 +135,7 @@ public class WindowsVpnBackend : IVpnBackend
                     SelfProcessName: selfName,
                     BypassIps: bypassIps,
                     VlessOutbound: vlessOutbound,
-                    ServerHostnames: GetServerHostnames(serverAddress)));
+                    ServerHostnames: SingBoxConfigBuilder.GetServerHostnames(serverAddress)));
 
                 await StartHelperAsync(configJson, startupToken);
                 MozUtil.Logger.Log("[WinTun] sing-box Wintun interface and routes ready.");
@@ -310,23 +310,6 @@ public class WindowsVpnBackend : IVpnBackend
             try { File.Delete(_configPath); } catch { }
             _configPath = null;
         }
-    }
-
-    /// <summary>
-    /// Hostnames Moz must resolve while the tunnel is up (reconnects, MZRoam). On Windows every DNS query is sent by the
-    /// Dnscache service rather than MozVPN, so the process-based self rule cannot catch them.
-    /// </summary>
-    private static List<string> GetServerHostnames(string serverAddress)
-    {
-        var hosts = new List<string>();
-        try
-        {
-            string host = MozUtil.NatUtils.MZRoamProtocol.ExtractHost(serverAddress);
-            if (!string.IsNullOrWhiteSpace(host) && !IPAddress.TryParse(host, out _))
-                hosts.Add(host.TrimEnd('.'));
-        }
-        catch { }
-        return hosts;
     }
 
     private static async Task<List<string>> ResolveBypassIpsAsync(string serverAddress, string? remotePeerIp, CancellationToken cancellationToken)

@@ -260,17 +260,12 @@
             <StackPanel Spacing="7" IsVisible="{Binding Easy.IsDesktop}">
               <Border Height="1" Background="#223548" Margin="0,2,0,1" />
               <TextBlock Text="Browser" Classes="muted" FontSize="11" FontWeight="SemiBold" />
-              <Grid ColumnDefinitions="130,*" ColumnSpacing="6">
-                <ComboBox ItemsSource="{Binding Browsers}" SelectedItem="{Binding SelectedBrowser}"
-                          HorizontalAlignment="Stretch" FontSize="11" Padding="6,4"
-                          PlaceholderText="Browser" ToolTip.Tip="Chromium-family browser to launch in an isolated profile" />
-                <TextBox Grid.Column="1" Text="{Binding BrowserUrl}" PlaceholderText="URL to open" FontSize="11" Padding="6,4" />
-              </Grid>
+              <TextBox Text="{Binding BrowserUrl}" PlaceholderText="URL to open" FontSize="11" Padding="6,4" />
               <WrapPanel HorizontalAlignment="Center">
-                <Button Content="Launch proxied browser" Classes="accent" Margin="3" Padding="10,5" FontSize="11"
+                <Button Content="Open proxied browser" Classes="accent" Margin="3" Padding="10,5" FontSize="11"
                         IsEnabled="{Binding Easy.IsConnected}"
-                        ToolTip.Tip="Opens the browser in its own profile, routed through Moz; other browsers are not affected"
-                        Command="{Binding LaunchBrowserCommand}" CommandParameter="{Binding Easy.ActiveConnection}" />
+                        ToolTip.Tip="Choose a browser session; it keeps its own logins and history and is routed through Moz. Other browsers are not affected"
+                        Click="OnOpenBrowserClick" />
                 <Button Content="{Binding Easy.SystemProxyButtonText}" Margin="3" Padding="10,5" FontSize="11"
                         IsVisible="{Binding Easy.IsWindows}"
                         IsEnabled="{Binding Easy.IsConnected}"

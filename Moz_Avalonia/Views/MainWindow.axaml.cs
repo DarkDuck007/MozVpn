@@ -66,7 +66,7 @@ public partial class MainWindow : Window
             Width = 420,
             Height = 180,
             CanResize = false,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
             Background = Brush.Parse("#101D29"),
             Content = new Grid
             {
@@ -177,7 +177,7 @@ public partial class MainWindow : Window
             Width = 460,
             Height = 180,
             CanResize = false,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
             Background = Brush.Parse("#101D29"),
             Content = new Grid
             {
