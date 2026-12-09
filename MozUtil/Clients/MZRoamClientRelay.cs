@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using MozUtil.Clients.MPRoam;
 using MozUtil.NatUtils;
 using MozUtil.Types;
 
@@ -52,13 +54,37 @@ namespace MozUtil.Clients
 
         private int _disposed;
 
+        // MPRoam: stream routes (TCP / WebSocket) attached to the same session. See Planning/MPRoam/DESIGN.md.
+        private readonly ulong _clientNonce;
+        private readonly StreamRoutePool? _pool;
+        private readonly MozProtocolCapabilities _helloCapabilities;
+        private readonly MPRoamRouteClass? _forcedClass;
+        private readonly UdpBlackhole _udpBlackhole;
+        /// <summary>The route class carrying upstream data and requested for downstream (MPRoamRouteClass).</summary>
+        private int _routeClass = (int)MPRoamRouteClass.Udp;
+        /// <summary>Since when the UDP port has answered without a failure (0 = not answering).</summary>
+        private long _udpAnsweredSinceTicks;
+        private long _lastStreamUdpOpenTicks;
+        private long _lastSwitchToUdpTicks;
+        private long _returnHoldTicks = InitialReturnHoldTicks;
+        private long _lastStatsLogTicks;
+        /// <summary>A send to the UDP port unanswered this long moves data to the stream routes.</summary>
+        private static readonly long FailoverTicks = TimeSpan.FromMilliseconds(1200).Ticks;
+        private static readonly long InitialReturnHoldTicks = TimeSpan.FromSeconds(3).Ticks;
+        private static readonly long MaxReturnHoldTicks = TimeSpan.FromSeconds(60).Ticks;
+        private static readonly long FlapWindowTicks = TimeSpan.FromSeconds(30).Ticks;
+        /// <summary>While on stream routes, how often a route Open tests the UDP port.</summary>
+        private static readonly long StreamUdpOpenIntervalTicks = TimeSpan.FromMilliseconds(250).Ticks;
+
         public MZRoamClientRelay(
             string serverHost,
             string seed,
             int portCount = MZRoamProtocol.DefaultPortCount,
             int intervalSeconds = MZRoamProtocol.DefaultIntervalSeconds,
             int minPort = MZRoamProtocol.DefaultMinPort,
-            int maxPort = MZRoamProtocol.DefaultMaxPort)
+            int maxPort = MZRoamProtocol.DefaultMaxPort,
+            IReadOnlyList<MPRoamEndpoint>? streamEndpoints = null,
+            StreamRoutePoolOptions? streamOptions = null)
         {
             if (string.IsNullOrWhiteSpace(serverHost))
                 throw new ArgumentException("Server host is required for MZRoam.", nameof(serverHost));
@@ -73,7 +99,35 @@ namespace MozUtil.Clients
             _maxPort = maxPort;
 
             MZRoamProtocol.DeriveSeedMasks(_seed, out _typeMask, out _sessionMask, out _);
+
+            byte[] nonceBytes = new byte[8];
+            RandomNumberGenerator.Fill(nonceBytes);
+            _clientNonce = BitConverter.ToUInt64(nonceBytes, 0);
+
+            _helloCapabilities = MZRoamProtocol.ClientHelloCapabilities;
+            _udpBlackhole = UdpBlackhole.FromEnvironment();
+            string? forced = Environment.GetEnvironmentVariable("MOZ_MPROAM_FORCE");
+            if (string.Equals(forced, "stream", StringComparison.OrdinalIgnoreCase)) _forcedClass = MPRoamRouteClass.Stream;
+            else if (string.Equals(forced, "udp", StringComparison.OrdinalIgnoreCase)) _forcedClass = MPRoamRouteClass.Udp;
+
+            if (streamEndpoints is { Count: > 0 })
+            {
+                _helloCapabilities |= MozProtocolCapabilities.MPRoamStreamRoutes;
+                _pool = new StreamRoutePool(streamEndpoints, streamOptions ?? new StreamRoutePoolOptions(), _typeMask,
+                    () => MZRoamProtocol.BuildHelloPacket(_seed, _clientNonce,
+                        MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds), capabilities: _helloCapabilities),
+                    VerifyStreamHelloAck,
+                    SendToLiteNet);
+            }
         }
+
+        public bool HasStreamRoutes => _pool != null;
+        public MPRoamRouteClass RouteClass => (MPRoamRouteClass)Volatile.Read(ref _routeClass);
+        /// <summary>Raised on the relay's control thread when upstream moves to another route class.</summary>
+        public event Action<MPRoamRouteClass>? RouteClassChanged;
+
+        private bool VerifyStreamHelloAck(ReadOnlySpan<byte> frame, out uint sessionId, out string connectionKey) =>
+            MZRoamProtocol.TryParseAndVerifyHelloAck(frame, _seed, _clientNonce, out sessionId, out connectionKey);
 
         public IPEndPoint? LocalRelayEndPoint { get; private set; }
         public IPAddress? ServerIp => _serverIp;
@@ -104,11 +158,12 @@ namespace MozUtil.Clients
             MZRoamProtocol.ConfigureRelaySocket(_remoteSocket, internetFacing: true);
             _remoteSocket.Bind(new IPEndPoint(remoteFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
 
-            byte[] nonceBytes = new byte[8];
-            RandomNumberGenerator.Fill(nonceBytes);
-            ulong clientNonce = BitConverter.ToUInt64(nonceBytes, 0);
+            ulong clientNonce = _clientNonce;
 
-            Logger.Log($"[MZRoam] Resolved '{_serverHost}' -> {serverIp}. Starting UDP handshake (ports={_portCount}, interval={_intervalSeconds}s)...");
+            Logger.Log($"[MZRoam] Resolved '{_serverHost}' -> {serverIp}. Starting UDP handshake (ports={_portCount}, interval={_intervalSeconds}s{(_pool != null ? ", with MPRoam stream routes" : string.Empty)})...");
+            // Stream routes handshake in parallel: whichever route answers first creates the session (the server keys
+            // sessions by the client nonce, so every later route attaches to the same one).
+            _pool?.Start();
 
             var sw = Stopwatch.StartNew();
             byte[] receiveBuffer = new byte[2048];
@@ -120,10 +175,13 @@ namespace MozUtil.Clients
                 long bucketIndex = MZRoamProtocol.GetBucketIndex(nowTicks, _intervalSeconds);
                 int[] ports = GetOrUpdateBucketPorts(bucketIndex);
 
-                byte[] helloPacket = MZRoamProtocol.BuildHelloPacket(_seed, clientNonce, bucketIndex);
+                if (_pool is { IsSessionReady: true })
+                    return CompleteStreamFirstHandshake(bucketIndex, ports);
+
+                byte[] helloPacket = MZRoamProtocol.BuildHelloPacket(_seed, clientNonce, bucketIndex, capabilities: _helloCapabilities);
 
                 // Probe up to 4 ports per tick (or all if fewer) so we quickly cover the bucket without flooding
-                int batch = Math.Min(ports.Length, 4);
+                int batch = _udpBlackhole.IsActive ? 0 : Math.Min(ports.Length, 4);
                 for (int i = 0; i < batch; i++)
                 {
                     int port = ports[(probeCursor + i) % ports.Length];
@@ -142,7 +200,7 @@ namespace MozUtil.Clients
                 while (!ct.IsCancellationRequested)
                 {
                     int remaining = (int)(waitUntil - sw.ElapsedMilliseconds);
-                    if (remaining <= 0)
+                    if (remaining <= 0 || _pool is { IsSessionReady: true })
                         break;
 
                     int received;
@@ -161,6 +219,9 @@ namespace MozUtil.Clients
                         continue;
                     }
 
+                    if (_udpBlackhole.IsActive)
+                        continue;
+
                     if (MZRoamProtocol.TryParseAndVerifyHelloAck(
                         receiveBuffer.AsSpan(0, received),
                         _seed,
@@ -170,6 +231,7 @@ namespace MozUtil.Clients
                     {
                         SessionId = sessionId;
                         ConnectionKey = connKey;
+                        _pool?.SetSession(sessionId, connKey);
 
                         int ackPort = ((IPEndPoint)from).Port;
                         int idx = Array.IndexOf(ports, ackPort);
@@ -180,17 +242,170 @@ namespace MozUtil.Clients
                         // Ask for a probe on the proven port right away: an answer tells us this server confirms routes.
                         SendRouteOpen(ackPort, DateTime.UtcNow.Ticks);
 
-                        _remoteSocket.ReceiveTimeout = RelayReceiveTimeoutMs;
-                        _localSocket.ReceiveTimeout = RelayReceiveTimeoutMs;
-                        StartRelayThread("MZRoam client upstream", LoopLocalToRemote);
-                        StartRelayThread("MZRoam client downstream", LoopRemoteToLocal);
+                        if (_forcedClass == MPRoamRouteClass.Stream)
+                            SwitchRouteClass(MPRoamRouteClass.Stream, "forced by MOZ_MPROAM_FORCE");
+                        StartRelayThreads();
                         return true;
                     }
                 }
             }
 
+            if (_pool is { IsSessionReady: true })
+                return CompleteStreamFirstHandshake(MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds),
+                    GetOrUpdateBucketPorts(MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds)));
+
             Logger.Log("[MZRoam] Handshake timed out.");
             return false;
+        }
+
+        /// <summary>
+        /// A stream route created the session before UDP answered (UDP blocked or slow): data starts on the streams, and
+        /// the relay keeps opening the bucket's UDP ports. The server probes a route Open for a session without a UDP route,
+        /// and our Confirm makes that port the session's UDP route; traffic moves to UDP once it has answered long enough.
+        /// </summary>
+        private bool CompleteStreamFirstHandshake(long bucketIndex, int[] ports)
+        {
+            SessionId = _pool!.SessionId;
+            ConnectionKey = _pool.ConnectionKey;
+            _currentBucket = bucketIndex;
+            _portIndex = 0;
+            UsePort(ports[0]);
+            Logger.Log($"[MPRoam] Session 0x{SessionId:X8} established over a stream route; UDP port {ports[0]} is still unproven.");
+            SwitchRouteClass(MPRoamRouteClass.Stream, "session started on a stream route");
+            StartRelayThreads();
+            return true;
+        }
+
+        private void StartRelayThreads()
+        {
+            _remoteSocket!.ReceiveTimeout = RelayReceiveTimeoutMs;
+            _localSocket!.ReceiveTimeout = RelayReceiveTimeoutMs;
+            StartRelayThread("MZRoam client upstream", LoopLocalToRemote);
+            StartRelayThread("MZRoam client downstream", LoopRemoteToLocal);
+            if (_pool != null)
+                StartRelayThread("MPRoam route control", RouteControlLoop);
+        }
+
+        /// <summary>
+        /// Chooses the route class (failover, milestone 1): UDP until a send to its port stays unanswered for
+        /// <see cref="FailoverTicks"/>, then the stream routes. While on streams, route Opens keep testing UDP, and data
+        /// returns once UDP has answered for the hold time (3 s, doubled on each flap within 30 s, at most 60 s).
+        /// </summary>
+        private void RouteControlLoop()
+        {
+            while (Volatile.Read(ref _disposed) == 0)
+            {
+                Thread.Sleep(50);
+                long now = DateTime.UtcNow.Ticks;
+                long firstUnanswered = Volatile.Read(ref _firstUnansweredSendTicks);
+                bool udpFailing = firstUnanswered != 0 && now - firstUnanswered > FailoverTicks;
+                if (udpFailing)
+                    Volatile.Write(ref _udpAnsweredSinceTicks, 0);
+
+                MPRoamRouteClass current = RouteClass;
+                if (_forcedClass is { } forced)
+                {
+                    if (current != forced)
+                        SwitchRouteClass(forced, "forced by MOZ_MPROAM_FORCE");
+                }
+                else if (current == MPRoamRouteClass.Udp)
+                {
+                    if (udpFailing && _pool!.HasReadyConnection)
+                        SwitchRouteClass(MPRoamRouteClass.Stream, $"UDP port {Volatile.Read(ref _currentPort)} unanswered for {(now - firstUnanswered) / TimeSpan.TicksPerMillisecond} ms");
+                }
+                else if (!_pool!.HasReadyConnection)
+                {
+                    SwitchRouteClass(MPRoamRouteClass.Udp, "no stream route left");
+                }
+                else
+                {
+                    long answeredSince = Volatile.Read(ref _udpAnsweredSinceTicks);
+                    if (answeredSince != 0 && now - answeredSince >= _returnHoldTicks)
+                        SwitchRouteClass(MPRoamRouteClass.Udp, $"UDP answered for {(now - answeredSince) / TimeSpan.TicksPerMillisecond} ms");
+                }
+
+                // On streams no data goes to UDP, so route Opens keep testing the port (and drive port rotation).
+                if (RouteClass == MPRoamRouteClass.Stream && now - _lastStreamUdpOpenTicks >= StreamUdpOpenIntervalTicks)
+                {
+                    _lastStreamUdpOpenTicks = now;
+                    int port = Volatile.Read(ref _currentPort);
+                    if (port != 0)
+                    {
+                        SendRouteOpen(port, now);
+                        if (Volatile.Read(ref _firstUnansweredSendTicks) == 0)
+                            Volatile.Write(ref _firstUnansweredSendTicks, now);
+                    }
+                }
+
+                if (DebugLog && now - _lastStatsLogTicks >= TimeSpan.TicksPerSecond * 10)
+                {
+                    _lastStatsLogTicks = now;
+                    Logger.Log($"[MPRoam] class={RouteClass} udpPort={Volatile.Read(ref _currentPort)} {_pool!.DescribeState()}");
+                }
+            }
+        }
+
+        private void SwitchRouteClass(MPRoamRouteClass next, string reason)
+        {
+            long now = DateTime.UtcNow.Ticks;
+            MPRoamRouteClass previous = (MPRoamRouteClass)Interlocked.Exchange(ref _routeClass, (int)next);
+            if (previous == next)
+            {
+                _pool?.SetMode(next);
+                return;
+            }
+
+            if (next == MPRoamRouteClass.Udp)
+            {
+                _lastSwitchToUdpTicks = now;
+                Volatile.Write(ref _firstUnansweredSendTicks, 0);
+            }
+            else if (_lastSwitchToUdpTicks != 0)
+            {
+                // Back on streams soon after returning to UDP: UDP is flapping, so wait longer before the next return.
+                _returnHoldTicks = now - _lastSwitchToUdpTicks < FlapWindowTicks
+                    ? Math.Min(MaxReturnHoldTicks, _returnHoldTicks * 2)
+                    : InitialReturnHoldTicks;
+            }
+            Volatile.Write(ref _udpAnsweredSinceTicks, 0);
+            _pool?.SetMode(next);
+            RouteClassChanged?.Invoke(next);
+            Logger.Log($"[MPRoam] Route class {previous} -> {next}: {reason} (return hold {_returnHoldTicks / TimeSpan.TicksPerMillisecond} ms).");
+        }
+
+        /// <summary>
+        /// Whether the server answers this LiteNet packet (its first byte's low 5 bits are LiteNet's PacketProperty).
+        /// Pongs and ACKs get no answer: counting them made an idle connection look like failing UDP whenever the
+        /// client's Pong to a server ping happened to leave ~1 s of silence before the next server packet.
+        /// </summary>
+        private static bool ExpectsAnswer(byte liteNetFirstByte)
+        {
+            const int Ack = 2, Pong = 4;
+            int property = liteNetFirstByte & 0x1F;
+            return property != Ack && property != Pong;
+        }
+
+        /// <summary>Hands a packet that arrived on any route to the local LiteNet client.</summary>
+        private void SendToLiteNet(ReadOnlySpan<byte> liteNetPacket)
+        {
+            Socket? local = _localSocket;
+            if (local == null)
+                return;
+            try
+            {
+#if NET8_0_OR_GREATER
+                SocketAddress? clientAddress = _liteNetClientAddress;
+                if (clientAddress != null)
+                    local.SendTo(liteNetPacket, SocketFlags.None, clientAddress);
+#else
+                EndPoint? clientEp = _liteNetClientEndPoint;
+                if (clientEp != null)
+                    local.SendTo(liteNetPacket.ToArray(), SocketFlags.None, clientEp);
+#endif
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+            {
+            }
         }
 
         private const int RelayReceiveTimeoutMs = 1000;
@@ -258,6 +473,8 @@ namespace MozUtil.Clients
         private void SendRouteOpen(int port, long nowTicks)
         {
             _lastOpenSentTicks = nowTicks;
+            if (_udpBlackhole.IsActive)
+                return;
             Span<byte> open = stackalloc byte[MZRoamProtocol.RouteControlLength];
             MZRoamProtocol.WriteRouteControl(open, RouteControlKind.Open, _typeMask, _sessionMask, SessionId, 0);
             try
@@ -386,8 +603,26 @@ namespace MozUtil.Clients
 
                 long now = DateTime.UtcNow.Ticks;
                 SelectTargetPort(now);
-                if (Volatile.Read(ref _firstUnansweredSendTicks) == 0)
+
+                if (_pool != null)
+                {
+                    // Same MTU on every route (see MPRoamProtocol.MaxLiteNetPacket): LiteNet's jumbo probe must fail on
+                    // UDP too, or a switch to a stream route blackholes every full-size packet.
+                    if (received > MPRoamProtocol.MaxLiteNetPacket)
+                        continue;
+                    // On streams a packet that finds every queue full is dropped (LiteNet resends it), never sent on
+                    // the UDP path the client left. UDP is used only while no stream connection is ready.
+                    if (Volatile.Read(ref _routeClass) == (int)MPRoamRouteClass.Stream && _pool.HasReadyConnection)
+                    {
+                        _pool.TrySendData(buffer.AsSpan(headerLength, received));
+                        continue;
+                    }
+                }
+
+                if (ExpectsAnswer(buffer[headerLength]) && Volatile.Read(ref _firstUnansweredSendTicks) == 0)
                     Volatile.Write(ref _firstUnansweredSendTicks, now);
+                if (_udpBlackhole.IsActive)
+                    continue;
 
                 try
                 {
@@ -445,6 +680,9 @@ namespace MozUtil.Clients
                     continue;
                 }
 
+                if (_udpBlackhole.IsActive)
+                    continue;
+
                 ReadOnlySpan<byte> packet = buffer.AsSpan(0, received);
                 if (MZRoamProtocol.TryReadDataHeader(packet, _typeMask, _sessionMask, out uint sessionId))
                 {
@@ -452,7 +690,7 @@ namespace MozUtil.Clients
                         continue;
 
                     if (sourcePort == Volatile.Read(ref _currentPort))
-                        Volatile.Write(ref _firstUnansweredSendTicks, 0);
+                        MarkUdpAnswered();
 
                     try
                     {
@@ -485,11 +723,13 @@ namespace MozUtil.Clients
                     if (sourcePort == Volatile.Read(ref _pendingPort))
                         Volatile.Write(ref _probedPort, sourcePort);
                     else if (sourcePort == Volatile.Read(ref _currentPort))
-                        Volatile.Write(ref _firstUnansweredSendTicks, 0);
+                        MarkUdpAnswered();
                     else
                         continue;
 
                     MZRoamProtocol.WriteRouteControl(confirm, RouteControlKind.Confirm, _typeMask, _sessionMask, SessionId, probeId);
+                    if (DebugLog && _pool != null && sourcePort == Volatile.Read(ref _pendingPort))
+                        Logger.Log($"[MPRoam] Probe from UDP port {sourcePort}; confirming.");
                     try
                     {
                         remote.SendTo(confirm, SocketFlags.None, new IPEndPoint(_serverIp!, sourcePort));
@@ -505,11 +745,58 @@ namespace MozUtil.Clients
             }
         }
 
+        private void MarkUdpAnswered()
+        {
+            Volatile.Write(ref _firstUnansweredSendTicks, 0);
+            if (Volatile.Read(ref _udpAnsweredSinceTicks) == 0)
+                Volatile.Write(ref _udpAnsweredSinceTicks, DateTime.UtcNow.Ticks);
+        }
+
+        /// <summary>Test knob: drops all UDP (both ways), to simulate a network that blocks or loses UDP.</summary>
+        private readonly struct UdpBlackhole
+        {
+            private readonly long _startTicks;
+            private readonly long _endTicks;
+
+            private UdpBlackhole(long startTicks, long endTicks)
+            {
+                _startTicks = startTicks;
+                _endTicks = endTicks;
+            }
+
+            public bool IsActive
+            {
+                get
+                {
+                    if (_startTicks == 0)
+                        return false;
+                    long now = DateTime.UtcNow.Ticks;
+                    return now >= _startTicks && (_endTicks == 0 || now < _endTicks);
+                }
+            }
+
+            public static UdpBlackhole FromEnvironment()
+            {
+                long now = DateTime.UtcNow.Ticks;
+                if (Environment.GetEnvironmentVariable("MOZ_MPROAM_UDP_OFF") == "1")
+                    return new UdpBlackhole(1, 0);
+                if (!double.TryParse(Environment.GetEnvironmentVariable("MOZ_MPROAM_UDP_BLACKHOLE_AFTER"),
+                        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double after))
+                    return default;
+                double.TryParse(Environment.GetEnvironmentVariable("MOZ_MPROAM_UDP_BLACKHOLE_FOR"),
+                    System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double duration);
+                long start = now + (long)(after * TimeSpan.TicksPerSecond);
+                Logger.Log($"[MPRoam] Test: UDP blackholed {after} s after start{(duration > 0 ? $" for {duration} s" : string.Empty)}.");
+                return new UdpBlackhole(start, duration > 0 ? start + (long)(duration * TimeSpan.TicksPerSecond) : 0);
+            }
+        }
+
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
 
+            try { _pool?.Dispose(); } catch { }
             try { _cts.Cancel(); } catch { }
             try { _localSocket?.Dispose(); } catch { }
             try { _remoteSocket?.Dispose(); } catch { }

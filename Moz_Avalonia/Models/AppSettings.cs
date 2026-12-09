@@ -13,11 +13,20 @@ public sealed class AppSettings
     public string RoamSeed { get; set; } = string.Empty;
     public int RoamPortCount { get; set; } = 10;
     public int RoamIntervalSeconds { get; set; } = 10;
+    /// <summary>MPRoam stream connection lifetime range (seconds); max 0 = never rotate.</summary>
+    public int StreamRotateMinSeconds { get; set; } = 30;
+    public int StreamRotateMaxSeconds { get; set; } = 120;
+    /// <summary>MPRoam WebSocket route path on the server's HTTP port (empty = none).</summary>
+    public string StreamWsPath { get; set; } = "/mproam";
+    /// <summary>MPRoam raw TCP route port (0 = none).</summary>
+    public int StreamTcpPort { get; set; }
     public string VlessUuid { get; set; } = VlessDefaults.DefaultUuid;
     public string VlessPath { get; set; } = VlessDefaults.DefaultWsPath;
     public bool UseHttpProxy { get; set; }
     public bool ForceSymmetric { get; set; }
     public bool AggressivePortScan { get; set; }
+    /// <summary>Tune congestion control for links with hundreds of ms of delay jitter (see NetPeer.HighJitterPath).</summary>
+    public bool HighJitterLink { get; set; }
     public bool SkipStun { get; set; }
     // Legacy global setting retained only for one-time migration to per-profile startup.
     public bool AutoConnectSavedProfiles { get; set; }
@@ -43,6 +52,17 @@ public sealed class AppSettings
     public Dictionary<string, EasyServerStats> EasyServerStats { get; set; } = new();
     public bool AndroidTunRecoveryNoticeSeen { get; set; }
     public SplitTunnelSettings SplitTunnel { get; set; } = new();
+    /// <summary>Settings page "Connection settings": client-side tuning that applies to every connection.</summary>
+    public ConnectionTuningSettings ConnectionTuning { get; set; } = new();
+}
+
+/// <summary>Client-side connection tuning from the settings page (applies to every connection, simple and advanced).</summary>
+public sealed class ConnectionTuningSettings
+{
+    /// <summary>High-jitter link mode for all connections (a profile can also turn it on just for itself).</summary>
+    public bool HighJitterLink { get; set; }
+
+    public ConnectionTuningSettings Clone() => new() { HighJitterLink = HighJitterLink };
 }
 
 public sealed class ConnectionProfile
@@ -57,11 +77,20 @@ public sealed class ConnectionProfile
     public string RoamSeed { get; set; } = string.Empty;
     public int RoamPortCount { get; set; } = 10;
     public int RoamIntervalSeconds { get; set; } = 10;
+    /// <summary>MPRoam stream connection lifetime range (seconds); max 0 = never rotate.</summary>
+    public int StreamRotateMinSeconds { get; set; } = 30;
+    public int StreamRotateMaxSeconds { get; set; } = 120;
+    /// <summary>MPRoam WebSocket route path on the server's HTTP port (empty = none).</summary>
+    public string StreamWsPath { get; set; } = "/mproam";
+    /// <summary>MPRoam raw TCP route port (0 = none).</summary>
+    public int StreamTcpPort { get; set; }
     public string VlessUuid { get; set; } = string.Empty;
     public string VlessPath { get; set; } = string.Empty;
     public bool UseHttpProxy { get; set; }
     public bool ForceSymmetric { get; set; }
     public bool AggressivePortScan { get; set; }
+    /// <summary>Tune congestion control for links with hundreds of ms of delay jitter (see NetPeer.HighJitterPath).</summary>
+    public bool HighJitterLink { get; set; }
     public bool SkipStun { get; set; }
     public bool AutoConnectAtLaunch { get; set; }
     public string? ServerAlias { get; set; }

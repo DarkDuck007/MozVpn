@@ -16,6 +16,17 @@ namespace MozUtil.NatUtils
         public int RoamPortCount { get; init; } = MZRoamProtocol.DefaultPortCount;
         public int RoamIntervalSeconds { get; init; } = MZRoamProtocol.DefaultIntervalSeconds;
         public string? Alias { get; init; }
+        /// <summary>MPRoam stream route specs (<c>tcp=</c> / <c>ws=</c> parameters), resolved by <see cref="MPRoamEndpoint.TryParse"/>.</summary>
+        public IReadOnlyList<string> StreamRouteSpecs { get; init; } = Array.Empty<string>();
+        /// <summary>MPRoam stream connections in total (0 = default).</summary>
+        public int StreamConnectionCount { get; init; }
+        /// <summary>MPRoam stream connection lifetime in seconds (0 = never rotate).</summary>
+        /// <summary>
+        /// Stream connection lifetime range from <c>rotate=min-max</c> (or <c>rotate=N</c>: N ± 25%, <c>rotate=0</c>: off);
+        /// -1 when the line does not say (the client's own setting applies).
+        /// </summary>
+        public int StreamRotateMinSeconds { get; init; } = -1;
+        public int StreamRotateMaxSeconds { get; init; } = -1;
 
         public bool HasRoamSeed => !string.IsNullOrWhiteSpace(RoamSeed);
     }
@@ -375,6 +386,9 @@ namespace MozUtil.NatUtils
             int portCount = DefaultPortCount;
             int intervalSeconds = DefaultIntervalSeconds;
             string? alias = null;
+            var streamRoutes = new List<string>();
+            int streamConnections = 0;
+            int rotateMin = -1, rotateMax = -1;
 
             if (trimmed.Contains('|'))
             {
@@ -410,9 +424,28 @@ namespace MozUtil.NatUtils
                         intervalSeconds = iv;
                     else if (key.Equals("alias", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(val))
                         alias = val;
+                    else if ((key.Equals("tcp", StringComparison.OrdinalIgnoreCase) || key.Equals("ws", StringComparison.OrdinalIgnoreCase)) &&
+                             !string.IsNullOrWhiteSpace(val))
+                        streamRoutes.Add(key.ToLowerInvariant() + "=" + val);
+                    else if (key.Equals("conns", StringComparison.OrdinalIgnoreCase) && int.TryParse(val, out int sc) && sc > 0)
+                        streamConnections = sc;
+                    else if (key.Equals("rotate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string[] range = val.Split('-', 2);
+                        if (range.Length == 2 && int.TryParse(range[0], out int lo) && int.TryParse(range[1], out int hi) && lo >= 0 && hi >= lo)
+                        {
+                            rotateMin = lo;
+                            rotateMax = hi;
+                        }
+                        else if (range.Length == 1 && int.TryParse(val, out int rs) && rs >= 0)
+                        {
+                            rotateMin = rs * 3 / 4;
+                            rotateMax = rs * 5 / 4;
+                        }
+                    }
                 }
 
-                if (seed != null)
+                if (seed != null || streamRoutes.Count > 0)
                 {
                     address = uri.GetLeftPart(UriPartial.Path);
                 }
@@ -428,7 +461,11 @@ namespace MozUtil.NatUtils
                 RoamSeed = seed,
                 RoamPortCount = portCount,
                 RoamIntervalSeconds = intervalSeconds,
-                Alias = alias
+                Alias = alias,
+                StreamRouteSpecs = streamRoutes,
+                StreamConnectionCount = streamConnections,
+                StreamRotateMinSeconds = rotateMin,
+                StreamRotateMaxSeconds = rotateMax
             };
         }
 

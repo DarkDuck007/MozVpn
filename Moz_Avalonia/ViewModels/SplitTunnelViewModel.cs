@@ -167,6 +167,9 @@ public partial class SplitTunnelViewModel : ViewModelBase
     [ObservableProperty] private bool isDomainIncludeMode;
     [ObservableProperty] private bool bypassLan;
     [ObservableProperty] private bool killSwitch;
+    /// <summary>Connection settings: high-jitter link mode for every connection.</summary>
+    [ObservableProperty] private bool highJitterLink;
+    private readonly ConnectionTuningSettings _tuning;
 
     [ObservableProperty] private string appSearchQuery = string.Empty;
     [ObservableProperty] private bool showRunningOnly;
@@ -181,9 +184,11 @@ public partial class SplitTunnelViewModel : ViewModelBase
     public ObservableCollection<SplitAppItemViewModel> FilteredApps { get; } = [];
     public ObservableCollection<SplitDictionaryItemViewModel> Dictionaries { get; } = [];
 
-    public SplitTunnelViewModel(SplitTunnelSettings current)
+    public SplitTunnelViewModel(SplitTunnelSettings current, ConnectionTuningSettings? tuning = null)
     {
         _working = current.Clone();
+        _tuning = tuning?.Clone() ?? new ConnectionTuningSettings();
+        highJitterLink = _tuning.HighJitterLink;
         _working.EnsureDefaultDictionaries();
         Dictionaries.CollectionChanged += (_, e) =>
         {
@@ -230,7 +235,12 @@ public partial class SplitTunnelViewModel : ViewModelBase
     }
 
     /// <summary>Returns true when any persisted setting differs from the initial snapshot.</summary>
-    public bool HasUnsavedChanges
+    public bool HasUnsavedChanges => HasSplitTunnelChanges || HighJitterLink != _tuning.HighJitterLink;
+
+    public ConnectionTuningSettings BuildTuning() => new() { HighJitterLink = HighJitterLink };
+
+    /// <summary>True when a TUN / split-tunnel setting changed (those need the tunnel restarted).</summary>
+    public bool HasSplitTunnelChanges
     {
         get
         {

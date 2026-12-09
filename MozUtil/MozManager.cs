@@ -48,15 +48,18 @@ namespace MozUtil
         private readonly int _roamPortCount;
         private readonly int _roamIntervalSeconds;
         private MZRoamClientRelay? _roamRelay;
+        private readonly MozServerDescriptor? _descriptor;
 
         public MozManager(string ServerHost, byte MaxChannels, string StunServerAddress, int SocksPort = 63600,
            int HttpPort = 63700,
            int HolePunchTimeout = 10000, bool IsServerLocal = false, TransportMode ConnectionMode = TransportMode.LiteNet,
            bool useProxy = false, string? proxyAddress = null, bool ForceActSymmetric = false, bool SkipStun = false,
            string? stunSpoofLocalAddr = null, string? stunSpoofPublicAddr = null, STUNNATType? stunSpoofNatType = null,
-           string? roamSeed = null, int roamPortCount = 0, int roamIntervalSeconds = 0)
+           string? roamSeed = null, int roamPortCount = 0, int roamIntervalSeconds = 0,
+           int streamRotateMinSeconds = -1, int streamRotateMaxSeconds = -1)
         {
             var descriptor = MZRoamProtocol.ParseServerLine(ServerHost);
+            _descriptor = descriptor;
             ServerURL = descriptor?.Address ?? ServerHost;
             ChannelCount = MaxChannels;
             _SocksPort = SocksPort;
@@ -76,7 +79,41 @@ namespace MozUtil
             _roamSeed = !string.IsNullOrWhiteSpace(roamSeed) ? roamSeed.Trim() : descriptor?.RoamSeed;
             _roamPortCount = roamPortCount > 0 ? roamPortCount : (descriptor?.RoamPortCount ?? MZRoamProtocol.DefaultPortCount);
             _roamIntervalSeconds = roamIntervalSeconds > 0 ? roamIntervalSeconds : (descriptor?.RoamIntervalSeconds ?? MZRoamProtocol.DefaultIntervalSeconds);
+
+            // MPRoam connection rotation: the server line's rotate= wins, then the caller's setting, then 30-120 s.
+            if (descriptor is { StreamRotateMaxSeconds: >= 0 })
+                (_streamRotateMin, _streamRotateMax) = (descriptor.StreamRotateMinSeconds, descriptor.StreamRotateMaxSeconds);
+            else if (streamRotateMaxSeconds >= 0)
+                (_streamRotateMin, _streamRotateMax) = (Math.Max(0, streamRotateMinSeconds), streamRotateMaxSeconds);
+            else
+                (_streamRotateMin, _streamRotateMax) = (MPRoamProtocol.DefaultRotateMinSeconds, MPRoamProtocol.DefaultRotateMaxSeconds);
         }
+
+        private readonly int _streamRotateMin;
+        private readonly int _streamRotateMax;
+        /// <summary>MPRoam stream route endpoints from the server line (<c>tcp=</c> / <c>ws=</c>); empty for plain MZRoam.</summary>
+        private List<MPRoamEndpoint> BuildStreamRouteEndpoints(string host)
+        {
+            var endpoints = new List<MPRoamEndpoint>();
+            if (_descriptor == null)
+                return endpoints;
+            bool tls = false;
+            int httpPort = 80;
+            if (Uri.TryCreate(ServerURL, UriKind.Absolute, out Uri? serverUri))
+            {
+                tls = serverUri.Scheme == Uri.UriSchemeHttps;
+                httpPort = serverUri.Port;
+            }
+            foreach (string spec in _descriptor.StreamRouteSpecs)
+            {
+                if (MPRoamEndpoint.TryParse(spec, host, httpPort, tls, out MPRoamEndpoint endpoint))
+                    endpoints.Add(endpoint);
+                else
+                    Logger.Log($"[MPRoam] Ignoring invalid stream route '{spec}'.");
+            }
+            return endpoints;
+        }
+
         public NetStatistics? LiteNetStats
         {
             get
@@ -96,6 +133,25 @@ namespace MozUtil
 
         //public event EventHandler<StatusUpdate>? StatusUpdated;
         public int symmetricConnectionClientCount { get; set; } = 100;
+        private volatile bool _highJitterLink;
+
+        /// <summary>
+        /// Tune congestion control for links with hundreds of ms of delay jitter (both directions). Can be changed
+        /// while connected; it applies at once.
+        /// </summary>
+        public bool HighJitterLink
+        {
+            get => _highJitterLink;
+            set
+            {
+                _highJitterLink = value;
+                if (MClient != null)
+                    MClient.HighJitterPath = value;
+            }
+        }
+
+        /// <summary>The connection's ping RTTs show sustained high jitter while the mode is off (once per connection).</summary>
+        public event EventHandler<JitterReport>? HighJitterSuggested;
 
         private int _SocksPort;
         public int SocksPort { get { return _SocksPort; } }
@@ -261,8 +317,17 @@ namespace MozUtil
                     StatusUpdated?.Invoke(this, StatusResult.UDPConnecting);
                     _roamRelay?.Dispose();
                     string host = LocalMode ? "127.0.0.1" : MZRoamProtocol.ExtractHost(ServerURL);
-                    var relay = new MZRoamClientRelay(host, _roamSeed, _roamPortCount, _roamIntervalSeconds);
+                    var streamEndpoints = BuildStreamRouteEndpoints(host);
+                    var relay = new MZRoamClientRelay(host, _roamSeed, _roamPortCount, _roamIntervalSeconds,
+                        streamEndpoints: streamEndpoints,
+                        streamOptions: new MozUtil.Clients.MPRoam.StreamRoutePoolOptions
+                        {
+                            ConnectionCount = _descriptor?.StreamConnectionCount > 0 ? _descriptor.StreamConnectionCount : MPRoamProtocol.DefaultConnectionCount,
+                            RotateMinSeconds = _streamRotateMin,
+                            RotateMaxSeconds = _streamRotateMax
+                        });
                     _roamRelay = relay;
+                    relay.RouteClassChanged += routeClass => MClient?.SetReorderTolerantPath(routeClass == MPRoamRouteClass.Stream);
 
                     bool handshaked = await relay.InitializeAndHandshakeAsync(HolePunchingTimeout, CTS.Token);
                     if (!handshaked || relay.LocalRelayEndPoint == null || string.IsNullOrEmpty(relay.ConnectionKey))
@@ -468,6 +533,9 @@ namespace MozUtil
                         MClient.HttpKeepAliveRequested += MClient_HttpKeepAliveRequested;
                     }
                     MClient.symmetricConnectionClientCount = symmetricConnectionClientCount;
+                    MClient.HighJitterPath = HighJitterLink;
+                    MClient.HighJitterSuggested += (sender, e) => HighJitterSuggested?.Invoke(this, e);
+                    MClient.SetReorderTolerantPath(_roamRelay?.RouteClass == MPRoamRouteClass.Stream);
                     await MClient.Start(udpInfo, stunResult.NATType);
                     //StatusUpdated?.Invoke(this, StatusResult.Disconnected);
                 }
@@ -483,6 +551,8 @@ namespace MozUtil
                     MClient.LatencyUpdate += (sender, e) => { LatencyUpdated?.Invoke(sender, e); };
                     MClient.StatusUpdate += (sender, e) => { StatusUpdated?.Invoke(sender, e); };
                     MClient.symmetricConnectionClientCount = symmetricConnectionClientCount;
+                    MClient.HighJitterPath = HighJitterLink;
+                    MClient.HighJitterSuggested += (sender, e) => HighJitterSuggested?.Invoke(this, e);
                     await MClient.Start(udpInfo, stunResult.NATType);
                 }
             }

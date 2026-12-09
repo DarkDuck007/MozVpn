@@ -24,6 +24,10 @@ public sealed class EasyServer
     [JsonPropertyName("vlessUuid")] public string? VlessUuid { get; set; }
     [JsonPropertyName("vlessPath")] public string? VlessPath { get; set; }
     [JsonPropertyName("httpProxy")] public string? HttpProxy { get; set; }
+    /// <summary>MPRoam WebSocket route path (defaults to /mproam for MPRoam entries).</summary>
+    [JsonPropertyName("wsPath")] public string? WsPath { get; set; }
+    /// <summary>MPRoam raw TCP route port (0 = none).</summary>
+    [JsonPropertyName("tcpPort")] public int TcpPort { get; set; }
     [JsonPropertyName("stunSpoofLocalAddr")] public string? StunSpoofLocalAddr { get; set; }
     [JsonPropertyName("stunSpoofPublicAddr")] public string? StunSpoofPublicAddr { get; set; }
     [JsonPropertyName("stunSpoofNatType")] public string? StunSpoofNatType { get; set; }
@@ -35,6 +39,7 @@ public sealed class EasyServer
     {
         "Reliable" => "UDP",
         "MZRoam" => "Roam",
+        "MPRoam" => "MPRoam",
         _ => Protocol
     };
 
@@ -52,6 +57,8 @@ public sealed class EasyServer
         RoamIntervalSeconds = Math.Clamp(RoamIntervalSeconds, 1, 3600),
         VlessUuid = VlessUuid ?? string.Empty,
         VlessPath = VlessPath ?? string.Empty,
+        StreamWsPath = WsPath ?? (Protocol == "MPRoam" ? "/mproam" : string.Empty),
+        StreamTcpPort = Math.Clamp(TcpPort, 0, 65535),
         HttpProxy = HttpProxy ?? string.Empty,
         UseHttpProxy = !string.IsNullOrWhiteSpace(HttpProxy),
         StunSpoofLocalAddr = StunSpoofLocalAddr,
@@ -75,7 +82,7 @@ internal partial class EasyServerJsonContext : JsonSerializerContext
 public static class EasyServerCatalog
 {
 
-    private static readonly string[] KnownProtocols = ["Reliable", "VoM", "MZRoam", "TCP", "Unreliable", "BALETUN"];
+    private static readonly string[] KnownProtocols = ["Reliable", "VoM", "MZRoam", "MPRoam", "TCP", "Unreliable", "BALETUN"];
 
     public static IReadOnlyList<EasyServer> Load()
     {

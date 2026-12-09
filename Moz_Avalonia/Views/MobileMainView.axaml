@@ -274,6 +274,24 @@
                         <TextBox Text="{Binding RoamIntervalSeconds}" Padding="6" />
                       </StackPanel>
                     </Grid>
+                    <StackPanel Spacing="8" IsVisible="{Binding IsMPRoamSelected}">
+                      <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+                        <StackPanel>
+                          <TextBlock Text="WebSocket (path or URL)" Classes="muted" FontSize="11" />
+                          <TextBox Text="{Binding StreamWsPath}" PlaceholderText="/mproam or wss://host/mproam" Padding="6" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                          <TextBlock Text="TCP port (0 = none)" Classes="muted" FontSize="11" />
+                          <TextBox Text="{Binding StreamTcpPort}" Padding="6" />
+                        </StackPanel>
+                      </Grid>
+                      <TextBlock Text="Connection rotation (s, max 0 = off)" Classes="muted" FontSize="11" TextWrapping="Wrap" />
+                      <Grid ColumnDefinitions="*,Auto,*" ColumnSpacing="6">
+                        <TextBox Text="{Binding StreamRotateMinSeconds}" Padding="6" />
+                        <TextBlock Grid.Column="1" Text="to" Classes="muted" FontSize="11" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="2" Text="{Binding StreamRotateMaxSeconds}" Padding="6" />
+                      </Grid>
+                    </StackPanel>
                   </StackPanel>
 
                   <StackPanel Spacing="8" IsVisible="{Binding IsVoMSelected}">
@@ -286,6 +304,7 @@
                   <CheckBox Content="Symmetric" IsChecked="{Binding ForceSymmetric}" IsVisible="{Binding !IsMZRoamSelected}" />
                   <CheckBox Content="Aggressive ports" IsChecked="{Binding AggressivePortScan}" IsVisible="{Binding !IsMZRoamSelected}" />
                   <CheckBox Content="Skip STUN" IsChecked="{Binding SkipStun}" IsVisible="{Binding !IsMZRoamSelected}" />
+                  <CheckBox Content="High-jitter link" IsChecked="{Binding HighJitterLink}" />
                   <CheckBox Content="Auto-connect at launch" IsChecked="{Binding AutoConnectProfile}" />
                   
                   <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6" Margin="0,6,0,0">

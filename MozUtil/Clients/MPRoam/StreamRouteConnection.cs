@@ -1,0 +1,266 @@
+using System;
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Threading;
+using MozUtil.NatUtils;
+
+namespace MozUtil.Clients.MPRoam
+{
+    /// <summary>What a session needs from one of its stream route connections, on either end.</summary>
+    public interface IStreamRoute
+    {
+        int Id { get; }
+        bool IsClosed { get; }
+        /// <summary>Draining routes take no new data (rotation: the client is about to close it).</summary>
+        bool IsDraining { get; }
+        int QueuedBytes { get; }
+        /// <summary><see cref="Stopwatch"/> timestamp of the last frame received (the client pings every route each second).</summary>
+        long LastReceiveTimestamp { get; }
+        /// <summary>Queues a data frame up to the normal queue limit, or up to the hard cap when <paramref name="overflow"/>.</summary>
+        bool TrySendData(ReadOnlySpan<byte> liteNetPacket, bool overflow = false);
+        bool TrySendControl(MPRoamControlKind kind, long value = 0);
+        /// <summary>Head-of-line delay probe of this connection (scheduling skips stalled ones).</summary>
+        StreamRouteProbe Probe { get; }
+        void Close(string reason);
+    }
+
+    /// <summary>
+    /// One stream route connection after its Hello/HelloAck: a writer thread that drains a bounded queue of encoded
+    /// frames, coalescing them into one write (one WebSocket message), and a reader thread that hands received frames
+    /// to the owner. Used by the client for every route and by the server for raw TCP routes.
+    /// </summary>
+    public sealed class StreamRouteConnection : IStreamRoute, IDisposable
+    {
+        public delegate void ControlHandler(StreamRouteConnection connection, MPRoamControlKind kind, long value);
+
+        private readonly StreamRouteChannel _channel;
+        private readonly byte _typeMask;
+        private readonly StreamRoutePool.DataHandler _onData;
+        private readonly ControlHandler? _onControl;
+        private readonly Action<StreamRouteConnection, string> _onClosed;
+        private readonly ConcurrentQueue<(byte[] Buffer, int Length)> _queue = new();
+        private readonly SemaphoreSlim _signal = new(0, int.MaxValue);
+        private int _queuedBytes;
+        private int _closed;
+        private volatile bool _draining;
+
+        public StreamRouteConnection(int id, string description, StreamRouteChannel channel, byte typeMask,
+            StreamRoutePool.DataHandler onData, Action<StreamRouteConnection, string> onClosed, ControlHandler? onControl = null)
+        {
+            Id = id;
+            Description = description;
+            _channel = channel;
+            _typeMask = typeMask;
+            _onData = onData;
+            _onClosed = onClosed;
+            _onControl = onControl;
+            long now = Stopwatch.GetTimestamp();
+            OpenedTimestamp = now;
+            LastReceiveTimestamp = now;
+        }
+
+        public int Id { get; }
+        public string Description { get; }
+        public long OpenedTimestamp { get; }
+        public long LastReceiveTimestamp;
+        /// <summary>Last data frame received (pings excluded): when a draining connection has gone quiet.</summary>
+        public long LastDataTimestamp;
+        long IStreamRoute.LastReceiveTimestamp => Volatile.Read(ref LastReceiveTimestamp);
+        public long LastPingTimestamp;
+        public StreamRouteProbe Probe { get; } = new();
+        /// <summary>Smoothed ping RTT in milliseconds (0 until the first pong).</summary>
+        public double RttMs;
+        public bool IsDraining => _draining;
+        public long DrainStartedTimestamp { get; private set; }
+        /// <summary>When this connection should be replaced (rotation); 0 = never.</summary>
+        public long ReplaceAtTimestamp { get; set; }
+        public bool IsClosed => Volatile.Read(ref _closed) != 0;
+        public int QueuedBytes => Volatile.Read(ref _queuedBytes);
+        public long BytesSent;
+        public long BytesReceived;
+        public string CloseReason { get; private set; } = string.Empty;
+
+        public void Start()
+        {
+            StartThread($"MPRoam conn {Id} writer", WriteLoop);
+            StartThread($"MPRoam conn {Id} reader", () =>
+            {
+                // A reader that dies must take the connection with it: a half-dead route keeps getting data that
+                // never arrives (found when a handler threw on the server).
+                try { ReadLoop(); }
+                finally { Close("reader stopped"); }
+            });
+        }
+
+        private static void StartThread(string name, Action loop)
+        {
+            var thread = new Thread(() =>
+            {
+                try { loop(); }
+                catch (Exception ex) { Logger.Log($"[MPRoam] {name} stopped: {ex.Message}"); }
+            }, 256 * 1024)
+            {
+                IsBackground = true,
+                Name = name
+            };
+            thread.Start();
+        }
+
+        /// <summary>Queues a LiteNet packet as a data frame. False when the connection is closed, draining or its queue is full.</summary>
+        public bool TrySendData(ReadOnlySpan<byte> liteNetPacket, bool overflow = false)
+        {
+            if (_draining)
+                return false;
+            Span<byte> header = stackalloc byte[MPRoamProtocol.DataHeaderLength];
+            MPRoamProtocol.WriteDataHeader(header, _typeMask);
+            return TryEnqueue(header, liteNetPacket,
+                overflow ? MPRoamProtocol.ConnectionOverflowLimitBytes : MPRoamProtocol.ConnectionQueueLimitBytes);
+        }
+
+        /// <summary>Control frames ignore the drain flag and get extra queue room so data cannot starve them.</summary>
+        public bool TrySendControl(MPRoamControlKind kind, long value = 0)
+        {
+            Span<byte> frame = stackalloc byte[16];
+            int length = MPRoamProtocol.WriteControl(frame, _typeMask, kind, value);
+            if (!TryEnqueue(frame.Slice(0, length), ReadOnlySpan<byte>.Empty, MPRoamProtocol.ConnectionOverflowLimitBytes + 4096))
+                return false;
+            if (kind == MPRoamControlKind.Ping)
+                Probe.OnPingSent(value);
+            return true;
+        }
+
+        private bool TryEnqueue(ReadOnlySpan<byte> prefix, ReadOnlySpan<byte> body, int limit)
+        {
+            if (IsClosed)
+                return false;
+            int encodedLength = StreamRouteChannel.MaxFrameOverhead + prefix.Length + body.Length;
+            if (Volatile.Read(ref _queuedBytes) + encodedLength > limit)
+                return false;
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(encodedLength);
+            StreamRouteChannel.EncodeFrame(prefix, body, buffer);
+            Interlocked.Add(ref _queuedBytes, encodedLength);
+            _queue.Enqueue((buffer, encodedLength));
+            _signal.Release();
+            return true;
+        }
+
+        /// <summary>Client side of rotation: tell the server to stop scheduling here, then take no new data.</summary>
+        public void BeginDrain()
+        {
+            if (_draining)
+                return;
+            TrySendControl(MPRoamControlKind.Drain);
+            DrainStartedTimestamp = Stopwatch.GetTimestamp();
+            _draining = true;
+        }
+
+        private void WriteLoop()
+        {
+            int reserve = StreamRouteChannel.BatchHeaderReserve;
+            byte[] batch = new byte[reserve + StreamRouteChannel.MaxBatchBytes];
+            while (!IsClosed)
+            {
+                if (!_signal.Wait(500))
+                    continue;
+
+                int used = 0;
+                while (_queue.TryPeek(out var item))
+                {
+                    if (used > 0 && used + item.Length > StreamRouteChannel.MaxBatchBytes)
+                        break;
+                    _queue.TryDequeue(out item);
+                    // The semaphore counts frames; the first one was taken by Wait above.
+                    if (used > 0)
+                        _signal.Wait(0);
+                    Buffer.BlockCopy(item.Buffer, 0, batch, reserve + used, item.Length);
+                    used += item.Length;
+                    Interlocked.Add(ref _queuedBytes, -item.Length);
+                    ArrayPool<byte>.Shared.Return(item.Buffer);
+                }
+
+                if (used == 0)
+                    continue;
+                try
+                {
+                    _channel.WriteBatch(batch, reserve, used);
+                    Interlocked.Add(ref BytesSent, used);
+                }
+                catch (Exception ex)
+                {
+                    Close($"write failed: {ex.Message}");
+                    break;
+                }
+            }
+
+            while (_queue.TryDequeue(out var left))
+                ArrayPool<byte>.Shared.Return(left.Buffer);
+        }
+
+        private void ReadLoop()
+        {
+            byte[] frame = new byte[MPRoamProtocol.MaxFrameLength];
+            while (!IsClosed)
+            {
+                int length;
+                try
+                {
+                    length = _channel.ReadFrame(frame);
+                }
+                catch (Exception ex)
+                {
+                    Close($"read failed: {ex.Message}");
+                    break;
+                }
+                if (length < 0)
+                {
+                    Close("closed by the peer");
+                    break;
+                }
+
+                Volatile.Write(ref LastReceiveTimestamp, Stopwatch.GetTimestamp());
+                Interlocked.Add(ref BytesReceived, length);
+                ReadOnlySpan<byte> span = frame.AsSpan(0, length);
+
+                if (MPRoamProtocol.IsData(span, _typeMask))
+                {
+                    Volatile.Write(ref LastDataTimestamp, LastReceiveTimestamp);
+                    _onData(span.Slice(MPRoamProtocol.DataHeaderLength));
+                    continue;
+                }
+
+                if (MPRoamProtocol.TryReadControl(span, _typeMask, out MPRoamControlKind kind, out long value))
+                {
+                    switch (kind)
+                    {
+                        case MPRoamControlKind.Ping:
+                            TrySendControl(MPRoamControlKind.Pong, value);
+                            break;
+                        case MPRoamControlKind.Pong:
+                            double sample = Probe.OnPong(value, Stopwatch.GetTimestamp());
+                            if (sample >= 0)
+                                RttMs = RttMs <= 0 ? sample : RttMs * 0.875 + sample * 0.125;
+                            break;
+                        case MPRoamControlKind.Drain:
+                            // The peer is rotating this connection away: stop scheduling on it.
+                            _draining = true;
+                            break;
+                    }
+                    _onControl?.Invoke(this, kind, value);
+                }
+            }
+        }
+
+        public void Close(string reason)
+        {
+            if (Interlocked.Exchange(ref _closed, 1) != 0)
+                return;
+            CloseReason = reason;
+            try { _channel.Dispose(); } catch { }
+            try { _signal.Release(); } catch { }
+            _onClosed(this, reason);
+        }
+
+        public void Dispose() => Close("disposed");
+    }
+}

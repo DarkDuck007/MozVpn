@@ -53,6 +53,7 @@ namespace DirtySocksASP
                   //   System.Threading.Thread.Sleep(2);
                   //}
                   //LiteNetManager.GetPeerById(MPacket.PeerID).Send(MPacket.RawData, MPacket.StartIndex, MPacket.Length, MPacket.ChannelID, DeliveryMethod.ReliableOrdered);
+                  await WaitForSendRoomAsync().ConfigureAwait(false);
                   DataAvailable?.Invoke(this, MPacket);
                }
                catch (Exception)
@@ -82,6 +83,28 @@ namespace DirtySocksASP
          DataAvailable?.Invoke(this, MPacket);
          this.Close();
       }
+      /// <summary>Packets a stream may have waiting in its LiteNet reliable queue before its reader stops reading.</summary>
+      internal const int SendQueueLimit = 100;
+
+      /// <summary>
+      /// Backpressure without holding a thread: this loop runs on the thread pool, and the old blocking wait
+      /// (Thread.Sleep while the queue was full) held one pool thread per busy download. On a 2-core server eight
+      /// parallel downloads starved the pool, so the Kestrel WebSocket writers of MPRoam stream routes could not run,
+      /// no ACKs came back, and the queues never drained: 2-6 s stalls until the pool grew (and slow new connections
+      /// on any transport, since connects and request writes wait for the same pool).
+      /// </summary>
+      private async ValueTask WaitForSendRoomAsync()
+      {
+         while (true)
+         {
+            NetPeer? peer = LiteNetManager.GetPeerById(PeerID);
+            if (peer == null || peer.ConnectionState != ConnectionState.Connected ||
+                peer.GetPacketsCountInReliableQueue(BoundChannelID, true) <= SendQueueLimit)
+               return;
+            await Task.Delay(2).ConfigureAwait(false);
+         }
+      }
+
       public async Task SendDataToServerAsync(ArraySegment<byte> Data) //Send data from client to server
       {
          try

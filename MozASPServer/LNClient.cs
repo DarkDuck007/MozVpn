@@ -28,6 +28,21 @@ namespace DirtySocksASP
       int SrvLocalPort { get; set; }
       private byte MaxChannels = 64;
       NetManager? _Server;
+      private volatile bool _reorderTolerantPath;
+
+      /// <summary>MPRoam: downstream goes over striped stream routes (see NetPeer.ReorderTolerantPath).</summary>
+      public void SetReorderTolerantPath(bool tolerant)
+      {
+         _reorderTolerantPath = tolerant;
+         NetManager? server = _Server;
+         if (server == null)
+            return;
+         // Not ConnectedPeerList: it refills one shared list, and stream reader threads call this concurrently.
+         var peers = new List<NetPeer>(1);
+         server.GetPeersNonAlloc(peers, ConnectionState.Connected);
+         foreach (NetPeer peer in peers)
+            peer.ReorderTolerantPath = tolerant;
+      }
       public NetManager? LiteNetManager { get { return _Server; } }
       readonly List<NetPeer> _Peers = new List<NetPeer>();
       HttpContext? _context;
@@ -150,6 +165,7 @@ namespace DirtySocksASP
             SenderCongestionControl = StaticServers.SenderCongestionControl,
          };
          _Server.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, 0);
+         StartCongestionDebugLog();
          _lastTransportBytesSent = _Server.Statistics.BytesSent;
          IdleTransportGuardTimer.Start();
 
@@ -188,10 +204,12 @@ namespace DirtySocksASP
             long bytes = srv.Statistics.BytesSent;
             long delta = bytes - _ccDebugLastBytes;
             _ccDebugLastBytes = bytes;
-            if (delta < 64 * 1024) return;
-            foreach (var p in srv.ConnectedPeerList)
-               Logger.Log($"[CC] peer {p.Id} sent={delta * 2 / 1024}KB/s state={p.CongestionState} cwnd={p.CongestionWindow:F0} inflight={p.CongestionInFlight} " +
-                          $"bw={p.CongestionBandwidthMbit:F1}Mbit minrtt={p.CongestionMinRtt:F1} srtt={p.SmoothedAckRtt:F1} rtx={p.CongestionRetransmits} fast={p.CongestionFastRetransmits} mtu={p.Mtu}");
+            if (delta <= 0) return;
+            var peers = new List<NetPeer>(1);
+            srv.GetPeersNonAlloc(peers, ConnectionState.Connected);
+            foreach (var p in peers)
+               Logger.Log($"[CC] t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} sent={delta * 2 / 1024}KB/s state={p.CongestionState} cwnd={p.CongestionWindow:F0} inflight={p.CongestionInFlight} " +
+                          $"bw={p.CongestionBandwidthMbit:F1}Mbit minrtt={p.CongestionMinRtt:F1} srtt={p.SmoothedAckRtt:F1} pkts={srv.Statistics.PacketsSent} rtx={p.CongestionRetransmits} fast={p.CongestionFastRetransmits} reo={p.CongestionReorderWindowMs:F0}ms mtu={p.Mtu}");
          }, null, 500, 500);
       }
 
@@ -912,6 +930,7 @@ namespace DirtySocksASP
                         }
 
                         PeerProtocols[peer.Id] = (version, minimum, capabilities);
+                        peer.HighJitterPath = (capabilities & MozProtocolCapabilities.HighJitterPath) != 0;
                         peer.Send(ServerCommandUtils.BuildProtocolHelloCommand(MozProtocol.ServerCapabilities),
                            DeliveryMethod.ReliableUnordered);
                         Logger.Log($"Negotiated Moz protocol v{version} with client {peer.Id}; capabilities: {capabilities}.");
@@ -1080,8 +1099,7 @@ namespace DirtySocksASP
             return;
          }
 
-         while (peer.GetPacketsCountInReliableQueue(e.ChannelID, true) > 100 && peer.ConnectionState == ConnectionState.Connected)
-            System.Threading.Thread.Sleep(2);
+         // The reader already waited (asynchronously) for queue room; see LNConnection.WaitForSendRoomAsync.
          if (peer.ConnectionState == ConnectionState.Connected)
             peer.Send(e.RawData, e.StartIndex, e.Length, e.ChannelID, DeliveryMethod.ReliableOrdered);
       }
@@ -1132,6 +1150,7 @@ namespace DirtySocksASP
          IdlingTImer = -60;
          Interlocked.Exchange(ref _noPeerSinceTicks, 0);
          Logger.Log("LN Peer connected.");
+         peer.ReorderTolerantPath = _reorderTolerantPath;
          //}
       }
       public void OnPeerDisconnected(NetPeer peer, DisconnectInfo disconnectInfo)

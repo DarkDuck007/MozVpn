@@ -12,6 +12,7 @@ namespace Moz_Avalonia.Services;
 [JsonSerializable(typeof(ConnectionProfile))]
 [JsonSerializable(typeof(BrowserSession))]
 [JsonSerializable(typeof(SplitTunnelSettings))]
+[JsonSerializable(typeof(ConnectionTuningSettings))]
 [JsonSerializable(typeof(SplitTunnelMode))]
 [JsonSerializable(typeof(SplitAppRule))]
 [JsonSerializable(typeof(SplitRuleDictionary))]

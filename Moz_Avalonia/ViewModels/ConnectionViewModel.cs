@@ -52,6 +52,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         _notify = notify;
         _onDisconnected = onDisconnected;
         Name = string.IsNullOrWhiteSpace(profile.Name) ? $"Connection {ordinal + 1}" : profile.Name;
+        ConnectionTuning.Changed += OnConnectionTuningChanged;
         (SocksPort, HttpPort) = reservedPorts ?? PortAllocator.ReserveProfilePorts(ordinal);
         if (IsVoM)
             _mozTunnelPort = PortAllocator.FindAvailable(SocksPort + 1);
@@ -69,6 +70,44 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     public string? ConnectedRemoteIp => _manager?.ConnectedRemoteIp?.ToString();
     public string Transport => Profile.Transport;
     public bool IsVoM => Profile.Transport.Equals("VoM", StringComparison.OrdinalIgnoreCase);
+    public bool IsMPRoam => Profile.Transport.Equals("MPRoam", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// MPRoam = MZRoam plus TCP/WebSocket stream routes, described to MozManager as a server line
+    /// (<c>address#seed=..&amp;ws=/path&amp;tcp=port</c>); the seed also travels separately as the roam seed.
+    /// </summary>
+    private string BuildMPRoamServerLine(string server)
+    {
+        var parsed = MZRoamProtocol.ParseServerLine(server);
+        var address = parsed?.Address ?? server;
+        var parts = new List<string>();
+        var seed = !string.IsNullOrWhiteSpace(Profile.RoamSeed) ? Profile.RoamSeed.Trim() : parsed?.RoamSeed;
+        if (!string.IsNullOrWhiteSpace(seed)) parts.Add("seed=" + Uri.EscapeDataString(seed));
+        if (!string.IsNullOrWhiteSpace(Profile.StreamWsPath))
+        {
+            // A bare path rides the Moz server's own HTTP port; a full ws:// or wss:// URL (optionally with
+            // @host=/@sni=/@insecure) dials somewhere else, e.g. nginx on 443 for networks that only allow TLS.
+            var ws = Profile.StreamWsPath.Trim();
+            bool fullUrl = ws.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ||
+                           ws.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
+            parts.Add("ws=" + Uri.EscapeDataString(fullUrl ? ws : "/" + ws.TrimStart('/')));
+        }
+        if (Profile.StreamTcpPort is > 0 and <= 65535) parts.Add("tcp=" + Profile.StreamTcpPort);
+        return parts.Count == 0 ? address : address + "#" + string.Join("&", parts);
+    }
+
+    private void OnConnectionTuningChanged()
+    {
+        var manager = _manager;
+        if (manager is not null)
+            manager.HighJitterLink = Profile.HighJitterLink || ConnectionTuning.HighJitterLink;
+    }
+
+    private void OnHighJitterSuggested(object? sender, MozUtil.Clients.JitterReport report)
+    {
+        if (IsBackgroundAttempt || Profile.HighJitterLink || ConnectionTuning.HighJitterLink) return;
+        Dispatcher.UIThread.Post(() => ConnectionTuning.SuggestHighJitter(NotificationName ?? Name, report));
+    }
     public VlessOutboundConfig? VlessOutbound => IsVoM ? VlessOutboundConfig.FromProfile(Profile) : null;
     public int TunUpstreamPort => IsVoM ? (_manager?.SocksPort ?? _mozTunnelPort) : (_manager?.SocksPort ?? SocksPort);
     public int SocksPort { get; }
@@ -148,10 +187,13 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                 "TCP" => TransportMode.TCP,
                 "BALETUN" => TransportMode.BaleTun,
                 "MZRoam" => TransportMode.MZRoam,
+                "MPRoam" => TransportMode.MZRoam,
                 _ => TransportMode.LiteNet
             };
             var isRoam = mode == TransportMode.MZRoam;
             var server = isRoam ? Profile.ServerAddress.Trim() : NormalizeServer(Profile.ServerAddress);
+            if (IsMPRoam)
+                server = BuildMPRoamServerLine(server);
             var stun = isRoam
                 ? string.Empty
                 : (Profile.StunServer.Equals("Auto", StringComparison.OrdinalIgnoreCase)
@@ -166,7 +208,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
 
             if (isRoam)
             {
-                HttpStatus = "MZRoam (UDP)";
+                HttpStatus = IsMPRoam ? "MPRoam (UDP + stream routes)" : "MZRoam (UDP)";
             }
 
             var isLocal = server.Equals("http://127.0.0.1:5209/", StringComparison.OrdinalIgnoreCase) ||
@@ -179,8 +221,11 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                 isLocal, mode,
                 Profile.UseHttpProxy, NullIfEmpty(Profile.HttpProxy), Profile.ForceSymmetric, Profile.SkipStun,
                 Profile.StunSpoofLocalAddr, Profile.StunSpoofPublicAddr, spoofNat,
-                Profile.RoamSeed, Profile.RoamPortCount, Profile.RoamIntervalSeconds);
+                Profile.RoamSeed, Profile.RoamPortCount, Profile.RoamIntervalSeconds,
+                Profile.StreamRotateMinSeconds, Profile.StreamRotateMaxSeconds);
             _manager.symmetricConnectionClientCount = Profile.AggressivePortScan ? 3000 : 100;
+            _manager.HighJitterLink = Profile.HighJitterLink || ConnectionTuning.HighJitterLink;
+            _manager.HighJitterSuggested += OnHighJitterSuggested;
             _manager.NewLogArrived += OnLog;
             _manager.LatencyUpdated += OnLatency;
             _manager.StatusUpdated += OnStatus;
@@ -341,7 +386,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                         _ = EnsureVoMProxyStartedAsync();
                     }
                     Notify($"{Name} connected", "The UDP tunnel is ready.");
-                    if (_manager is not null && !Profile.Transport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase))
+                    if (_manager is not null && !Profile.Transport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase) && !IsMPRoam)
                     {
                         var stunSrv = _manager.StunServerAddress;
                         var natT = _manager.NatType;
@@ -612,6 +657,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        ConnectionTuning.Changed -= OnConnectionTuningChanged;
         _lifetime.Cancel();
         await DisconnectCoreAsync();
         if (_telemetryTask is not null) await _telemetryTask;

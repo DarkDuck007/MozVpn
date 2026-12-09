@@ -81,7 +81,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     public ObservableCollection<string> ServerOptions { get; } = [];
     public ObservableCollection<string> StunOptions { get; } = [];
     public ObservableCollection<string> HttpProxyOptions { get; } = [];
-    public ObservableCollection<string> TransportOptions { get; } = ["Reliable", "VoM", "MZRoam", "Unreliable", "TCP", "BALETUN"];
+    public ObservableCollection<string> TransportOptions { get; } = ["Reliable", "VoM", "MZRoam", "MPRoam", "Unreliable", "TCP", "BALETUN"];
     public ObservableCollection<int> ChannelOptions { get; } = [];
     public ObservableCollection<ConnectionViewModel> Connections { get; } = [];
     public ObservableCollection<StunProbeResult> StunResults { get; } = [];
@@ -110,11 +110,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty] private string _roamSeed = string.Empty;
     [ObservableProperty] private int _roamPortCount = 10;
     [ObservableProperty] private int _roamIntervalSeconds = 10;
+    [ObservableProperty] private int _streamRotateMinSeconds = 30;
+    [ObservableProperty] private int _streamRotateMaxSeconds = 120;
+    [ObservableProperty] private string _streamWsPath = "/mproam";
+    [ObservableProperty] private int _streamTcpPort;
     [ObservableProperty] private string _vlessUuid = VlessDefaults.DefaultUuid;
     [ObservableProperty] private string _vlessPath = VlessDefaults.DefaultWsPath;
     [ObservableProperty] private bool _useHttpProxy;
     [ObservableProperty] private bool _forceSymmetric;
     [ObservableProperty] private bool _aggressivePortScan;
+    [ObservableProperty] private bool _highJitterLink;
     [ObservableProperty] private bool _skipStun;
     [ObservableProperty] private bool _autoConnectProfile;
     [ObservableProperty] private string? _selectedServerOption;
@@ -137,7 +142,9 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty] private int _stunTestTimeoutMs = 1800;
     [ObservableProperty] private string _stunTestSummary = "Ready to test all configured STUN servers.";
 
-    public bool IsMZRoamSelected => SelectedTransport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase);
+    /// <summary>MZRoam or MPRoam (MZRoam plus stream routes): both use the roam seed/port/interval fields.</summary>
+    public bool IsMZRoamSelected => SelectedTransport.Equals("MZRoam", StringComparison.OrdinalIgnoreCase) || IsMPRoamSelected;
+    public bool IsMPRoamSelected => SelectedTransport.Equals("MPRoam", StringComparison.OrdinalIgnoreCase);
     public bool IsVoMSelected => SelectedTransport.Equals("VoM", StringComparison.OrdinalIgnoreCase);
     public string RoamSeedPlaceholder => FindBuiltInServer(ServerAddress)?.HasRoamSeed == true
         ? "Using predefined server seed (optional override)"
@@ -154,6 +161,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     partial void OnSelectedTransportChanged(string value)
     {
         OnPropertyChanged(nameof(IsMZRoamSelected));
+        OnPropertyChanged(nameof(IsMPRoamSelected));
         OnPropertyChanged(nameof(IsVoMSelected));
         OnPropertyChanged(nameof(RoamSeedPlaceholder));
     }
@@ -218,11 +226,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         RoamSeed = _settings.RoamSeed ?? string.Empty;
         RoamPortCount = Math.Clamp(_settings.RoamPortCount > 0 ? _settings.RoamPortCount : 10, 1, 256);
         RoamIntervalSeconds = Math.Clamp(_settings.RoamIntervalSeconds > 0 ? _settings.RoamIntervalSeconds : 10, 1, 3600);
+        StreamRotateMinSeconds = _settings.StreamRotateMinSeconds;
+        StreamRotateMaxSeconds = _settings.StreamRotateMaxSeconds;
+        StreamWsPath = _settings.StreamWsPath ?? "/mproam";
+        StreamTcpPort = _settings.StreamTcpPort;
         VlessUuid = string.IsNullOrWhiteSpace(_settings.VlessUuid) ? VlessDefaults.DefaultUuid : _settings.VlessUuid;
         VlessPath = string.IsNullOrWhiteSpace(_settings.VlessPath) ? VlessDefaults.DefaultWsPath : _settings.VlessPath;
         UseHttpProxy = _settings.UseHttpProxy;
         ForceSymmetric = _settings.ForceSymmetric;
         AggressivePortScan = _settings.AggressivePortScan;
+        HighJitterLink = _settings.HighJitterLink;
         SkipStun = _settings.SkipStun;
         IsEditorOpen = _settings.IsEditorOpen;
         // Every launch opens the simple (one-button) view; the header logo switches to the advanced view.
@@ -254,6 +267,11 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             foreach (var profile in _settings.SavedProfiles) profile.AutoConnectAtLaunch = true;
             _settings.AutoConnectSavedProfiles = false;
         }
+
+        _settings.ConnectionTuning ??= new ConnectionTuningSettings();
+        ConnectionTuning.SetHighJitterLink(_settings.ConnectionTuning.HighJitterLink);
+        ConnectionTuning.HighJitterSuggested -= OnHighJitterSuggested;
+        ConnectionTuning.HighJitterSuggested += OnHighJitterSuggested;
 
 #if ANDROID
         await RestoreAndroidProfilesAsync();
@@ -609,12 +627,34 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [RelayCommand]
     private void OpenSplitTunnel() => OpenSettingsPage();
 
+    private bool _highJitterSuggestionShown;
+
+    /// <summary>A connection's pings show sustained high jitter: offer the mode once per session.</summary>
+    private async void OnHighJitterSuggested(string connectionName, MozUtil.Clients.JitterReport report)
+    {
+        if (_highJitterSuggestionShown || ConnectionTuning.HighJitterLink) return;
+        _highJitterSuggestionShown = true;
+        NotifyConnectionStatus("Unstable latency detected",
+            $"{connectionName}: latency swings by about {report.SpreadMs} ms. High-jitter link mode may help.");
+        bool enable = await ConfirmAsync("Unstable latency detected",
+            $"The latency of “{connectionName}” keeps swinging by about {report.SpreadMs} ms " +
+            $"(typical round trip {report.MedianRttMs} ms). On links like this, High-jitter link mode is usually much faster.\n\n" +
+            "Turn it on for all connections now? It applies without reconnecting, and you can turn it off again in " +
+            "Settings → Connection settings. Leave it off on normal links.",
+            "Turn on");
+        if (!enable) return;
+        _settings.ConnectionTuning.HighJitterLink = true;
+        await SaveAsync();
+        ConnectionTuning.SetHighJitterLink(true);
+        StatusMessage = "High-jitter link mode is on for all connections.";
+    }
+
     private void OpenSettingsPage()
     {
         if (SettingsViewModel is not null)
             SettingsViewModel.CloseRequested -= OnSettingsCloseRequested;
 
-        var vm = new SplitTunnelViewModel(_settings.SplitTunnel);
+        var vm = new SplitTunnelViewModel(_settings.SplitTunnel, _settings.ConnectionTuning);
         vm.CloseRequested += OnSettingsCloseRequested;
         SettingsViewModel = vm;
         IsSettingsOpen = true;
@@ -645,9 +685,20 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     {
         CloseSettingsPage();
 
+        bool onlyTuningChanged = !vm.HasSplitTunnelChanges && vm.HasUnsavedChanges;
         _settings.SplitTunnel = vm.BuildResult();
+        _settings.ConnectionTuning = vm.BuildTuning();
         OnPropertyChanged(nameof(SplitTunnelSummary));
         await SaveAsync();
+        // Connection tuning applies to live connections at once; it never needs the tunnel restarted.
+        ConnectionTuning.SetHighJitterLink(_settings.ConnectionTuning.HighJitterLink);
+        if (onlyTuningChanged)
+        {
+            StatusMessage = ConnectionTuning.HighJitterLink
+                ? "Settings saved. High-jitter link mode is on for all connections."
+                : "Settings saved.";
+            return;
+        }
 
         if (!_settings.SplitTunnel.KillSwitch)
         {
@@ -723,11 +774,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             : (profile.RoamSeed ?? string.Empty);
         RoamPortCount = profile.RoamPortCount > 0 ? profile.RoamPortCount : (builtIn?.RoamPortCount ?? 10);
         RoamIntervalSeconds = profile.RoamIntervalSeconds > 0 ? profile.RoamIntervalSeconds : (builtIn?.RoamIntervalSeconds ?? 10);
+        StreamRotateMinSeconds = profile.StreamRotateMinSeconds;
+        StreamRotateMaxSeconds = profile.StreamRotateMaxSeconds;
+        StreamWsPath = profile.StreamWsPath ?? string.Empty;
+        StreamTcpPort = profile.StreamTcpPort;
         VlessUuid = string.IsNullOrWhiteSpace(profile.VlessUuid) ? VlessDefaults.DefaultUuid : profile.VlessUuid;
         VlessPath = string.IsNullOrWhiteSpace(profile.VlessPath) ? VlessDefaults.DefaultWsPath : profile.VlessPath;
         UseHttpProxy = profile.UseHttpProxy;
         ForceSymmetric = profile.ForceSymmetric;
         AggressivePortScan = profile.AggressivePortScan;
+        HighJitterLink = profile.HighJitterLink;
         SkipStun = profile.SkipStun;
         AutoConnectProfile = profile.AutoConnectAtLaunch;
         StatusMessage = connection.IsConnected
@@ -1581,11 +1637,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         _settings.RoamSeed = RoamSeed;
         _settings.RoamPortCount = Math.Clamp(RoamPortCount, 1, 256);
         _settings.RoamIntervalSeconds = Math.Clamp(RoamIntervalSeconds, 1, 3600);
+        _settings.StreamRotateMinSeconds = StreamRotateMinSeconds;
+        _settings.StreamRotateMaxSeconds = StreamRotateMaxSeconds;
+        _settings.StreamWsPath = StreamWsPath.Trim();
+        _settings.StreamTcpPort = StreamTcpPort;
         _settings.VlessUuid = VlessUuid.Trim();
         _settings.VlessPath = VlessPath.Trim();
         _settings.UseHttpProxy = UseHttpProxy;
         _settings.ForceSymmetric = ForceSymmetric;
         _settings.AggressivePortScan = AggressivePortScan;
+        _settings.HighJitterLink = HighJitterLink;
         _settings.SkipStun = SkipStun;
         _settings.AutoConnectSavedProfiles = false;
         _settings.IsEditorOpen = IsEditorOpen;
@@ -1698,11 +1759,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
             RoamSeed = effectiveSeed,
             RoamPortCount = Math.Clamp(RoamPortCount, 1, 256),
             RoamIntervalSeconds = Math.Clamp(RoamIntervalSeconds, 1, 3600),
+            StreamRotateMinSeconds = StreamRotateMinSeconds,
+            StreamRotateMaxSeconds = StreamRotateMaxSeconds,
+            StreamWsPath = StreamWsPath.Trim(),
+            StreamTcpPort = StreamTcpPort,
             VlessUuid = IsVoMSelected ? VlessUuid.Trim() : string.Empty,
             VlessPath = IsVoMSelected ? VlessPath.Trim() : string.Empty,
             UseHttpProxy = UseHttpProxy,
             ForceSymmetric = ForceSymmetric,
             AggressivePortScan = AggressivePortScan,
+            HighJitterLink = HighJitterLink,
             SkipStun = SkipStun,
             AutoConnectAtLaunch = AutoConnectProfile
         };
@@ -1717,11 +1783,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         string.Equals(current.RoamSeed, draft.RoamSeed, StringComparison.Ordinal) &&
         current.RoamPortCount == draft.RoamPortCount &&
         current.RoamIntervalSeconds == draft.RoamIntervalSeconds &&
+        current.StreamRotateMinSeconds == draft.StreamRotateMinSeconds &&
+        current.StreamRotateMaxSeconds == draft.StreamRotateMaxSeconds &&
+        string.Equals(current.StreamWsPath, draft.StreamWsPath, StringComparison.Ordinal) &&
+        current.StreamTcpPort == draft.StreamTcpPort &&
         string.Equals(current.VlessUuid, draft.VlessUuid, StringComparison.Ordinal) &&
         string.Equals(current.VlessPath, draft.VlessPath, StringComparison.Ordinal) &&
         current.UseHttpProxy == draft.UseHttpProxy &&
         current.ForceSymmetric == draft.ForceSymmetric &&
         current.AggressivePortScan == draft.AggressivePortScan &&
+        current.HighJitterLink == draft.HighJitterLink &&
         current.SkipStun == draft.SkipStun;
 
     private void RestoreNewConnectionDraft()
@@ -1736,11 +1807,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         RoamSeed = _settings.RoamSeed ?? string.Empty;
         RoamPortCount = Math.Clamp(_settings.RoamPortCount > 0 ? _settings.RoamPortCount : 10, 1, 256);
         RoamIntervalSeconds = Math.Clamp(_settings.RoamIntervalSeconds > 0 ? _settings.RoamIntervalSeconds : 10, 1, 3600);
+        StreamRotateMinSeconds = _settings.StreamRotateMinSeconds;
+        StreamRotateMaxSeconds = _settings.StreamRotateMaxSeconds;
+        StreamWsPath = _settings.StreamWsPath ?? "/mproam";
+        StreamTcpPort = _settings.StreamTcpPort;
         VlessUuid = string.IsNullOrWhiteSpace(_settings.VlessUuid) ? VlessDefaults.DefaultUuid : _settings.VlessUuid;
         VlessPath = string.IsNullOrWhiteSpace(_settings.VlessPath) ? VlessDefaults.DefaultWsPath : _settings.VlessPath;
         UseHttpProxy = _settings.UseHttpProxy;
         ForceSymmetric = _settings.ForceSymmetric;
         AggressivePortScan = _settings.AggressivePortScan;
+        HighJitterLink = _settings.HighJitterLink;
         SkipStun = _settings.SkipStun;
         AutoConnectProfile = false;
     }
@@ -1766,6 +1842,16 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
                 error = "MZRoam port count must be between 1 and 256.";
             else if (RoamIntervalSeconds is < 1 or > 3600)
                 error = "MZRoam time interval must be between 1 and 3600 seconds.";
+            else if (StreamRotateMaxSeconds != 0 &&
+                     (StreamRotateMinSeconds < 10 || StreamRotateMaxSeconds < StreamRotateMinSeconds || StreamRotateMaxSeconds > 86400))
+                error = "Connection rotation must be 0 (off) or a range from at least 10 s, with max ≥ min.";
+            else if (IsMPRoamSelected && string.IsNullOrWhiteSpace(StreamWsPath) && StreamTcpPort == 0)
+                error = "MPRoam needs a WebSocket path (e.g. /mproam) or a TCP port for its stream routes.";
+            else if (IsMPRoamSelected && !string.IsNullOrWhiteSpace(StreamWsPath) && !StreamWsPath.Trim().StartsWith('/') &&
+                     !MozUtil.NatUtils.MPRoamEndpoint.TryParse("ws=" + StreamWsPath.Trim(), "localhost", 80, false, out _))
+                error = "MPRoam WebSocket must be a path (/mproam) or a ws:// / wss:// URL (e.g. wss://host/mproam).";
+            else if (StreamTcpPort is < 0 or > 65535)
+                error = "MPRoam TCP port must be between 1 and 65535 (0 = none).";
             else
             {
                 error = string.Empty;

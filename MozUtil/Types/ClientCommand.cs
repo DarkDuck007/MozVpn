@@ -14,9 +14,9 @@ namespace MozUtil.Types
 {
    public class ClientCommandUtils
    {
-      public static byte[] BuildProtocolHelloCommand()
+      public static byte[] BuildProtocolHelloCommand(MozProtocolCapabilities extra = MozProtocolCapabilities.None)
       {
-         return MozProtocol.BuildHello((ushort)ClientCommands.ProtocolHello, MozProtocol.ClientCapabilities);
+         return MozProtocol.BuildHello((ushort)ClientCommands.ProtocolHello, MozProtocol.ClientCapabilities | extra);
       }
 
       /// <summary>

@@ -49,6 +49,87 @@ namespace MozUtil.Clients
         private volatile Dictionary<byte, SubTunInfo> udpRelaysDictionary = new Dictionary<byte, SubTunInfo>();//key is ID.
         private HttpToSocks5Proxy HttpProxy;
         internal NetManager LiteNetManager;
+        private volatile bool _reorderTolerantPath;
+
+        /// <summary>MPRoam: the server peer is reached over striped stream routes (see NetPeer.ReorderTolerantPath).</summary>
+        public void SetReorderTolerantPath(bool tolerant)
+        {
+            _reorderTolerantPath = tolerant;
+            NetManager? manager = LiteNetManager;
+            if (manager == null)
+                return;
+            // Not ConnectedPeerList: it refills one shared list that the LiteNet thread also uses.
+            var peers = new List<NetPeer>(1);
+            manager.GetPeersNonAlloc(peers, ConnectionState.Connected);
+            foreach (NetPeer peer in peers)
+                peer.ReorderTolerantPath = tolerant;
+        }
+
+        private volatile bool _highJitterPath;
+        private readonly JitterDetector _jitterDetector = new JitterDetector();
+
+        /// <summary>
+        /// "High-jitter link" switch: the sender congestion control tolerates hundreds of ms of delay jitter
+        /// (NetPeer.HighJitterPath) for uploads, and the hello asks the server to do the same for downloads.
+        /// Setting it while connected applies at once: the peer flag changes and the hello is sent again (servers
+        /// re-read the capabilities on every hello; older servers ignore the bit).
+        /// </summary>
+        public bool HighJitterPath
+        {
+            get => _highJitterPath;
+            set
+            {
+                if (_highJitterPath == value)
+                    return;
+                _highJitterPath = value;
+                NetManager? manager = LiteNetManager;
+                if (manager == null)
+                    return;
+                var peers = new List<NetPeer>(1);
+                manager.GetPeersNonAlloc(peers, ConnectionState.Connected);
+                foreach (NetPeer peer in peers)
+                {
+                    peer.HighJitterPath = value;
+                    SendProtocolHello(peer);
+                }
+                Logger.Log($"High-jitter link mode {(value ? "on" : "off")}.");
+            }
+        }
+
+        /// <summary>Raised once per connection when the ping RTTs show sustained high jitter while the mode is off.</summary>
+        public event EventHandler<JitterReport>? HighJitterSuggested;
+
+        private void SendProtocolHello(NetPeer peer)
+        {
+            // Safe for legacy servers: command switches use a default branch for unknown values.
+            peer.Send(ClientCommandUtils.BuildProtocolHelloCommand(
+                _highJitterPath ? MozProtocolCapabilities.HighJitterPath : MozProtocolCapabilities.None),
+                DeliveryMethod.ReliableUnordered);
+        }
+        private System.Threading.Timer? _ccDebugTimer;
+        private long _ccDebugLastBytes;
+
+        /// <summary>MOZ_CC_DEBUG=1: log the server peer's sender congestion state every 500 ms while data flows (uploads).</summary>
+        private void StartCongestionDebugLog()
+        {
+            if (Environment.GetEnvironmentVariable("MOZ_CC_DEBUG") != "1")
+                return;
+            _ccDebugTimer = new System.Threading.Timer(_ =>
+            {
+                NetManager? manager = LiteNetManager;
+                if (manager == null || !manager.IsRunning) { _ccDebugTimer?.Dispose(); return; }
+                long bytes = manager.Statistics.BytesSent;
+                long delta = bytes - _ccDebugLastBytes;
+                _ccDebugLastBytes = bytes;
+                if (delta <= 0) return;
+                var peers = new List<NetPeer>(1);
+                manager.GetPeersNonAlloc(peers, ConnectionState.Connected);
+                NetManager srv = manager;
+                foreach (NetPeer p in peers)
+                    Logger.Log($"[CC] t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} sent={delta * 2 / 1024}KB/s state={p.CongestionState} cwnd={p.CongestionWindow:F0} inflight={p.CongestionInFlight} " +
+                               $"bw={p.CongestionBandwidthMbit:F1}Mbit minrtt={p.CongestionMinRtt:F1} srtt={p.SmoothedAckRtt:F1} pkts={srv.Statistics.PacketsSent} rtx={p.CongestionRetransmits} fast={p.CongestionFastRetransmits} reo={p.CongestionReorderWindowMs:F0}ms mtu={p.Mtu}");
+            }, null, 500, 500);
+        }
         private string LNConnectionKey;
         private int ReconRetries;
         private TcpListener TcpServer;
@@ -454,8 +535,10 @@ namespace MozUtil.Clients
         public void OnPeerConnected(NetPeer peer)
         {
             Logger.Log("Peer con");
-            // Safe for legacy servers: command switches use a default branch for unknown values.
-            peer.Send(ClientCommandUtils.BuildProtocolHelloCommand(), DeliveryMethod.ReliableUnordered);
+            peer.ReorderTolerantPath = _reorderTolerantPath;
+            peer.HighJitterPath = _highJitterPath;
+            _jitterDetector.Reset();
+            SendProtocolHello(peer);
             //if (!NMHolder._Peers.Contains(peer))
             //{
             //NMHolder._Peers.Add(peer);
@@ -516,6 +599,13 @@ namespace MozUtil.Clients
             //Logger.Log($"Latency: {latency * 2} PL%:{peer.Statistics.PacketLossPercent}");
             //throw new NotImplementedException();
             LatencyUpdate?.Invoke(peer.Id, latency);
+            // LiteNet reports half the ping round trip.
+            if (!_highJitterPath && _jitterDetector.Add(latency * 2) is JitterReport report)
+            {
+                Logger.Log($"High jitter detected: median RTT {report.MedianRttMs} ms, spread {report.SpreadMs} ms " +
+                           $"(10th-90th percentile of {report.Samples} pings).");
+                HighJitterSuggested?.Invoke(this, report);
+            }
         }
 
         public void OnConnectionRequest(ConnectionRequest request)
@@ -791,6 +881,7 @@ namespace MozUtil.Clients
                     MaxConnectAttempts = MaxConnectionRetries
                 };
                 LiteNetManager.Start(LocalEndPoint.Port);
+                StartCongestionDebugLog();
             }
             //NMHolder._NetManagers.Add(NM1);
             //NM1.Start(LocalEndPoint.Address, IPAddress.IPv6Any, LocalEndPoint.DestPort);

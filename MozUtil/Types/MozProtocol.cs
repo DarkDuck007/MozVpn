@@ -20,7 +20,19 @@ namespace MozUtil.Types
       /// route probes, so the server can keep downstream traffic on the proven route until the client confirms
       /// that packets arrive through a new port. Without it the server falls back to a silence heuristic.
       /// </summary>
-      MZRoamRouteConfirmation = 1 << 4
+      MZRoamRouteConfirmation = 1 << 4,
+      /// <summary>
+      /// MPRoam (advertised in the roam Hello): the client may attach TCP / WebSocket stream routes to its MZRoam
+      /// session and sends Mode frames on them to choose the route class the server uses for downstream.
+      /// </summary>
+      MPRoamStreamRoutes = 1 << 5,
+      /// <summary>
+      /// Client opt-in (profile switch "High-jitter link"), advertised in the LiteNet protocol hello: the path has
+      /// hundreds of ms of delay jitter, so the server's sender congestion control for this peer switches to its
+      /// jitter-tolerant mode (NetPeer.HighJitterPath). Old servers ignore the bit; the client still applies the
+      /// mode to its own uploads.
+      /// </summary>
+      HighJitterPath = 1 << 6
    }
 
    public static class MozProtocol

@@ -8,12 +8,13 @@ using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using MozUtil;
+using MozUtil.Clients.MPRoam;
 using MozUtil.NatUtils;
 using MozUtil.Types;
 
 namespace DirtySocksASP
 {
-    public sealed class MZRoamServerService : IDisposable
+    public sealed partial class MZRoamServerService : IDisposable
     {
         private readonly string _seed;
         private readonly int _portCount;
@@ -84,6 +85,7 @@ namespace DirtySocksASP
 
             var service = new MZRoamServerService(seed.Trim(), portCount, intervalSeconds, windowSize, minPort, maxPort);
             service.Start();
+            service.StartStreamRoutesFromEnvironment();
             return service;
         }
 
@@ -230,6 +232,10 @@ namespace DirtySocksASP
                 {
                     RemoveSession(session);
                 }
+                else if (session.StreamCount > 0)
+                {
+                    session.CloseSilentStreams();
+                }
             }
         }
 
@@ -314,8 +320,8 @@ namespace DirtySocksASP
             ushort protoVer,
             ushort minVer,
             MozProtocolCapabilities caps,
-            SocketAddress clientAddress,
-            WindowPortListener listener)
+            SocketAddress? clientAddress,
+            WindowPortListener? listener)
         {
             if (_sessionsByNonce.TryGetValue(clientNonce, out var existing) && !existing.LNClient.IsDisposed)
             {
@@ -349,13 +355,16 @@ namespace DirtySocksASP
                     confirmsRoutes,
                     GetFallbackListener);
 
+                session.CapLiteNetMtu = (caps & MozProtocolCapabilities.MPRoamStreamRoutes) != 0;
                 lnClient.Disposed += (_, _) => RemoveSession(session);
 
                 _sessionsById[sessionId] = session;
                 _sessionsByNonce[clientNonce] = session;
                 session.Start();
 
-                Logger.Log($"[MZRoam] Created session 0x{sessionId:X8} for {ToEndPoint(clientAddress)} -> LNClient 127.0.0.1:{lnPort} (route confirmation: {(confirmsRoutes ? "yes" : "legacy")}).");
+                string origin = clientAddress != null ? ToEndPoint(clientAddress).ToString() ?? "?" : "a stream route";
+                bool streamRoutes = (caps & MozProtocolCapabilities.MPRoamStreamRoutes) != 0;
+                Logger.Log($"[MZRoam] Created session 0x{sessionId:X8} for {origin} -> LNClient 127.0.0.1:{lnPort} (route confirmation: {(confirmsRoutes ? "yes" : "legacy")}{(streamRoutes ? ", MPRoam stream routes" : string.Empty)}).");
                 return session;
             }
         }
@@ -397,6 +406,7 @@ namespace DirtySocksASP
                 return;
 
             try { _cts.Cancel(); } catch { }
+            StopStreamRoutes();
             foreach (var kvp in _listenersByPort)
             {
                 kvp.Value.Dispose();
@@ -546,7 +556,7 @@ namespace DirtySocksASP
                 ReferenceEquals(Listener, listener) && Address.Equals(address);
         }
 
-        private sealed class MZRoamSession : IDisposable
+        private sealed partial class MZRoamSession : IDisposable
         {
             /// <summary>Re-send a probe over an unconfirmed route at most this often while the client keeps using it.</summary>
             private static readonly long ProbeIntervalTicks = TimeSpan.FromMilliseconds(100).Ticks;
@@ -568,7 +578,8 @@ namespace DirtySocksASP
             private readonly Func<WindowPortListener?> _fallbackListener;
             private readonly object _routeLock = new();
 
-            private volatile ClientRoute _route;
+            /// <summary>The UDP route for downstream; null while a session that started on a stream route has no proven UDP route.</summary>
+            private volatile ClientRoute? _route;
             private ClientRoute? _candidate;
             private int _routeSwitches;
             public long LastActivityTicks;
@@ -580,8 +591,8 @@ namespace DirtySocksASP
                 LNClient lnClient,
                 IPEndPoint lnClientLoopbackEp,
                 byte[] connectionKeyBytes,
-                SocketAddress initialClientAddress,
-                WindowPortListener initialListener,
+                SocketAddress? initialClientAddress,
+                WindowPortListener? initialListener,
                 byte typeMask,
                 uint sessionMask,
                 bool confirmsRoutes,
@@ -593,7 +604,9 @@ namespace DirtySocksASP
                 _lnClientLoopbackAddress = lnClientLoopbackEp.Serialize();
                 ConnectionKeyBytes = connectionKeyBytes;
                 long now = DateTime.UtcNow.Ticks;
-                _route = new ClientRoute(initialListener, CloneAddress(initialClientAddress), now);
+                _route = initialListener != null && initialClientAddress != null
+                    ? new ClientRoute(initialListener, CloneAddress(initialClientAddress), now)
+                    : null;
                 _typeMask = typeMask;
                 _sessionMask = sessionMask;
                 _confirmsRoutes = confirmsRoutes;
@@ -616,7 +629,7 @@ namespace DirtySocksASP
                 StartRelayThread($"MZRoam session 0x{SessionId:X8}", LoopbackToClientLoop);
             }
 
-            public bool IsRoutedThrough(WindowPortListener listener) => ReferenceEquals(_route.Listener, listener);
+            public bool IsRoutedThrough(WindowPortListener listener) => _route is { } route && ReferenceEquals(route.Listener, listener);
 
             /// <summary>Any authenticated client packet: keeps the session alive and drives the route state machine.</summary>
             public void OnClientPacket(WindowPortListener listener, SocketAddress from)
@@ -624,8 +637,8 @@ namespace DirtySocksASP
                 long now = DateTime.UtcNow.Ticks;
                 Volatile.Write(ref LastActivityTicks, now);
 
-                ClientRoute current = _route;
-                if (current.Matches(listener, from))
+                ClientRoute? current = _route;
+                if (current != null && current.Matches(listener, from))
                 {
                     Volatile.Write(ref current.LastInboundTicks, now);
                     return;
@@ -634,7 +647,7 @@ namespace DirtySocksASP
                 lock (_routeLock)
                 {
                     current = _route;
-                    if (current.Matches(listener, from))
+                    if (current != null && current.Matches(listener, from))
                     {
                         current.LastInboundTicks = now;
                         return;
@@ -648,6 +661,17 @@ namespace DirtySocksASP
                     }
                     candidate.LastInboundTicks = now;
                     candidate.Packets++;
+
+                    if (current == null)
+                    {
+                        // MPRoam session that started on a stream route: the first UDP route still has to prove its
+                        // return path (probe -> confirm) before it carries anything.
+                        if (!_confirmsRoutes)
+                            PromoteCandidate(candidate, now, "first UDP route");
+                        else if (now - candidate.LastProbeTicks >= ProbeIntervalTicks)
+                            SendProbe(candidate, now);
+                        return;
+                    }
 
                     long currentSilence = now - Volatile.Read(ref current.LastInboundTicks);
                     if (current.Listener.IsDisposed)
@@ -673,8 +697,8 @@ namespace DirtySocksASP
             public void OnRouteOpen(WindowPortListener listener, SocketAddress from)
             {
                 OnClientPacket(listener, from);
-                ClientRoute current = _route;
-                if (!current.Matches(listener, from))
+                ClientRoute? current = _route;
+                if (current == null || !current.Matches(listener, from))
                     return;
 
                 long now = DateTime.UtcNow.Ticks;
@@ -714,13 +738,13 @@ namespace DirtySocksASP
 
             private void PromoteCandidate(ClientRoute candidate, long now, string reason)
             {
-                ClientRoute previous = _route;
+                ClientRoute? previous = _route;
                 candidate.LastInboundTicks = now;
                 _route = candidate;
                 _candidate = null;
                 int switches = ++_routeSwitches;
                 if (DebugLog)
-                    Logger.Log($"[MZRoam] Session 0x{SessionId:X8} downstream :{previous.Listener.Port} -> :{candidate.Listener.Port} {ToEndPoint(candidate.Address)} ({reason}, switch #{switches}, {candidate.Packets} pkts seen).");
+                    Logger.Log($"[MZRoam] Session 0x{SessionId:X8} downstream :{previous?.Listener.Port.ToString() ?? "none"} -> :{candidate.Listener.Port} {ToEndPoint(candidate.Address)} ({reason}, switch #{switches}, {candidate.Packets} pkts seen).");
             }
 
             public void ForwardToLNClient(ReadOnlySpan<byte> rawLiteNetPacket)
@@ -766,7 +790,18 @@ namespace DirtySocksASP
 
                     Volatile.Write(ref LastActivityTicks, DateTime.UtcNow.Ticks);
 
-                    ClientRoute route = _route;
+                    ClientRoute? route = _route;
+                    if (_streams.Length > 0 && (route == null || Volatile.Read(ref _downstreamClass) == (int)MPRoamRouteClass.Stream))
+                    {
+                        // MTU guard: see MPRoamProtocol.MaxLiteNetPacket. Never fall back to a UDP route the client left.
+                        // A packet that finds every queue full is dropped (LiteNet resends it).
+                        if (received <= MPRoamProtocol.MaxLiteNetPacket && !TrySendStream(payloadArea.Slice(0, received)))
+                            Interlocked.Increment(ref StreamFullDrops);
+                        continue;
+                    }
+                    if (route == null || (CapLiteNetMtu && received > MPRoamProtocol.MaxLiteNetPacket))
+                        continue;
+
                     WindowPortListener? listener = route.Listener;
                     if (listener.IsDisposed)
                     {
@@ -793,6 +828,7 @@ namespace DirtySocksASP
                     return;
 
                 try { _loopbackSocket.Dispose(); } catch { }
+                CloseStreams();
                 try { LNClient.Dispose(); } catch { }
             }
         }

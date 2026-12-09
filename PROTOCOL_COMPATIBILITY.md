@@ -106,6 +106,39 @@ The server enables it by default (`MOZ_SENDER_CC=false` in `moz.env` restores st
 need the client. `MOZ_CC_DEBUG=1` on the server logs each peer's controller state every 500 ms while data flows.
 With it, channel count (32/64) no longer affects overhead, because the window is per peer rather than per channel.
 
+### High-jitter link mode (`HighJitterPath`, bit 6)
+
+Hundreds of ms of delay jitter (unstable mobile, satellite and heavily congested paths) broke the controller. In a
+netem test it fell to 0.01-0.04 MiB/s at 300-2000 ms RTT with +-100-1000 ms jitter, while stock LiteNet reached 0.7-6 MiB/s
+and kernel TCP collapsed like the controller did. The causes:
+
+- the min RTT is a lucky outlier (a packet crosses in ~1 ms while the typical one takes a second), so the window was sized
+  for that outlier;
+- late packets were declared lost by RACK, resent and counted as congestion;
+- SRTT is biased low: an ACK rides the first of several ACK packets to arrive, and slow packets are resent before their
+  ACK, which drops their sample (Karn). An RTO from it resent 24% of packets spuriously, and with a lucky first sample
+  every packet could be resent before its ACK, so no valid sample ever arrived;
+- a lucky packet also ends a BBR "round" in milliseconds, so Startup exited at a fraction of the link rate;
+- the 2048-packet channel window only slides past its oldest packet, so one packet in a delay spike stalls the channel.
+
+It is a per-profile opt-in ("High-jitter link"). The client sets `NetPeer.HighJitterPath` on its own peer (uploads) and
+advertises `HighJitterPath` in the LiteNet protocol hello; the server sets the flag on that peer only (downloads). Old
+servers ignore the bit. While the flag is set:
+
+- RACK's reorder window follows the reordering seen, starting from 4 x RTTVAR, up to max(300 ms, SRTT + 4 RTTVAR,
+  recent max RTT), and RACK resends are not congestion;
+- the RTO is at least 1.25 x the recent max RTT (a decaying max with a 20 s time constant, also raised by the lower bound
+  that ambiguous ACKs give) and never below stock LiteNet's ping-based resend delay;
+- the model RTT (BDP, rate sampling, ProbeBW cycle) is max(min RTT, SRTT + 2 RTTVAR, max RTT / 2), and a round lasts at
+  least max(model RTT, max RTT);
+- head-of-line rescue: once half a channel's window is in use, packets in its first quarter older than the model RTT are
+  sent again (paced).
+
+Result (netem, no rate limit, 20 s transfers; MiB/s down / up, stock LiteNet in brackets): 300 ms +-100 ms 5.55 / 5.46
+(6.3 / 5.85), 1000 ms +-500 ms 1.17 / 1.15 (1.41 / 1.40), 2000 ms +-1000 ms 0.46 / 0.50 (0.69 / 0.72), with wire/payload
+1.15-1.39 (stock 1.12-1.47). The policer loss bound counts only RACK losses, so it is effectively off in this mode: do not
+enable the switch on clean or policed links. `MOZ_CLI_HIGH_JITTER=1` enables it in `MozVPN_CLI`.
+
 ## MZRoam route confirmation (`MZRoamRouteConfirmation`, bit 4)
 
 MZRoam carried the same LiteNet traffic as a direct session yet ran at about 60% of its speed between two VPSes and

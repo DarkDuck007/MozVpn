@@ -29,6 +29,14 @@ namespace MozVPN_CLI
         static void Main(string[] args)
         {
             MozConfig Config = new();
+            // Non-interactive mode for scripted tests: MOZ_CLI_SERVER (server line), MOZ_CLI_TRANSPORT (LiteNet / MZRoam),
+            // MOZ_CLI_SOCKS / MOZ_CLI_HTTP (local ports), MOZ_CLI_STUN, MOZ_CLI_CHANNELS. Runs until killed.
+            string? cliServer = Environment.GetEnvironmentVariable("MOZ_CLI_SERVER");
+            if (!string.IsNullOrWhiteSpace(cliServer))
+            {
+                RunNonInteractive(Config, cliServer);
+                return;
+            }
             while (true)
             {
                 Console.Clear();
@@ -151,6 +159,47 @@ namespace MozVPN_CLI
 
             });
             Console.ReadLine();
+        }
+
+        private static void RunNonInteractive(MozConfig config, string server)
+        {
+            config.ServerAddress = server;
+            if (int.TryParse(Environment.GetEnvironmentVariable("MOZ_CLI_SOCKS"), out int socks)) config.Port = socks;
+            if (int.TryParse(Environment.GetEnvironmentVariable("MOZ_CLI_HTTP"), out int http)) config.HPort = http;
+            if (int.TryParse(Environment.GetEnvironmentVariable("MOZ_CLI_CHANNELS"), out int channels)) config.MaxChannels = channels;
+            string? stun = Environment.GetEnvironmentVariable("MOZ_CLI_STUN");
+            if (!string.IsNullOrWhiteSpace(stun)) config.StunServer = stun;
+            // Skip STUN and announce this address as the public endpoint (networks without NAT or a STUN server).
+            string? publicIp = Environment.GetEnvironmentVariable("MOZ_CLI_PUBLIC_IP");
+            if (!string.IsNullOrWhiteSpace(publicIp))
+            {
+                config.SkipStun = true;
+                config.StunSpoofPublicEP = publicIp.Trim();
+                config.StunSpoofNatType = STUN.STUNNATType.OpenInternet;
+            }
+            TransportMode transport = Enum.TryParse(Environment.GetEnvironmentVariable("MOZ_CLI_TRANSPORT"), true, out TransportMode parsed)
+                ? parsed
+                : TransportMode.LiteNet;
+
+            Console.WriteLine($"Starting {transport} to {config.ServerAddress} (SOCKS5 :{config.Port}, HTTP :{config.HPort})...");
+            var manager = new MozManager(config.ServerAddress, (byte)config.MaxChannels, config.StunServer, config.Port, config.HPort, 10000,
+                false, transport, false, null, false, config.SkipStun, config.StunSpoofLocalEP, config.StunSpoofPublicEP, config.StunSpoofNatType);
+            manager.HighJitterLink = Environment.GetEnvironmentVariable("MOZ_CLI_HIGH_JITTER") == "1";
+            if (manager.HighJitterLink) Console.WriteLine("High-jitter link mode on.");
+            Task.Run(async () =>
+            {
+                bool result = await manager.InitiateConnection();
+                Console.WriteLine($"InitiateConnection returned {result}.");
+            });
+            // Exit on SIGTERM / SIGINT (scripted tests kill the client between runs; a blocked Main ignored SIGTERM).
+            using var stop = new ManualResetEventSlim(false);
+            using var term = System.Runtime.InteropServices.PosixSignalRegistration.Create(
+                System.Runtime.InteropServices.PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; stop.Set(); });
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Set(); };
+            stop.Wait();
+            Console.WriteLine("Stopping.");
+            try { manager.Dispose(); } catch { }
+            Environment.Exit(0);
         }
 
         private static void Manager_NewLogArrived(object? sender, string e)

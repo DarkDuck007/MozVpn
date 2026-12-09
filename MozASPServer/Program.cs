@@ -18,17 +18,43 @@ namespace DirtySocksASP
    {
       public static void Main(string[] args)
       {
+         // Every backend connection and Kestrel WebSocket writer is async on the thread pool, which starts with one
+         // thread per core (2 on most of our VPSes) and adds more only slowly when work blocks. Keep headroom so a burst
+         // of new connections never waits on thread injection.
+         ThreadPool.GetMinThreads(out int minWorkers, out int minIo);
+         ThreadPool.SetMinThreads(Math.Max(minWorkers, 64), Math.Max(minIo, 64));
          var builder = WebApplication.CreateBuilder(args);
          builder.Services.AddRazorPages();
          builder.Services.AddSignalR().AddJsonProtocol();
          //builder.Services.AddDirectoryBrowser();
          var app = builder.Build();
+         // Public address handed to plain LiteNet clients, instead of asking api.ipify.org (servers without outbound
+         // HTTPS, isolated test namespaces).
+         string? publicIp = Environment.GetEnvironmentVariable("MOZ_PUBLIC_IP");
+         if (!string.IsNullOrWhiteSpace(publicIp))
+            StaticData.CurrentServerAddress = publicIp.Trim();
          StaticData.ServerStartDateTime = DateTime.UtcNow;
          ClientManager.StartReaper();
          var roamService = MZRoamServerService.TryStartFromEnvironment();
          if (roamService != null)
          {
             app.Lifetime.ApplicationStopping.Register(() => roamService.Dispose());
+            // MPRoam WebSocket stream routes (see Planning/MPRoam/DESIGN.md). Works behind nginx / CDN proxies.
+            if (roamService.StreamWebSocketPath is { } mpRoamPath)
+            {
+               app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.Zero });
+               app.Map(mpRoamPath, async context =>
+               {
+                  if (!context.WebSockets.IsWebSocketRequest)
+                  {
+                     context.Response.StatusCode = 404;
+                     return;
+                  }
+                  using WebSocket webSocket = await context.WebSockets.AcceptWebSocketAsync();
+                  string remote = $"{context.Connection.RemoteIpAddress}:{context.Connection.RemotePort}";
+                  await roamService.RunWebSocketRouteAsync(webSocket, remote, context.RequestAborted);
+               });
+            }
          }
          //app.Urls.Add("http://0.0.0.0:5000");
          //app.UseStaticFiles();
@@ -85,7 +111,7 @@ namespace DirtySocksASP
             $"Active: {StaticData.TotalActiveConnections}{Environment.NewLine}" +
             $"Threads: {Process.GetCurrentProcess().Threads.Count.ToString()}{Environment.NewLine}" +
             $"LNServers: {ClientManager.ReliableClients.Count().ToString()}{Environment.NewLine}" +
-            $"MZRoam: {(roamService != null ? $"Enabled (Ports={roamService.ActiveListenerCount}, Sessions={roamService.ActiveSessionCount})" : "Disabled")}{Environment.NewLine}" +
+            $"MZRoam: {(roamService != null ? $"Enabled (Ports={roamService.ActiveListenerCount}, Sessions={roamService.ActiveSessionCount}, StreamRoutes={roamService.ActiveStreamRouteCount}, StreamFullDrops={Interlocked.Read(ref MZRoamServerService.StreamFullDrops)}, StalledSkips={Interlocked.Read(ref MozUtil.Clients.MPRoam.StreamRouteScheduler.StalledSkips)})" : "Disabled")}{Environment.NewLine}" +
             $"Mem: {GC.GetTotalMemory(false) / 1024} KB MemLoad: {inf.MemoryLoadBytes / 1024} KB HeapSizeBytes: {inf.HeapSizeBytes / 1024} KB TotalCommittedBytes: {inf.TotalCommittedBytes / 1024} KB";
             return Returnstring;
          });
