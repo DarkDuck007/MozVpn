@@ -336,7 +336,7 @@ public static class SplitRuleParser
     public static string ExportPlainText(SplitRuleDictionary dict)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"# MozVPN Split-Tunnel Dictionary: {dict.Name}");
+        sb.AppendLine($"# {Moz.App.Core.Hosting.AppIdentity.DisplayName} Split-Tunnel Dictionary: {dict.Name}");
         if (dict.Domains.Count > 0)
         {
             sb.AppendLine("# Domains (exact, .suffix / *.suffix, keyword:text)");

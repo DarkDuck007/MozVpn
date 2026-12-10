@@ -54,7 +54,7 @@ public class WindowsVpnBackend : IVpnBackend
         string? exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath))
         {
-            error = "Could not determine the MozVPN executable path.";
+            error = $"Could not determine the {Moz.App.Core.Hosting.AppIdentity.DisplayName} executable path.";
             return false;
         }
 
