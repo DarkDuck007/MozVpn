@@ -17,6 +17,8 @@ Set these at startup, before creating `MainViewModel` (Moz_Avalonia does it in `
 | `Hosting.UiDispatcher.Current` | UI-thread marshalling (`IUiDispatcher`) | runs work inline |
 | `Hosting.AppServices.Dialogs` | modal dialogs and error reports (`IDialogService`) | shows nothing, declines |
 | `Hosting.AppServices.SetClipboardTextAsync` | clipboard | no clipboard |
+| `Hosting.AppServices.OpenUrl` | open a link (update downloads) | shell `Process.Start`; Android sets an intent |
+| `Hosting.AppIdentity.Version` | installed version for update checks | entry assembly version; Android sets the package version |
 | `Hosting.AppServices.VpnManager` | system-wide tunnel (`IVpnServiceManager`) | none |
 | `Hosting.AppServices.AppDiscovery` | installed/running apps for split tunnel | none |
 | `MainViewModel.ConfirmAsync`, `ChooseStunNatGroupAsync`, `RequestExitAsync` | desktop window dialogs and exit | see `MainViewModel` |
