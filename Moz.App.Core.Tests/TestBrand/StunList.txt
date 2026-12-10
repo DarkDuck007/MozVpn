@@ -1,0 +1,5 @@
+# Brand STUN list used by BrandResourceTests.
+stun.brand.example:3478
+// also a comment
+stun2.brand.example:19302
+stun.brand.example:3478

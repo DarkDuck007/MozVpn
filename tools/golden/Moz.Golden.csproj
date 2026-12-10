@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!--
+      Golden equivalence harness. The same Program.cs builds against the pre-split app (GoldenTarget=old: a source
+      snapshot of commit 7d1c7ea, where the client logic still lived in Moz_Avalonia) or against Moz.App.Core
+      (GoldenTarget=new, the default), and prints deterministic results of the UI-free logic.
+      compare.sh extracts the snapshot, builds and runs both, and diffs the outputs.
+    -->
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net11.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <LangVersion>latest</LangVersion>
+        <IsPackable>false</IsPackable>
+        <InvariantGlobalization>true</InvariantGlobalization>
+        <GoldenTarget Condition="'$(GoldenTarget)' == ''">new</GoldenTarget>
+        <GoldenOldRoot Condition="'$(GoldenOldRoot)' == ''">$([System.IO.Path]::GetTempPath())moz-golden-old</GoldenOldRoot>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(GoldenTarget)' == 'old'">
+        <DefineConstants>$(DefineConstants);GOLDEN_OLD</DefineConstants>
+    </PropertyGroup>
+
+    <ItemGroup Condition="'$(GoldenTarget)' == 'old'">
+        <ProjectReference Include="$(GoldenOldRoot)/Moz_Avalonia/Moz_Avalonia.csproj" />
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(GoldenTarget)' != 'old'">
+        <ProjectReference Include="../../Moz.App.Core/Moz.App.Core.csproj" />
+    </ItemGroup>
+</Project>

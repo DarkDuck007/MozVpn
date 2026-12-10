@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <TargetFramework>net11.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <LangVersion>latest</LangVersion>
+        <IsPackable>false</IsPackable>
+        <IsTestProject>true</IsTestProject>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+        <PackageReference Include="xunit" Version="2.9.3" />
+        <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Using Include="Xunit" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\Moz.App.Core\Moz.App.Core.csproj" />
+        <ProjectReference Include="..\MozUtil\MozUtil.csproj" />
+    </ItemGroup>
+
+    <!-- A stand-in brand: AppIdentity.BrandResources points at this assembly in the brand-resource tests. -->
+    <ItemGroup>
+        <EmbeddedResource Include="TestBrand\EasyServers.json" LogicalName="TestBrand.Resources.EasyServers.json" />
+        <EmbeddedResource Include="TestBrand\StunList.txt" LogicalName="TestBrand.Resources.StunList.txt" />
+    </ItemGroup>
+</Project>

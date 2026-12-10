@@ -1,0 +1,7 @@
+{
+  // Brand catalogue used by BrandResourceTests.
+  "servers": [
+    { "name": "Brand-A", "url": "http://brand-a.example:6889/", "protocol": "Reliable" },
+    { "name": "Brand-B", "url": "brand-b.example", "protocol": "MZRoam", "roamSeed": "brand-seed", "roamPorts": 20 },
+  ]
+}
