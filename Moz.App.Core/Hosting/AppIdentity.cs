@@ -16,6 +16,18 @@ public static class AppIdentity
     /// <summary>Product name shown to the user in messages and notifications.</summary>
     public static string DisplayName { get; set; } = "MozVPN";
 
+    /// <summary>Idle hint under the simple view's status title (how to start a connection).</summary>
+    public static string ConnectHint { get; set; } = "Tap the banana to connect.";
+
+    /// <summary>Body of the notification shown when the simple view's connection is up.</summary>
+    public static string ReadyMessage { get; set; } = "Moz is ready.";
+
+    /// <summary>
+    /// Optional user-facing name for a transport (e.g. "MZRoam"), used for easy-server labels and the simple view's
+    /// status line. Return null to keep the default label.
+    /// </summary>
+    public static Func<string, string?>? TransportLabel { get; set; }
+
     /// <summary>GitHub owner/repository that the update check reads releases from; null disables it.</summary>
     public static string? UpdateRepository { get; set; } = "DarkDuck007/MozVpn";
 

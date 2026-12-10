@@ -18,6 +18,7 @@ Set these at startup, before creating `MainViewModel` (Moz_Avalonia does it in `
 | `Hosting.AppServices.Dialogs` | modal dialogs and error reports (`IDialogService`) | shows nothing, declines |
 | `Hosting.AppServices.SetClipboardTextAsync` | clipboard | no clipboard |
 | `Hosting.AppServices.OpenUrl` | open a link (update downloads) | shell `Process.Start`; Android sets an intent |
+| `Hosting.AppIdentity.ConnectHint`, `ReadyMessage` | simple-view idle hint and connected notification text | Moz's wording |
 | `Hosting.AppIdentity.Version` | installed version for update checks | entry assembly version; Android sets the package version |
 | `Hosting.AppServices.VpnManager` | system-wide tunnel (`IVpnServiceManager`) | none |
 | `Hosting.AppServices.AppDiscovery` | installed/running apps for split tunnel | none |

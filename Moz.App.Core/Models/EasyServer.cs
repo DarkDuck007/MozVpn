@@ -35,7 +35,9 @@ public sealed class EasyServer
     /// <summary>Stable identity used for persisted timing statistics and the user's pick.</summary>
     [JsonIgnore] public string Key => $"{Protocol}|{Url.Trim().TrimEnd('/')}";
 
-    [JsonIgnore] public string ProtocolLabel => Protocol switch
+    [JsonIgnore] public string ProtocolLabel => Moz.App.Core.Hosting.AppIdentity.TransportLabel?.Invoke(Protocol) ?? DefaultProtocolLabel;
+
+    private string DefaultProtocolLabel => Protocol switch
     {
         "Reliable" => "UDP",
         "MZRoam" => "Roam",

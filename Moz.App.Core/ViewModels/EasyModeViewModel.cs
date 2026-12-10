@@ -121,10 +121,13 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
     private EasyState _state = EasyState.Idle;
 
     [ObservableProperty] private string _statusTitle = "Not connected";
-    [ObservableProperty] private string _statusDetail = "Tap the banana to connect.";
+    [ObservableProperty] private string _statusDetail = AppIdentity.ConnectHint;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsSystemProxyActive), nameof(SystemProxyButtonText))]
     private ConnectionViewModel? _activeConnection;
+
+    /// <summary>The catalogue entry of the live connection (null when idle).</summary>
+    [ObservableProperty] private EasyServer? _activeServer;
 
     /// <summary>Windows only: the active connection is the system proxy (cleared again on disconnect).</summary>
     public bool IsSystemProxyActive => ActiveConnection?.IsSystemProxy == true;
@@ -411,13 +414,14 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         connection.IsBackgroundAttempt = false;
         await connection.EnsureVoMProxyStartedAsync();
         ActiveConnection = connection;
+        ActiveServer = winner.Server;
         ActiveServerName = $"{winner.Server.Name} · {winner.Server.ProtocolLabel}";
         connection.PropertyChanged += OnActiveConnectionChanged;
         State = EasyState.Connected;
         StatusTitle = $"Connected to {winner.Server.Name}";
         StatusDetail = $"{winner.Server.ProtocolLabel} · connected in {winner.ConnectedMs / 1000:0.0} s";
         RefreshServerDetails();
-        _notify($"Connected to {winner.Server.Name}", "Moz is ready.");
+        _notify($"Connected to {winner.Server.Name}", AppIdentity.ReadyMessage);
         await StartSystemTunnelAsync(connection);
     }
 
@@ -440,10 +444,11 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         }
 
         ActiveConnection = null;
+        ActiveServer = null;
         ActiveServerName = string.Empty;
         State = EasyState.Idle;
         StatusTitle = "Not connected";
-        StatusDetail = "Tap the banana to connect.";
+        StatusDetail = AppIdentity.ConnectHint;
     }
 
     private async void OnActiveConnectionChanged(object? sender, PropertyChangedEventArgs e)
