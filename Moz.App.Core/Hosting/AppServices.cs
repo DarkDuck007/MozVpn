@@ -21,6 +21,13 @@ public static class AppServices
     /// <summary>Puts text on the clipboard; returns false when there is no clipboard to use.</summary>
     public static Func<string, Task<bool>> SetClipboardTextAsync { get; set; } = _ => Task.FromResult(false);
 
+    /// <summary>
+    /// Opens a URL in the user's browser (update downloads). Desktop default: the shell. Android hosts set an
+    /// ACTION_VIEW intent. Throws when the URL cannot be opened.
+    /// </summary>
+    public static Action<string> OpenUrl { get; set; } = url =>
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = url, UseShellExecute = true });
+
     /// <summary>Startup progress markers (Android splash/diagnostics). Ignored unless a frontend listens.</summary>
     public static event Action<string>? StartupProgress;
 

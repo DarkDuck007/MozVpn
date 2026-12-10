@@ -45,7 +45,35 @@ public partial class App : Application
         UiDispatcher.Current = new AvaloniaUiDispatcher();
         AppServices.Dialogs = new DialogHostDialogService();
         AppServices.SetClipboardTextAsync = SetClipboardTextAsync;
+#if ANDROID
+        ConfigureAndroidHost();
+#endif
     }
+
+#if ANDROID
+    /// <summary>Android-only host services: the package version (update checks) and opening links via an intent.</summary>
+    private static void ConfigureAndroidHost()
+    {
+        try
+        {
+            var context = global::Android.App.Application.Context;
+            var packageInfo = context.PackageManager?.GetPackageInfo(context.PackageName!, 0);
+            if (!string.IsNullOrWhiteSpace(packageInfo?.VersionName) &&
+                Version.TryParse(packageInfo.VersionName.TrimStart('v', 'V').Split('-')[0], out var androidVersion))
+            {
+                AppIdentity.Version = androidVersion;
+            }
+        }
+        catch { }
+
+        AppServices.OpenUrl = url =>
+        {
+            var intent = new global::Android.Content.Intent(global::Android.Content.Intent.ActionView, global::Android.Net.Uri.Parse(url));
+            intent.AddFlags(global::Android.Content.ActivityFlags.NewTask);
+            global::Android.App.Application.Context.StartActivity(intent);
+        };
+    }
+#endif
 
     private async System.Threading.Tasks.Task<bool> SetClipboardTextAsync(string text)
     {
