@@ -5,8 +5,8 @@ using Android.Net;
 using Android.OS;
 using Android.Util;
 using Avalonia.Android;
-using Moz_Avalonia.Models;
-using Moz_Avalonia.Services;
+using Moz.App.Core.Models;
+using Moz.App.Core.Services;
 
 namespace Moz_Avalonia.Android;
 

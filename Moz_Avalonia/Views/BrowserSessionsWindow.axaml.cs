@@ -1,6 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Input;
-using Moz_Avalonia.ViewModels;
+using Moz.App.Core.ViewModels;
 
 namespace Moz_Avalonia.Views;
 

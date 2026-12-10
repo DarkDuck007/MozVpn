@@ -7,8 +7,8 @@ using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Moz_Avalonia.Models;
-using Moz_Avalonia.Services.Vpn;
+using Moz.App.Core.Models;
+using Moz.App.Core.Services.Vpn;
 
 namespace Moz_Avalonia.WinTests;
 

@@ -3,7 +3,7 @@ using System.Collections.ObjectModel;
 using System.Linq;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using Moz_Avalonia.Services;
+using Moz.App.Core.Services;
 
 namespace Moz_Avalonia.Views;
 

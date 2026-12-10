@@ -1,6 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:vm="using:Moz_Avalonia.ViewModels"
+        xmlns:vm="using:Moz.App.Core.ViewModels"
         xmlns:views="using:Moz_Avalonia.Views"
         x:Class="Moz_Avalonia.Views.MainWindow"
         x:Name="Root"

@@ -2,7 +2,7 @@
 using System;
 using System.Threading.Tasks;
 using DialogHostAvalonia;
-using Moz_Avalonia.ViewModels;
+using Moz.App.Core.ViewModels;
 #endif
 using Avalonia;
 using Avalonia.Controls;

@@ -4,7 +4,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
-using Moz_Avalonia.ViewModels;
+using Moz.App.Core.ViewModels;
 
 namespace Moz_Avalonia.Views;
 

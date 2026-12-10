@@ -1,8 +1,8 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:vm="using:Moz_Avalonia.ViewModels"
-             xmlns:models="using:Moz_Avalonia.Models"
-             xmlns:services="using:Moz_Avalonia.Services"
+             xmlns:vm="using:Moz.App.Core.ViewModels"
+             xmlns:models="using:Moz.App.Core.Models"
+             xmlns:services="using:Moz.App.Core.Services"
              xmlns:controls="using:Moz_Avalonia.Controls"
              xmlns:moz="using:MozUtil"
              xmlns:views="using:Moz_Avalonia.Views"
@@ -55,7 +55,7 @@
                     <Border Classes="card" Padding="6" Margin="0,0,0,0" HorizontalAlignment="Stretch">
                       <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto">
                         <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                          <Ellipse Width="8" Height="8" Fill="{Binding StatusBrush}" VerticalAlignment="Center" />
+                          <Ellipse Width="8" Height="8" Fill="{Binding StatusTone, Converter={x:Static controls:ToneBrushes.Status}}" VerticalAlignment="Center" />
                           <TextBlock Text="{Binding Name}" FontWeight="Bold" FontSize="13" />
                         </StackPanel>
                         
@@ -71,7 +71,7 @@
                         <Grid Grid.Row="2" Grid.ColumnSpan="2" ColumnDefinitions="*,*,*,*" ColumnSpacing="6" Margin="15,6,0,0">
                           <StackPanel>
                             <TextBlock Text="Latency" Classes="muted" FontSize="8" />
-                            <TextBlock Text="{Binding Latency}" Foreground="{Binding LatencyBrush}" FontWeight="SemiBold" FontSize="10" />
+                            <TextBlock Text="{Binding Latency}" Foreground="{Binding LatencyTone, Converter={x:Static controls:ToneBrushes.Latency}}" FontWeight="SemiBold" FontSize="10" />
                           </StackPanel>
                           <StackPanel Grid.Column="1">
                             <TextBlock Text="Conns" Classes="muted" FontSize="8" />
@@ -115,7 +115,7 @@
                       <Border Classes="card" Padding="8">
                         <StackPanel>
                           <TextBlock Text="UDP tunnel" Classes="muted" FontSize="10" />
-                          <TextBlock Text="{Binding UdpStatus}" Foreground="{Binding StatusBrush}" FontSize="13" FontWeight="Bold" />
+                          <TextBlock Text="{Binding UdpStatus}" Foreground="{Binding StatusTone, Converter={x:Static controls:ToneBrushes.Status}}" FontSize="13" FontWeight="Bold" />
                         </StackPanel>
                       </Border>
                       <Border Grid.Column="1" Classes="card" Padding="8">
@@ -139,7 +139,7 @@
                       <Button Grid.Column="2" IsVisible="{Binding !$parent[UserControl].((vm:MainViewModel)DataContext).IsAndroid}"
                               Content="Browser" Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).LaunchBrowserCommand}" CommandParameter="{Binding}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Padding="8"/>
                       <Button Grid.Column="2" IsVisible="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).IsAndroid}"
-                              Content="{Binding VpnButtonText}" Background="{Binding VpnButtonBrush}" Foreground="White" Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).ToggleVpnModeCommand}" CommandParameter="{Binding}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Padding="8"/>
+                              Content="{Binding VpnButtonText}" Background="{Binding IsTunActive, Converter={x:Static controls:ToneBrushes.TunButton}}" Foreground="White" Command="{Binding $parent[UserControl].((vm:MainViewModel)DataContext).ToggleVpnModeCommand}" CommandParameter="{Binding}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Padding="8"/>
                     </Grid>
 
                     <!-- Local proxy details -->
@@ -180,7 +180,7 @@
                       <TabItem Header="Status">
                         <Border Classes="card" Margin="0,6,0,0" Padding="10">
                           <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" RowSpacing="10">
-                            <StackPanel><TextBlock Text="Latency" Classes="muted" FontSize="10" /><TextBlock Text="{Binding Latency}" Foreground="{Binding LatencyBrush}" FontSize="16" /></StackPanel>
+                            <StackPanel><TextBlock Text="Latency" Classes="muted" FontSize="10" /><TextBlock Text="{Binding Latency}" Foreground="{Binding LatencyTone, Converter={x:Static controls:ToneBrushes.Latency}}" FontSize="16" /></StackPanel>
                             <StackPanel Grid.Column="1"><TextBlock Text="Packet loss" Classes="muted" FontSize="10" /><TextBlock Text="{Binding PacketLoss}" FontSize="16" /></StackPanel>
                             <StackPanel Grid.Row="1"><TextBlock Text="Connections" Classes="muted" FontSize="10" /><TextBlock Text="{Binding ActiveConnections}" FontSize="16" /></StackPanel>
                             <StackPanel Grid.Row="1" Grid.Column="1"><TextBlock Text="Transport" Classes="muted" FontSize="10" /><TextBlock Text="{Binding Transport}" FontSize="16" /></StackPanel>

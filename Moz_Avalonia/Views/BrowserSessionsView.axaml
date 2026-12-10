@@ -1,7 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:vm="using:Moz_Avalonia.ViewModels"
-             xmlns:services="using:Moz_Avalonia.Services"
+             xmlns:vm="using:Moz.App.Core.ViewModels"
+             xmlns:services="using:Moz.App.Core.Services"
              x:Class="Moz_Avalonia.Views.BrowserSessionsView"
              x:DataType="vm:BrowserSessionsViewModel">
   <UserControl.Styles>

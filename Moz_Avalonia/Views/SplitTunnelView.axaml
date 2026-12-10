@@ -1,6 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:vm="using:Moz_Avalonia.ViewModels"
+             xmlns:vm="using:Moz.App.Core.ViewModels"
              x:Class="Moz_Avalonia.Views.SplitTunnelView"
              x:DataType="vm:SplitTunnelViewModel"
              Background="#09131D">

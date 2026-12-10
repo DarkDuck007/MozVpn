@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!--
+      Moz.App.Core: everything a Moz client app does that is not drawing. View models, settings, the easy-server
+      race, STUN tests, sing-box/TUN backends, split tunnel, browser sessions. It references no UI framework:
+      a frontend (Moz_Avalonia, or a differently branded skin) supplies the host services in AppServices
+      (UI dispatcher, dialogs, clipboard, VPN manager) and its brand in AppIdentity at startup.
+    -->
+    <PropertyGroup>
+        <TargetFrameworks>net11.0;net11.0-android</TargetFrameworks>
+        <TargetFrameworks Condition="'$(EnableAndroidTarget)' == 'false' or '$(RuntimeIdentifier)' == 'linux-x64' or '$(RuntimeIdentifier)' == 'win-x64'">net11.0</TargetFrameworks>
+        <Nullable>enable</Nullable>
+        <RootNamespace>Moz.App.Core</RootNamespace>
+        <EnableTrimAnalyzer Condition="'$(TargetFramework)' == 'net11.0-android'">true</EnableTrimAnalyzer>
+        <EnableAotAnalyzer Condition="'$(TargetFramework)' == 'net11.0-android'">true</EnableAotAnalyzer>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <EmbeddedResource Include="..\MozVpnWPF\ServerList.txt" Link="Resources\ServerList.txt" />
+        <EmbeddedResource Include="..\MozVpnWPF\StunList.txt" Link="Resources\StunList.txt" />
+        <EmbeddedResource Include="Resources\EasyServers.json" />
+        <EmbeddedResource Include="Resources\Binaries\linux-x64\*" Condition="('$(RuntimeIdentifier)' == 'linux-x64' or '$(RuntimeIdentifier)' == '') and '$(TargetFramework)' == 'net11.0'" />
+        <EmbeddedResource Include="Resources\Binaries\win-x64\*" Condition="('$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == '') and '$(TargetFramework)' == 'net11.0'" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\MozUtil\MozUtil.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Moz_Avalonia" />
+        <InternalsVisibleTo Include="Moz_Avalonia.Android" />
+    </ItemGroup>
+</Project>

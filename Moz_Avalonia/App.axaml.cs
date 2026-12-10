@@ -2,9 +2,12 @@ using System;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Input.Platform;
 using Avalonia.Markup.Xaml;
+using Moz.App.Core.Hosting;
+using Moz.App.Core.Services;
 using Moz_Avalonia.Services;
-using Moz_Avalonia.ViewModels;
+using Moz.App.Core.ViewModels;
 using Moz_Avalonia.Views;
 
 namespace Moz_Avalonia;
@@ -12,17 +15,49 @@ namespace Moz_Avalonia;
 public partial class App : Application
 {
     private MainViewModel? _mainViewModel;
-    public static IVpnServiceManager? VpnManager { get; set; }
-    public static IAppDiscoveryService? AppDiscovery { get; set; }
-#if ANDROID
-    public static event Action<string>? AndroidStartupProgress;
+    // Kept for the Android host and older call sites; the view models use Moz.App.Core.Hosting.AppServices.
+    public static IVpnServiceManager? VpnManager
+    {
+        get => AppServices.VpnManager;
+        set => AppServices.VpnManager = value;
+    }
 
-    internal static void ReportAndroidStartup(string stage) => AndroidStartupProgress?.Invoke(stage);
+    public static IAppDiscoveryService? AppDiscovery
+    {
+        get => AppServices.AppDiscovery;
+        set => AppServices.AppDiscovery = value;
+    }
+#if ANDROID
+    public static event Action<string>? AndroidStartupProgress
+    {
+        add => AppServices.StartupProgress += value;
+        remove => AppServices.StartupProgress -= value;
+    }
+
+    internal static void ReportAndroidStartup(string stage) => AppServices.ReportStartup(stage);
 #endif
 
     public override void Initialize()
     {
         AvaloniaXamlLoader.Load(this);
+        // Moz.App.Core runs UI-free; give it Avalonia's UI thread, Moz's dialogs and the clipboard.
+        AppIdentity.Version = typeof(App).Assembly.GetName().Version ?? AppIdentity.Version;
+        UiDispatcher.Current = new AvaloniaUiDispatcher();
+        AppServices.Dialogs = new DialogHostDialogService();
+        AppServices.SetClipboardTextAsync = SetClipboardTextAsync;
+    }
+
+    private async System.Threading.Tasks.Task<bool> SetClipboardTextAsync(string text)
+    {
+        var clipboard = ApplicationLifetime switch
+        {
+            IClassicDesktopStyleApplicationLifetime { MainWindow: { } window } => window.Clipboard,
+            ISingleViewApplicationLifetime { MainView: { } view } => TopLevel.GetTopLevel(view)?.Clipboard,
+            _ => null
+        };
+        if (clipboard is null) return false;
+        await clipboard.SetTextAsync(text);
+        return true;
     }
 
     public override void OnFrameworkInitializationCompleted()
@@ -45,13 +80,9 @@ public partial class App : Application
                 _mainViewModel.OnTunnelStoppedUnexpectedly(profile, reason);
             VpnManager = desktopVpn;
             if (OperatingSystem.IsLinux())
-                AppDiscovery = new Services.Vpn.LinuxAppDiscoveryService();
+                AppDiscovery = new Moz.App.Core.Services.Vpn.LinuxAppDiscoveryService();
             else if (OperatingSystem.IsWindows())
-                AppDiscovery = new Services.Vpn.WindowsAppDiscoveryService();
-            if (OperatingSystem.IsLinux())
-                AppDiscovery = new Services.Vpn.LinuxAppDiscoveryService();
-            else if (OperatingSystem.IsWindows())
-                AppDiscovery = new Services.Vpn.WindowsAppDiscoveryService();
+                AppDiscovery = new Moz.App.Core.Services.Vpn.WindowsAppDiscoveryService();
             ConfigureTray();
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             desktop.Exit += (_, _) =>

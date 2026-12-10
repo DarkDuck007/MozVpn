@@ -6,7 +6,7 @@ using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
-using Moz_Avalonia.ViewModels;
+using Moz.App.Core.ViewModels;
 
 namespace Moz_Avalonia.Controls;
 

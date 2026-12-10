@@ -36,18 +36,18 @@ if [ "${SKIP_TESTS:-0}" != "1" ]; then
   (cd "$patched" && GOTOOLCHAIN=local go test ./common/process/ -count=1)
 fi
 
-mkdir -p "$repo/Moz_Avalonia/Resources/Binaries/linux-x64"
-mkdir -p "$repo/Moz_Avalonia/Resources/Binaries/win-x64"
+mkdir -p "$repo/Moz.App.Core/Resources/Binaries/linux-x64"
+mkdir -p "$repo/Moz.App.Core/Resources/Binaries/win-x64"
 
 echo "Building linux/amd64 sing-box (${version}-moz)..."
 CGO_ENABLED=0 GOTOOLCHAIN=local GOOS=linux GOARCH=amd64 \
   go build -modfile "$modfile" -trimpath -tags "$tags" -ldflags "$ldflags" \
-  -o "$repo/Moz_Avalonia/Resources/Binaries/linux-x64/sing-box" .
+  -o "$repo/Moz.App.Core/Resources/Binaries/linux-x64/sing-box" .
 
 echo "Building windows/amd64 sing-box.exe (${version}-moz)..."
 CGO_ENABLED=0 GOTOOLCHAIN=local GOOS=windows GOARCH=amd64 \
   go build -modfile "$modfile" -trimpath -tags "$tags" -ldflags "$ldflags" \
-  -o "$repo/Moz_Avalonia/Resources/Binaries/win-x64/sing-box.exe" .
+  -o "$repo/Moz.App.Core/Resources/Binaries/win-x64/sing-box.exe" .
 
-ls -lh "$repo/Moz_Avalonia/Resources/Binaries/linux-x64/sing-box" \
-       "$repo/Moz_Avalonia/Resources/Binaries/win-x64/sing-box.exe"
+ls -lh "$repo/Moz.App.Core/Resources/Binaries/linux-x64/sing-box" \
+       "$repo/Moz.App.Core/Resources/Binaries/win-x64/sing-box.exe"

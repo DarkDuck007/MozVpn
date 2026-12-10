@@ -1,9 +1,9 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
-using Moz_Avalonia.Models;
+using Moz.App.Core.Models;
 
-namespace Moz_Avalonia.Services.Vpn;
+namespace Moz.App.Core.Services.Vpn;
 
 // DesktopVpnServiceManager references LinuxVpnBackend; the Windows harness never constructs it.
 public sealed class LinuxVpnBackend : IVpnBackend

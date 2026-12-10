@@ -4,7 +4,7 @@ using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
-using Moz_Avalonia.Models;
+using Moz.App.Core.Models;
 
 namespace Moz_Avalonia.Controls;
 

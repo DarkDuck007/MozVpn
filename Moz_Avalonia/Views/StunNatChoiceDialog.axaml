@@ -1,6 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:services="using:Moz_Avalonia.Services"
+        xmlns:services="using:Moz.App.Core.Services"
         xmlns:views="using:Moz_Avalonia.Views"
         x:Class="Moz_Avalonia.Views.StunNatChoiceDialog"
         x:DataType="views:StunNatChoiceDialog"

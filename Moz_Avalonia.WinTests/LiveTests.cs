@@ -10,9 +10,9 @@ using System.Net.Sockets;
 using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
-using Moz_Avalonia.Models;
-using Moz_Avalonia.Services;
-using Moz_Avalonia.Services.Vpn;
+using Moz.App.Core.Models;
+using Moz.App.Core.Services;
+using Moz.App.Core.Services.Vpn;
 
 namespace Moz_Avalonia.WinTests;
 

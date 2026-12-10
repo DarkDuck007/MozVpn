@@ -6,7 +6,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
-using Moz_Avalonia.ViewModels;
+using Moz.App.Core.ViewModels;
 
 namespace Moz_Avalonia.Views;
 

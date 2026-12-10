@@ -6,6 +6,8 @@ Moz does NOT terminate TLS. Connection security depends on the underlying protoc
 
 ## Classes and Libraries
 Main library, MozUtil, contains all the required classes for a MozConnection, usign an instance of MozManager.
+
+Client apps are built on `Moz.App.Core` (view models, settings, easy-server race, STUN tests, sing-box TUN backends; no UI framework, see [Moz.App.Core/README.md](Moz.App.Core/README.md)). `Moz_Avalonia` is the Avalonia frontend over it.
 Avalonia version is the latest and greatest, but there are CLI, WPF and MAUI versions (half-baked, for android) exist as well.
 
 ## Moz_Avalonia

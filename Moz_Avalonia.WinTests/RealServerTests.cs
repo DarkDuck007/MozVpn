@@ -7,8 +7,8 @@ using System.Net.Sockets;
 using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
-using Moz_Avalonia.Models;
-using Moz_Avalonia.Services.Vpn;
+using Moz.App.Core.Models;
+using Moz.App.Core.Services.Vpn;
 using MozUtil;
 using MozUtil.NatUtils;
 
@@ -27,7 +27,7 @@ public static class RealServerTests
 
     private sealed record Server(string Name, string Url, TransportMode Mode, string? RoamSeed = null, bool VoM = false);
 
-    // From Moz_Avalonia/Resources/EasyServers.json
+    // From Moz.App.Core/Resources/EasyServers.json
     private static readonly Server[] Reliable =
     [
         new("JP-Mirai-R", "http://27.133.128.207:6889/", TransportMode.LiteNet),

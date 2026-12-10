@@ -17,22 +17,23 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\Moz_Avalonia\Models\SplitTunnelSettings.cs" Link="Linked\SplitTunnelSettings.cs" />
-    <Compile Include="..\Moz_Avalonia\Models\AppSettings.cs" Link="Linked\AppSettings.cs" />
-    <Compile Include="..\Moz_Avalonia\Services\Vpn\IVpnBackend.cs" Link="Linked\IVpnBackend.cs" />
-    <Compile Include="..\Moz_Avalonia\Services\Vpn\SingBoxConfigBuilder.cs" Link="Linked\SingBoxConfigBuilder.cs" />
-    <Compile Include="..\Moz_Avalonia\Services\Vpn\WindowsVpnBackend.cs" Link="Linked\WindowsVpnBackend.cs" />
-    <Compile Include="..\Moz_Avalonia\Services\Vpn\BinaryExtractorService.cs" Link="Linked\BinaryExtractorService.cs" />
-    <Compile Include="..\Moz_Avalonia\Services\Vpn\VoMProxyRunner.cs" Link="Linked\VoMProxyRunner.cs" />
-    <Compile Include="..\Moz_Avalonia\Services\Vpn\WindowsChildProcess.cs" Link="Linked\WindowsChildProcess.cs" />
-    <Compile Include="..\Moz_Avalonia\Services\DesktopVpnServiceManager.cs" Link="Linked\DesktopVpnServiceManager.cs" />
-    <Compile Include="..\Moz_Avalonia\Services\IVpnServiceManager.cs" Link="Linked\IVpnServiceManager.cs" />
+    <Compile Include="..\Moz.App.Core\Models\SplitTunnelSettings.cs" Link="Linked\SplitTunnelSettings.cs" />
+    <Compile Include="..\Moz.App.Core\Models\AppSettings.cs" Link="Linked\AppSettings.cs" />
+    <Compile Include="..\Moz.App.Core\Services\Vpn\IVpnBackend.cs" Link="Linked\IVpnBackend.cs" />
+    <Compile Include="..\Moz.App.Core\Services\Vpn\SingBoxConfigBuilder.cs" Link="Linked\SingBoxConfigBuilder.cs" />
+    <Compile Include="..\Moz.App.Core\Services\Vpn\WindowsVpnBackend.cs" Link="Linked\WindowsVpnBackend.cs" />
+    <Compile Include="..\Moz.App.Core\Services\Vpn\BinaryExtractorService.cs" Link="Linked\BinaryExtractorService.cs" />
+    <Compile Include="..\Moz.App.Core\Services\Vpn\VoMProxyRunner.cs" Link="Linked\VoMProxyRunner.cs" />
+    <Compile Include="..\Moz.App.Core\Services\Vpn\WindowsChildProcess.cs" Link="Linked\WindowsChildProcess.cs" />
+    <Compile Include="..\Moz.App.Core\Services\DesktopVpnServiceManager.cs" Link="Linked\DesktopVpnServiceManager.cs" />
+    <Compile Include="..\Moz.App.Core\Services\IVpnServiceManager.cs" Link="Linked\IVpnServiceManager.cs" />
+    <Compile Include="..\Moz.App.Core\Hosting\AppIdentity.cs" Link="Linked\AppIdentity.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- Same logical-name suffixes the app uses (win-x64.sing-box.exe / win-x64.wintun.dll). -->
-    <EmbeddedResource Include="..\Moz_Avalonia\Resources\Binaries\win-x64\sing-box.exe" LogicalName="Moz_Avalonia.Resources.Binaries.win-x64.sing-box.exe" />
-    <EmbeddedResource Include="..\Moz_Avalonia\Resources\Binaries\win-x64\wintun.dll" LogicalName="Moz_Avalonia.Resources.Binaries.win-x64.wintun.dll" />
+    <EmbeddedResource Include="..\Moz.App.Core\Resources\Binaries\win-x64\sing-box.exe" LogicalName="Moz_Avalonia.Resources.Binaries.win-x64.sing-box.exe" />
+    <EmbeddedResource Include="..\Moz.App.Core\Resources\Binaries\win-x64\wintun.dll" LogicalName="Moz_Avalonia.Resources.Binaries.win-x64.wintun.dll" />
   </ItemGroup>
 
   <ItemGroup>

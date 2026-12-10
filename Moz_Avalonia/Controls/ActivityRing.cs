@@ -3,24 +3,9 @@ using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Moz.App.Core.Models;
 
 namespace Moz_Avalonia.Controls;
-
-/// <summary>What an <see cref="ActivityRing"/> is telling the user. Each value has its own colors in <see cref="RingPalette"/>.</summary>
-public enum RingActivity
-{
-    /// <summary>Nothing in progress: the ring fades out.</summary>
-    None,
-
-    /// <summary>A connection is being established: a green comet with no visible track.</summary>
-    Connecting,
-
-    /// <summary>The Moz connection is up while something slow runs on top of it (tunnel restart, TUN switch…): yellow on green.</summary>
-    Working,
-
-    /// <summary>The Moz connection dropped and is being re-established: yellow on red.</summary>
-    Reconnecting,
-}
 
 /// <summary>Track and arc colors per <see cref="RingActivity"/>. Change them here to restyle every ring at once.</summary>
 public static class RingPalette

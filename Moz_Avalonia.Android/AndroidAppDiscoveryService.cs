@@ -5,7 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Android.Content;
 using Android.Content.PM;
-using Moz_Avalonia.Services;
+using Moz.App.Core.Services;
 
 namespace Moz_Avalonia.Android;
 

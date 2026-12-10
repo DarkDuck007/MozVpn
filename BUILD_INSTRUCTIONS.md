@@ -282,11 +282,11 @@ Neither Windows build has been run on Windows from this pipeline. Check the syst
 Sign every Windows release executable before publishing it. Windows 11 **Smart App Control** (SAC), which is on by default on clean installs, blocks unsigned executables and DLLs that have no cloud reputation. An unsigned `MozVPN-*.exe` simply fails to start on those machines, with "An Application Control policy has blocked this file". Users can turn SAC off, but they cannot turn it back on without resetting Windows, so do not tell them to do that.
 
 - Sign with a certificate that chains to a Microsoft-trusted CA: an OV/EV code-signing certificate, or Azure Trusted Signing. A self-signed certificate does not satisfy SAC.
-- Sign the **bundled `sing-box.exe` as well** (`Moz_Avalonia/Resources/Binaries/win-x64/`). The app extracts it to `%LOCALAPPDATA%\MozVpn\bin` and runs it, and SAC evaluates it separately. `wintun.dll` is already signed by WireGuard LLC.
+- Sign the **bundled `sing-box.exe` as well** (`Moz.App.Core/Resources/Binaries/win-x64/`). The app extracts it to `%LOCALAPPDATA%\MozVpn\bin` and runs it, and SAC evaluates it separately. `wintun.dll` is already signed by WireGuard LLC.
 - Sign `sing-box.exe` before the publish that embeds it, then sign the final single-file `.exe`. Use an RFC 3161 timestamp so signatures stay valid after the certificate expires:
 
 ```powershell
-signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a Moz_Avalonia\Resources\Binaries\win-x64\sing-box.exe
+signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a Moz.App.Core\Resources\Binaries\win-x64\sing-box.exe
 # ... dotnet publish ...
 signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a artifacts\Moz_Avalonia\v1.2\MozVPN-1.2-win-x64.exe
 signtool verify /pa /v artifacts\Moz_Avalonia\v1.2\MozVPN-1.2-win-x64.exe

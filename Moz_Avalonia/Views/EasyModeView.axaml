@@ -1,8 +1,8 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:vm="using:Moz_Avalonia.ViewModels"
+             xmlns:vm="using:Moz.App.Core.ViewModels"
              xmlns:controls="using:Moz_Avalonia.Controls"
-             xmlns:models="using:Moz_Avalonia.Models"
+             xmlns:models="using:Moz.App.Core.Models"
              x:Class="Moz_Avalonia.Views.EasyModeView"
              x:DataType="vm:MainViewModel">
   <UserControl.Resources>
@@ -255,7 +255,7 @@
                 <PathIcon Width="11" Height="11" Foreground="#8FA4B7"
                           Data="M12,2 A10,10 0 1,0 22,12 A10,10 0 0,0 12,2 Z M12,4 A8,8 0 1,1 4,12 A8,8 0 0,1 12,4 Z M11,7 L11,13 L16,16 L17,14.5 L12.5,12 L12.5,7 Z" />
                 <TextBlock Text="{Binding Easy.ActiveConnection.Latency, FallbackValue=—}"
-                           Foreground="{Binding Easy.ActiveConnection.LatencyBrush, FallbackValue=Gray}"
+                           Foreground="{Binding Easy.ActiveConnection.LatencyTone, Converter={x:Static controls:ToneBrushes.Latency}, FallbackValue=Gray}"
                            FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
               </StackPanel>
 

@@ -52,13 +52,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-        <Folder Include="Models\" />
         <AvaloniaResource Include="Assets\**" />
-        <EmbeddedResource Include="..\MozVpnWPF\ServerList.txt" Link="Resources\ServerList.txt" />
-        <EmbeddedResource Include="..\MozVpnWPF\StunList.txt" Link="Resources\StunList.txt" />
-        <EmbeddedResource Include="Resources\EasyServers.json" />
-        <EmbeddedResource Include="Resources\Binaries\linux-x64\*" Condition="('$(RuntimeIdentifier)' == 'linux-x64' or '$(RuntimeIdentifier)' == '') and '$(TargetFramework)' == 'net11.0'" />
-        <EmbeddedResource Include="Resources\Binaries\win-x64\*" Condition="('$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == '') and '$(TargetFramework)' == 'net11.0'" />
     </ItemGroup>
 
     <ItemGroup>
@@ -70,12 +64,13 @@
             <IncludeAssets Condition="'$(Configuration)' != 'Debug'">None</IncludeAssets>
             <PrivateAssets Condition="'$(Configuration)' != 'Debug'">All</PrivateAssets>
         </PackageReference>
-        <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
         <PackageReference Include="HotAvalonia" Version="3.1.4" Condition="'$(TargetFramework)' == 'net11.0'" />
+        <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
         <PackageReference Include="DialogHost.Avalonia" Version="0.12.3" />
     </ItemGroup>
 
     <ItemGroup>
+        <ProjectReference Include="..\Moz.App.Core\Moz.App.Core.csproj" />
         <ProjectReference Include="..\MozUtil\MozUtil.csproj" />
     </ItemGroup>
     <!-- Linux NativeAOT single file: a native executable cannot dlopen libraries packed inside itself, so embed

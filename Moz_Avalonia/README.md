@@ -28,7 +28,7 @@ The app always opens in the simple view (Easy mode), a single connect button. Ta
 switch to Advanced mode (profiles, relays, STUN testing) and tap it again to return. While an easy-mode connection
 is up, switching asks you to disconnect first.
 
-The servers come from `Resources/EasyServers.json`, which is embedded at build time. Each entry has a
+The servers come from `../Moz.App.Core/Resources/EasyServers.json`, which is embedded at build time. Each entry has a
 user-facing `name`, a `url`, a `protocol` (`Reliable`, `MZRoam`, `TCP`, `Unreliable`) and optional Moz parameters
 (`maxChannels`, `stun`, `skipStun`, `forceSymmetric`, roam settings, `httpProxy`, STUN spoofing).
 

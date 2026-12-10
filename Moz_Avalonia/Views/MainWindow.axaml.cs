@@ -3,8 +3,8 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
-using Moz_Avalonia.Services;
-using Moz_Avalonia.ViewModels;
+using Moz.App.Core.Services;
+using Moz.App.Core.ViewModels;
 
 namespace Moz_Avalonia.Views;
 

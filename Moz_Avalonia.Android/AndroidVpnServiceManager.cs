@@ -1,7 +1,7 @@
 using Android.App;
 using Android.Content;
-using Moz_Avalonia.Models;
-using Moz_Avalonia.Services;
+using Moz.App.Core.Models;
+using Moz.App.Core.Services;
 
 namespace Moz_Avalonia.Android;
 
