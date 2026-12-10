@@ -46,11 +46,35 @@ public partial class MainWindow : Window
         };
     }
 
+    private bool CanUseAsDialogOwner() => IsVisible && WindowState != WindowState.Minimized;
+
+    private static Task ShowStandaloneAsync(Window dialog)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnClosed(object? sender, System.EventArgs e)
+        {
+            dialog.Closed -= OnClosed;
+            tcs.TrySetResult();
+        }
+        dialog.Closed += OnClosed;
+        dialog.Show();
+        dialog.Activate();
+        return tcs.Task;
+    }
+
     private async Task<StunNatGroup?> ShowStunNatGroupDialogAsync(
         System.Collections.Generic.IReadOnlyList<StunNatGroup> groups)
     {
-        var dialog = new StunNatChoiceDialog(groups);
-        return await dialog.ShowDialog<StunNatGroup?>(this);
+        var dialog = new StunNatChoiceDialog(groups) { Icon = Icon };
+        if (CanUseAsDialogOwner())
+        {
+            dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            return await dialog.ShowDialog<StunNatGroup?>(this);
+        }
+
+        dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        await ShowStandaloneAsync(dialog);
+        return dialog.SelectedGroup;
     }
 
     private async Task<bool> ShowConfirmationAsync(string title, string message, string acceptText)
@@ -58,15 +82,19 @@ public partial class MainWindow : Window
         bool isDestructive = acceptText.Contains("Delete", System.StringComparison.OrdinalIgnoreCase)
             || acceptText.Contains("Discard", System.StringComparison.OrdinalIgnoreCase)
             || acceptText.Contains("Disconnect", System.StringComparison.OrdinalIgnoreCase);
+        bool useOwner = CanUseAsDialogOwner();
+        bool result = false;
         var accept = new Button { Content = acceptText, Classes = { isDestructive ? "danger" : "accent" }, MinWidth = 88 };
         var cancel = new Button { Content = "Cancel", MinWidth = 88 };
         var dialog = new Window
         {
             Title = title,
+            Icon = Icon,
             Width = 420,
-            Height = 180,
+            MinHeight = 180,
+            SizeToContent = SizeToContent.Height,
             CanResize = false,
-            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            WindowStartupLocation = useOwner ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
             Background = Brush.Parse("#101D29"),
             Content = new Grid
             {
@@ -81,14 +109,29 @@ public partial class MainWindow : Window
                         Orientation = Orientation.Horizontal,
                         HorizontalAlignment = HorizontalAlignment.Right,
                         Spacing = 8,
+                        Margin = new Thickness(0, 16, 0, 0),
                         Children = { cancel, accept }
                     }
                 }
             }
         };
-        cancel.Click += (_, _) => dialog.Close(false);
-        accept.Click += (_, _) => dialog.Close(true);
-        return await dialog.ShowDialog<bool>(IsVisible ? this : null!);
+        cancel.Click += (_, _) =>
+        {
+            result = false;
+            dialog.Close(false);
+        };
+        accept.Click += (_, _) =>
+        {
+            result = true;
+            dialog.Close(true);
+        };
+        if (useOwner)
+        {
+            return await dialog.ShowDialog<bool>(this);
+        }
+
+        await ShowStandaloneAsync(dialog);
+        return result;
     }
 
     public void ShowFromTray()
@@ -171,13 +214,15 @@ public partial class MainWindow : Window
         var exitBtn = new Button { Content = "Close Entirely", Classes = { "danger" }, MinWidth = 110 };
         var cancelBtn = new Button { Content = "Cancel", MinWidth = 80 };
 
+        bool useOwner = CanUseAsDialogOwner();
         var dialog = new Window
         {
             Title = "Close MozVPN",
+            Icon = Icon,
             Width = 460,
             Height = 180,
             CanResize = false,
-            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            WindowStartupLocation = useOwner ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
             Background = Brush.Parse("#101D29"),
             Content = new Grid
             {
@@ -223,7 +268,14 @@ public partial class MainWindow : Window
             dialog.Close();
         };
 
-        await dialog.ShowDialog(IsVisible ? this : null!);
+        if (useOwner)
+        {
+            await dialog.ShowDialog(this);
+        }
+        else
+        {
+            await ShowStandaloneAsync(dialog);
+        }
         return result;
     }
 

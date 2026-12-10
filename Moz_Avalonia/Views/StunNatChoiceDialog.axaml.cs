@@ -21,11 +21,20 @@ public partial class StunNatChoiceDialog : Window
     }
 
     public ObservableCollection<StunNatGroup> Groups { get; }
+    public StunNatGroup? SelectedGroup { get; private set; }
 
-    private void CancelClicked(object? sender, RoutedEventArgs e) => Close(null);
+    private void CancelClicked(object? sender, RoutedEventArgs e)
+    {
+        SelectedGroup = null;
+        Close(null);
+    }
 
     private void AcceptClicked(object? sender, RoutedEventArgs e)
     {
-        if (GroupsList.SelectedItem is StunNatGroup selected) Close(selected);
+        if (GroupsList.SelectedItem is StunNatGroup selected)
+        {
+            SelectedGroup = selected;
+            Close(selected);
+        }
     }
 }

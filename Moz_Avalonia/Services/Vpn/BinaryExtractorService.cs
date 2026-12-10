@@ -266,13 +266,18 @@ public static class BinaryExtractorService
         using var stream = asm.GetManifestResourceStream(resourceName);
         if (stream == null) return;
 
-        if (File.Exists(destinationPath))
+        // Compare content, not just length: a rebuilt binary (e.g. a patched sing-box) can keep the same size.
+        if (File.Exists(destinationPath) && new FileInfo(destinationPath).Length == stream.Length)
         {
-            var info = new FileInfo(destinationPath);
-            if (info.Length == stream.Length)
+            bool identical;
+            using (var existing = File.OpenRead(destinationPath))
             {
-                return;
+                identical = System.Security.Cryptography.SHA256.HashData(existing)
+                    .AsSpan().SequenceEqual(System.Security.Cryptography.SHA256.HashData(stream));
             }
+            if (identical)
+                return;
+            stream.Position = 0;
         }
 
         string tempPath = destinationPath + ".tmp";

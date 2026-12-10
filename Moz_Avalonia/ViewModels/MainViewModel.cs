@@ -634,19 +634,26 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     {
         if (_highJitterSuggestionShown || ConnectionTuning.HighJitterLink) return;
         _highJitterSuggestionShown = true;
-        NotifyConnectionStatus("Unstable latency detected",
-            $"{connectionName}: latency swings by about {report.SpreadMs} ms. High-jitter link mode may help.");
-        bool enable = await ConfirmAsync("Unstable latency detected",
-            $"The latency of “{connectionName}” keeps swinging by about {report.SpreadMs} ms " +
-            $"(typical round trip {report.MedianRttMs} ms). On links like this, High-jitter link mode is usually much faster.\n\n" +
-            "Turn it on for all connections now? It applies without reconnecting, and you can turn it off again in " +
-            "Settings → Connection settings. Leave it off on normal links.",
-            "Turn on");
-        if (!enable) return;
-        _settings.ConnectionTuning.HighJitterLink = true;
-        await SaveAsync();
-        ConnectionTuning.SetHighJitterLink(true);
-        StatusMessage = "High-jitter link mode is on for all connections.";
+        try
+        {
+            NotifyConnectionStatus("Unstable latency detected",
+                $"{connectionName}: latency swings by about {report.SpreadMs} ms. High-jitter link mode may help.");
+            bool enable = await ConfirmAsync("Unstable latency detected",
+                $"The latency of “{connectionName}” keeps swinging by about {report.SpreadMs} ms " +
+                $"(typical round trip {report.MedianRttMs} ms). On links like this, High-jitter link mode is usually much faster.\n\n" +
+                "Turn it on for all connections now? It applies without reconnecting, and you can turn it off again in " +
+                "Settings → Connection settings. Leave it off on normal links.",
+                "Turn on");
+            if (!enable) return;
+            _settings.ConnectionTuning.HighJitterLink = true;
+            await SaveAsync();
+            ConnectionTuning.SetHighJitterLink(true);
+            StatusMessage = "High-jitter link mode is on for all connections.";
+        }
+        catch (Exception ex)
+        {
+            MozUtil.Logger.Log($"[MainViewModel] High-jitter prompt failed: {ex}");
+        }
     }
 
     private void OpenSettingsPage()

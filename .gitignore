@@ -368,3 +368,7 @@ FodyWeavers.xsd
 # Android signing keystores
 *.keystore
 *.jks
+
+# sing-box-lite build scratch (tools/sing-box-lite/build.sh)
+tools/sing-box-lite/.patched-sing-box/
+tools/sing-box-lite/.patched-go.*
