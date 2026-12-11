@@ -25,7 +25,8 @@ public partial class EasyModeView : UserControl
     private void UpdateResponsiveLayout(double width)
     {
         if (width <= 0) return;
-        EasyLayoutPanel.Classes.Set("wide", width >= 780);
+        // Column (360) + card (420) + gap (24) + outer margins (32).
+        EasyLayoutPanel.Classes.Set("wide", width >= 840);
     }
 
     /// <summary>Tap/click the graph to show the per-link table, and the table to go back (scroll bar clicks excluded).</summary>

@@ -8,11 +8,11 @@
   <UserControl.Resources>
     <!-- One row of the live link table: label, state, down/s, up/s, total. Tiny font, no padding: ~9 rows per box. -->
     <DataTemplate x:Key="LinkRowTemplate" x:DataType="models:LinkStatRow">
-      <Grid ColumnDefinitions="*,38,26,26,28" Classes="linkRow" Opacity="{Binding RowOpacity}">
+      <Grid ColumnDefinitions="*,46,26,26,28" Classes="linkRow" Opacity="{Binding RowOpacity}">
         <TextBlock Grid.Column="0" Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
         <TextBlock Grid.Column="1" Text="{Binding State}" Classes="linkState" />
-        <TextBlock Grid.Column="2" Text="{Binding Down}" Classes="linkNum" Foreground="#4CC9F0" />
-        <TextBlock Grid.Column="3" Text="{Binding Up}" Classes="linkNum" Foreground="#F72585" />
+        <TextBlock Grid.Column="2" Text="{Binding Down}" Classes="linkNum" Foreground="{DynamicResource MozInboundBrush}" />
+        <TextBlock Grid.Column="3" Text="{Binding Up}" Classes="linkNum" Foreground="{DynamicResource MozOutboundBrush}" />
         <TextBlock Grid.Column="4" Text="{Binding Total}" Classes="linkNum" />
       </Grid>
     </DataTemplate>
@@ -33,11 +33,11 @@
       <Setter Property="TextAlignment" Value="Right" />
     </Style>
     <Style Selector="Grid.linkRow > TextBlock.linkState">
-      <Setter Property="Foreground" Value="#9FB3C6" />
+      <Setter Property="Foreground" Value="{DynamicResource MozMutedBrush}" />
       <Setter Property="Margin" Value="2,0,0,0" />
     </Style>
     <Style Selector="Grid.linkHeader > TextBlock">
-      <Setter Property="Foreground" Value="#8FA4B7" />
+      <Setter Property="Foreground" Value="{DynamicResource MozMutedBrush}" />
       <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
 
@@ -60,8 +60,8 @@
     </Style>
 
     <Style Selector="Button.easyConnect">
-      <Setter Property="Background" Value="#13263A" />
-      <Setter Property="BorderBrush" Value="#24384A" />
+      <Setter Property="Background" Value="{DynamicResource MozConnectBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource MozConnectBorderBrush}" />
       <Setter Property="BorderThickness" Value="3" />
       <Setter Property="Transitions">
         <Transitions>
@@ -70,17 +70,19 @@
       </Setter>
     </Style>
     <Style Selector="Button.easyConnect:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Background" Value="#183049" />
-      <Setter Property="BorderBrush" Value="#4CC9F0" />
+      <Setter Property="Background" Value="{DynamicResource MozConnectHoverBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource MozConnectHoverBorderBrush}" />
     </Style>
     <Style Selector="Button.easyConnect.connected">
-      <Setter Property="BorderBrush" Value="#34C759" />
+      <Setter Property="Background" Value="{DynamicResource MozConnectedBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource MozConnectedBorderBrush}" />
     </Style>
     <Style Selector="Button.easyConnect.failed">
-      <Setter Property="BorderBrush" Value="#FF8A8A" />
+      <Setter Property="Background" Value="{DynamicResource MozFailedBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource MozFailedBorderBrush}" />
     </Style>
     <Style Selector="Button.easyConnect.connecting">
-      <Setter Property="BorderBrush" Value="#FFC736" />
+      <Setter Property="BorderBrush" Value="{DynamicResource MozConnectingBorderBrush}" />
     </Style>
 
     <!-- Window-width responsive layout: Vertical when narrow, Horizontal when wide -->
@@ -147,20 +149,60 @@
       <Setter Property="HorizontalAlignment" Value="Stretch" />
     </Style>
     <Style Selector="StackPanel.easyLayout.wide > StackPanel.easyConnectColumn">
-      <Setter Property="Width" Value="300" />
+      <Setter Property="Width" Value="360" />
       <Setter Property="HorizontalAlignment" Value="Center" />
+    </Style>
+    <!-- The status title may use the gap beside the column (wide: half the card's margin), so long names wrap late. -->
+    <Style Selector="StackPanel.easyLayout.wide StackPanel.easyTitle">
+      <Setter Property="Margin" Value="-24,0" />
+    </Style>
+
+    <!-- The tunnel switch: a box styled like the server selector beside it, filled when on. -->
+    <Style Selector="ToggleButton.tunBox">
+      <Setter Property="Width" Value="64" />
+      <Setter Property="VerticalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Padding" Value="4,2" />
+      <Setter Property="Background" Value="{DynamicResource ComboBoxBackground}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ComboBoxBorderBrush}" />
+      <Setter Property="BorderThickness" Value="{DynamicResource ComboBoxBorderThemeThickness}" />
+      <Setter Property="CornerRadius" Value="{DynamicResource ControlCornerRadius}" />
+      <Setter Property="Foreground" Value="{DynamicResource MozTextBrush}" />
+    </Style>
+    <Style Selector="ToggleButton.tunBox:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource ComboBoxBackgroundPointerOver}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ComboBoxBorderBrushPointerOver}" />
+      <Setter Property="Foreground" Value="{DynamicResource MozTextBrush}" />
+    </Style>
+    <Style Selector="ToggleButton.tunBox:checked /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource MozTunBadgeBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ComboBoxBorderBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource MozTunBadgeTextBrush}" />
+    </Style>
+    <Style Selector="ToggleButton.tunBox:checked:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource MozTunBadgeBrush}" />
+      <Setter Property="Opacity" Value="0.9" />
+    </Style>
+    <Style Selector="ToggleButton.tunBox:checked TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource MozTunBadgeTextBrush}" />
     </Style>
   </UserControl.Styles>
 
   <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+    <!-- Paper: the grid is drawn inside the scrolled content, so it scrolls with the page. -->
+    <controls:GridSurface Background="{DynamicResource MozPageBrush}"
+                          MinHeight="{Binding $parent[ScrollViewer].Viewport.Height}">
     <StackPanel x:Name="EasyLayoutPanel"
                 Classes="easyLayout"
                 VerticalAlignment="Center">
 
       <!-- Connect Column (centered when disconnected; slides left on wide / up on narrow when connected) -->
-      <StackPanel Classes="easyConnectColumn" Spacing="10" VerticalAlignment="Center">
-        <StackPanel Spacing="3" HorizontalAlignment="Center">
-          <TextBlock Text="{Binding Easy.StatusTitle}" FontSize="20" FontWeight="Bold" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
+      <StackPanel Classes="easyConnectColumn" Spacing="6" VerticalAlignment="Center">
+        <StackPanel Classes="easyTitle" Spacing="3" HorizontalAlignment="Stretch" Margin="0,0,0,4">
+          <TextBlock Text="{Binding Easy.StatusTitle, Converter={x:Static controls:BreakAtSpaces.Converter}}" Classes="title status"
+                     Classes.connected="{Binding Easy.IsConnected}" Classes.connecting="{Binding Easy.IsConnecting}"
+                     HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="WrapWithOverflow" />
           <TextBlock Text="{Binding Easy.StatusDetail}" Classes="muted" FontSize="12" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MinHeight="18" />
         </StackPanel>
 
@@ -188,7 +230,7 @@
           </Panel>
         </Button>
         </Panel>
-        <TextBlock Text="{Binding Easy.ButtonCaption}" FontWeight="SemiBold" FontSize="14" HorizontalAlignment="Center" Foreground="#DDE7F0" />
+        <TextBlock Text="{Binding Easy.ButtonCaption}" FontWeight="SemiBold" FontSize="14" HorizontalAlignment="Center" Margin="0,-2,0,0" Foreground="{DynamicResource MozCaptionBrush}" />
 
         <Button Content="Stop tunnel (disable killswitch)"
                 IsVisible="{Binding Easy.IsKillSwitchHoldingTun}"
@@ -198,9 +240,9 @@
                 ToolTip.Tip="Stop the active TUN tunnel to restore direct internet access" />
 
         <!-- Server selector & TUN switch side by side -->
-        <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="10" RowSpacing="3" IsVisible="{Binding Easy.HasServers}">
+        <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="8" RowSpacing="3" IsVisible="{Binding Easy.HasServers}">
           <TextBlock Grid.Row="0" Grid.Column="0" Text="Server" Classes="muted" FontSize="11" />
-          <TextBlock Grid.Row="0" Grid.Column="1" Text="TUN" Classes="muted" FontSize="11"
+          <TextBlock Grid.Row="0" Grid.Column="1" Text="Tunnel" Classes="muted" FontSize="11"
                      HorizontalAlignment="Center"
                      IsVisible="{Binding Easy.IsDesktop}" />
           <ComboBox Grid.Row="1" Grid.Column="0"
@@ -210,21 +252,26 @@
                     HorizontalAlignment="Stretch">
             <ComboBox.ItemTemplate>
               <DataTemplate x:DataType="vm:EasyServerOption">
+                <!-- Names too long for the box scroll slowly instead of being cut off. -->
                 <StackPanel Spacing="0">
-                  <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="12" />
-                  <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="10" />
+                  <controls:MarqueeTextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="12" />
+                  <controls:MarqueeTextBlock Text="{Binding Detail}" Classes="muted" FontSize="10" />
                 </StackPanel>
               </DataTemplate>
             </ComboBox.ItemTemplate>
           </ComboBox>
-          <ToggleSwitch Grid.Row="1" Grid.Column="1"
+          <ToggleButton Grid.Row="1" Grid.Column="1" Classes="tunBox"
                         IsVisible="{Binding Easy.IsDesktop}"
                         IsChecked="{Binding Easy.UseTun}"
                         IsEnabled="{Binding Easy.CanToggleTun}"
-                        OnContent="On" OffContent="Off"
-                        FontSize="11" Padding="0" Margin="0"
-                        VerticalAlignment="Center"
-                        ToolTip.Tip="Route all system traffic through Moz (asks for administrator rights on Windows/Linux)" />
+                        AutomationProperties.Name="Tunnel"
+                        ToolTip.Tip="Route all system traffic through Moz (asks for administrator rights on Windows/Linux)">
+            <StackPanel Spacing="0">
+              <TextBlock Text="TUN" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center" />
+              <TextBlock Text="On" FontSize="10" HorizontalAlignment="Center" IsVisible="{Binding Easy.UseTun}" />
+              <TextBlock Text="Off" Classes="muted" FontSize="10" HorizontalAlignment="Center" IsVisible="{Binding !Easy.UseTun}" />
+            </StackPanel>
+          </ToggleButton>
         </Grid>
       </StackPanel>
 
@@ -233,26 +280,26 @@
               Classes.connected="{Binding Easy.IsConnected}"
               ClipToBounds="True"
               VerticalAlignment="Center">
-        <Border Classes="card easyStatsCard" Padding="12">
+        <controls:GridBorder Classes="card easyStatsCard" Padding="12">
           <StackPanel Spacing="9">
-            <TextBlock Text="{Binding Easy.ActiveServerName}" FontWeight="SemiBold" FontSize="13" />
+            <TextBlock Text="{Binding Easy.ActiveServerName}" Classes="subsection" />
 
             <!-- Proxy endpoints -->
             <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
               <StackPanel>
                 <TextBlock Text="SOCKS5" Classes="muted" FontSize="9" />
-                <SelectableTextBlock Text="{Binding Easy.ActiveConnection.SocksAddress, FallbackValue=—}" FontSize="11" FontWeight="SemiBold" Foreground="#4CC9F0" />
+                <SelectableTextBlock Text="{Binding Easy.ActiveConnection.SocksAddress, FallbackValue=—}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource MozAccentTextBrush}" />
               </StackPanel>
               <StackPanel Grid.Column="1">
                 <TextBlock Text="HTTP" Classes="muted" FontSize="9" />
-                <SelectableTextBlock Text="{Binding Easy.ActiveConnection.HttpAddress, FallbackValue=—}" FontSize="11" FontWeight="SemiBold" Foreground="#4CC9F0" />
+                <SelectableTextBlock Text="{Binding Easy.ActiveConnection.HttpAddress, FallbackValue=—}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource MozAccentTextBrush}" />
               </StackPanel>
             </Grid>
 
             <!-- Compact inline icon stats: Latency, Packet Loss, Down, Up -->
             <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="6">
               <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" ToolTip.Tip="Latency">
-                <PathIcon Width="11" Height="11" Foreground="#8FA4B7"
+                <PathIcon Width="11" Height="11" Foreground="{DynamicResource MozMutedBrush}"
                           Data="M12,2 A10,10 0 1,0 22,12 A10,10 0 0,0 12,2 Z M12,4 A8,8 0 1,1 4,12 A8,8 0 0,1 12,4 Z M11,7 L11,13 L16,16 L17,14.5 L12.5,12 L12.5,7 Z" />
                 <TextBlock Text="{Binding Easy.ActiveConnection.Latency, FallbackValue=—}"
                            Foreground="{Binding Easy.ActiveConnection.LatencyTone, Converter={x:Static controls:ToneBrushes.Latency}, FallbackValue=Gray}"
@@ -260,20 +307,20 @@
               </StackPanel>
 
               <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" ToolTip.Tip="Packet loss">
-                <PathIcon Width="11" Height="11" Foreground="#8FA4B7"
+                <PathIcon Width="11" Height="11" Foreground="{DynamicResource MozMutedBrush}"
                           Data="M1,21 L23,21 L12,2 L1,21 Z M13,18 L11,18 L11,16 L13,16 L13,18 Z M13,14 L11,14 L11,10 L13,10 L13,14 Z" />
                 <TextBlock Text="{Binding Easy.ActiveConnection.PacketLoss, FallbackValue=0%}"
                            FontSize="11" VerticalAlignment="Center" />
               </StackPanel>
 
               <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center" ToolTip.Tip="Download speed">
-                <TextBlock Text="↓" Foreground="#4CC9F0" FontSize="12" FontWeight="Bold" VerticalAlignment="Center" />
+                <TextBlock Text="↓" Foreground="{DynamicResource MozInboundBrush}" FontSize="12" FontWeight="Bold" VerticalAlignment="Center" />
                 <TextBlock Text="{Binding Easy.ActiveConnection.InboundRate, FallbackValue=—}"
                            FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
               </StackPanel>
 
               <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center" ToolTip.Tip="Upload speed">
-                <TextBlock Text="↑" Foreground="#F72585" FontSize="12" FontWeight="Bold" VerticalAlignment="Center" />
+                <TextBlock Text="↑" Foreground="{DynamicResource MozOutboundBrush}" FontSize="12" FontWeight="Bold" VerticalAlignment="Center" />
                 <TextBlock Text="{Binding Easy.ActiveConnection.OutboundRate, FallbackValue=—}"
                            FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
               </StackPanel>
@@ -288,7 +335,7 @@
                 <controls:BandwidthGraph Connection="{Binding Easy.ActiveConnection}" IsVisible="{Binding !Easy.ShowLinkStats}" />
                 <Grid ColumnDefinitions="*,7,*" IsVisible="{Binding Easy.ShowLinkStats}">
               <DockPanel Grid.Column="0">
-                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,38,26,26,28" Classes="linkRow linkHeader">
+                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,46,26,26,28" Classes="linkRow linkHeader">
                   <TextBlock Grid.Column="0" Text="{Binding Easy.ActiveConnection.LeftLinksTitle, FallbackValue=UDP}" />
                   <TextBlock Grid.Column="1" Text="state" Classes="linkState" />
                   <TextBlock Grid.Column="2" Text="↓/s" Classes="linkNum" />
@@ -299,9 +346,9 @@
                   <ItemsControl ItemsSource="{Binding Easy.ActiveConnection.LeftLinks}" ItemTemplate="{StaticResource LinkRowTemplate}" Margin="0,0,3,0" />
                 </ScrollViewer>
               </DockPanel>
-              <Border Grid.Column="1" Width="1" Background="#223548" HorizontalAlignment="Center" />
+              <Border Grid.Column="1" Width="1" Background="{DynamicResource MozDividerBrush}" HorizontalAlignment="Center" />
               <DockPanel Grid.Column="2">
-                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,38,26,26,28" Classes="linkRow linkHeader">
+                <Grid DockPanel.Dock="Top" ColumnDefinitions="*,46,26,26,28" Classes="linkRow linkHeader">
                   <TextBlock Grid.Column="0" Text="{Binding Easy.ActiveConnection.RightLinksTitle, FallbackValue=Channels}" />
                   <TextBlock Grid.Column="1" Text="state" Classes="linkState" />
                   <TextBlock Grid.Column="2" Text="↓/s" Classes="linkNum" />
@@ -320,19 +367,19 @@
             <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
               <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                 <TextBlock Text="Total" Classes="muted" FontSize="10" VerticalAlignment="Center" />
-                <TextBlock Text="↓" Foreground="#4CC9F0" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" />
+                <TextBlock Text="↓" Foreground="{DynamicResource MozInboundBrush}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" />
                 <TextBlock Text="{Binding Easy.ActiveConnection.TotalIn, FallbackValue=0 B}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
               </StackPanel>
               <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" HorizontalAlignment="Right">
                 <TextBlock Text="Total" Classes="muted" FontSize="10" VerticalAlignment="Center" />
-                <TextBlock Text="↑" Foreground="#F72585" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" />
+                <TextBlock Text="↑" Foreground="{DynamicResource MozOutboundBrush}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" />
                 <TextBlock Text="{Binding Easy.ActiveConnection.TotalOut, FallbackValue=0 B}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
               </StackPanel>
             </Grid>
 
             <!-- Desktop: isolated proxied browser & (Windows) system proxy inside the connected server card -->
             <StackPanel Spacing="7" IsVisible="{Binding Easy.IsDesktop}">
-              <Border Height="1" Background="#223548" Margin="0,2,0,1" />
+              <Border Height="1" Background="{DynamicResource MozDividerBrush}" Margin="0,2,0,1" />
               <TextBlock Text="Browser" Classes="muted" FontSize="11" FontWeight="SemiBold" />
               <TextBox Text="{Binding BrowserUrl}" PlaceholderText="URL to open" FontSize="11" Padding="6,4" />
               <WrapPanel HorizontalAlignment="Center">
@@ -348,9 +395,10 @@
               </WrapPanel>
             </StackPanel>
           </StackPanel>
-        </Border>
+        </controls:GridBorder>
       </Border>
 
     </StackPanel>
+    </controls:GridSurface>
   </ScrollViewer>
 </UserControl>

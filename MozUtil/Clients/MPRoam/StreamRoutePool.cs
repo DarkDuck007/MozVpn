@@ -17,14 +17,22 @@ namespace MozUtil.Clients.MPRoam
         /// </summary>
         public int RotateMinSeconds { get; init; } = MPRoamProtocol.DefaultRotateMinSeconds;
         public int RotateMaxSeconds { get; init; } = MPRoamProtocol.DefaultRotateMaxSeconds;
-        public int ConnectTimeoutMs { get; init; } = MPRoamProtocol.HelloTimeoutMs;
+        /// <summary>TLS / WebSocket / Hello handshake timeout.</summary>
+        public int HandshakeTimeoutMs { get; init; } = MPRoamProtocol.HelloTimeoutMs;
+        /// <summary>TCP connect timeout per dial.</summary>
+        public int ConnectTimeoutMs { get; init; } = MPRoamProtocol.ConnectTimeoutMs;
+        /// <summary>Drain and replace connections far below the fair share of throughput (see MPRoamProtocol.SlowFraction).</summary>
+        public bool ReplaceSlowConnections { get; init; } = true;
     }
 
     /// <summary>
-    /// The client's stream routes: a fixed number of connection slots spread over the endpoints. Each slot keeps one
-    /// connection up (reconnecting with per-endpoint backoff), optionally replaces it make-before-break when it reaches
-    /// its lifetime, and pings it to find dead connections. Data is scheduled round-robin in short bursts over ready
-    /// connections whose queues have room.
+    /// The client's stream routes: a fixed number of connection slots. The endpoints (route types, see
+    /// <see cref="MPRoamRouteTypes"/>) form one rotation: every dial takes the next endpoint after the previous dial's,
+    /// whether that one failed or connected, for the first connections, retries, lifetime rotations and too-slow
+    /// replacements alike, so the slots end up spread over every way that works. An endpoint that failed is skipped
+    /// while it backs off. Each slot keeps one connection up, replaces it make-before-break when it reaches its lifetime,
+    /// pings it to find dead connections, and drains it when it carries far less than its share. Data is scheduled
+    /// round-robin in short bursts over ready connections whose queues have room.
     /// </summary>
     public sealed class StreamRoutePool : IDisposable
     {
@@ -44,6 +52,18 @@ namespace MozUtil.Clients.MPRoam
         private readonly Slot[] _slots;
         private readonly EndpointState[] _endpointStates;
         private readonly List<StreamRouteConnection> _draining = new();
+        /// <summary>Recently failed dials and retired connections, kept for the link table for <see cref="RecentRowMs"/>.</summary>
+        private readonly List<(LinkStat Row, long Until)> _recent = new();
+        private const int RecentRowMs = 10000;
+        private const int MaxRecentRows = 12;
+        private const int SlowSkipMs = 30000;
+        private const int SlowSkipMaxMs = 300000;
+        /// <summary>Next endpoint in the rotation.</summary>
+        private int _routeCursor;
+        private long _lastRateSample;
+        private long _nextSlowEviction;
+        /// <summary>Connections drained for carrying too little (see MPRoamProtocol.SlowFraction).</summary>
+        private long _slowEvictions;
         private readonly object _lock = new();
         private volatile StreamRouteConnection[] _ready = Array.Empty<StreamRouteConnection>();
         private readonly ManualResetEventSlim _sessionReady = new(false);
@@ -73,7 +93,7 @@ namespace MozUtil.Clients.MPRoam
             _onData = onData;
             _endpointStates = endpoints.Select(_ => new EndpointState()).ToArray();
             _slots = Enumerable.Range(0, Math.Clamp(options.ConnectionCount, 1, 64))
-                .Select(i => new Slot(i % endpoints.Count)).ToArray();
+                .Select(_ => new Slot()).ToArray();
         }
 
         public uint SessionId => Volatile.Read(ref _sessionId);
@@ -189,8 +209,9 @@ namespace MozUtil.Clients.MPRoam
                             unanswered.Close($"replacement never answered a ping in {MPRoamProtocol.DeadAfterMs} ms");
                             slot.Pending = null;
                             slot.PendingReady = false;
+                            // The next try takes the next route type, so there is no need to wait long.
                             if (current != null)
-                                current.ReplaceAtTimestamp = now + MsToTicks(30000);
+                                current.ReplaceAtTimestamp = now + MsToTicks(5000);
                         }
                         else if (now - unanswered.LastPingTimestamp >= pingTicks)
                         {
@@ -204,8 +225,8 @@ namespace MozUtil.Clients.MPRoam
                         {
                             current.BeginDrain();
                             _draining.Add(current);
-                            if (DebugLog)
-                                Logger.Log($"[MPRoam] Rotated conn {current.Id} -> {pending.Id} ({_endpoints[slot.EndpointIndex]}).");
+                                if (DebugLog)
+                                Logger.Log($"[MPRoam] Rotated conn {current.Id} ({current.Description}) -> {pending.Id} ({pending.Description}).");
                         }
                         slot.Current = current = pending;
                         slot.Pending = null;
@@ -216,10 +237,17 @@ namespace MozUtil.Clients.MPRoam
                     bool wantsReplacement = current != null && current.ReplaceAtTimestamp != 0 && now >= current.ReplaceAtTimestamp;
                     if ((current == null || wantsReplacement) && slot.Pending == null && !slot.Connecting)
                     {
-                        EndpointState endpointState = _endpointStates[slot.EndpointIndex];
-                        if (now >= endpointState.NextAttemptTimestamp)
-                            BeginConnect(slot);
+                        int route = PickRoute(now);
+                        if (route >= 0)
+                            BeginConnect(slot, route);
                     }
+                }
+
+                if (now - _lastRateSample >= MsToTicks(1000))
+                {
+                    _lastRateSample = now;
+                    if (SampleRatesAndRetireSlow(now))
+                        readyChanged = true;
                 }
 
                 for (int i = _draining.Count - 1; i >= 0; i--)
@@ -236,7 +264,7 @@ namespace MozUtil.Clients.MPRoam
                     {
                         if (DebugLog && !draining.IsClosed)
                             Logger.Log($"[MPRoam] Closing drained conn {draining.Id} after {sinceDrain * 1000 / Stopwatch.Frequency} ms ({(settled ? "quiet" : "timeout")}).");
-                        draining.Close("rotated");
+                        draining.Close(draining.RetireReason ?? "rotated");
                         _draining.RemoveAt(i);
                     }
                     else if (now - draining.LastPingTimestamp >= pingTicks)
@@ -246,9 +274,100 @@ namespace MozUtil.Clients.MPRoam
                     }
                 }
 
+                for (int i = _recent.Count - 1; i >= 0; i--)
+                {
+                    if (now > _recent[i].Until)
+                        _recent.RemoveAt(i);
+                }
+
                 if (readyChanged)
                     RebuildReady();
             }
+        }
+
+        /// <summary>
+        /// The next endpoint in the rotation that is not backing off after a failure, advancing the cursor past it;
+        /// -1 when every endpoint is backing off. Called under the lock.
+        /// </summary>
+        private int PickRoute(long now)
+        {
+            int count = _endpoints.Count;
+            for (int i = 0; i < count; i++)
+            {
+                int index = _routeCursor;
+                _routeCursor = (_routeCursor + 1) % count;
+                if (now >= _endpointStates[index].NextAttemptTimestamp)
+                    return index;
+            }
+            return -1;
+        }
+
+        /// <summary>
+        /// Samples every slot's data counter and drains the one connection (at most one per
+        /// <see cref="MPRoamProtocol.SlowEvictionSpacingMs"/>) that carried less than
+        /// <see cref="MPRoamProtocol.SlowFraction"/> of the fair share over the window. Its slot then dials the next route
+        /// type. A slow connection gets even less over time (the schedulers on both ends prefer connections with queue
+        /// room and short head-of-line delay), so the share test separates it clearly. Called under the lock.
+        /// </summary>
+        private bool SampleRatesAndRetireSlow(long now)
+        {
+            long windowTicks = MsToTicks(MPRoamProtocol.SlowWindowSeconds * 1000L);
+            double total = 0;
+            int judged = 0;
+            Slot? slowestSlot = null;
+            double slowestRate = double.MaxValue;
+            var rates = new List<(StreamRouteConnection Connection, double Rate)>();
+            foreach (Slot slot in _slots)
+            {
+                StreamRouteConnection? connection = slot.Current;
+                if (connection == null || connection.IsClosed || connection.IsDraining)
+                    continue;
+                connection.DataRate.Sample(now, Interlocked.Read(ref connection.DataBytes));
+                if (!connection.DataRate.TryGetRate(windowTicks, out double rate))
+                    continue;
+                rates.Add((connection, rate));
+                total += rate;
+                judged++;
+                if (rate < slowestRate)
+                {
+                    slowestRate = rate;
+                    slowestSlot = slot;
+                }
+            }
+
+            if (!_options.ReplaceSlowConnections || judged < 2 || slowestSlot?.Current == null)
+                return false;
+            double share = total / judged;
+            if (share < MPRoamProtocol.SlowMinShareBytesPerSecond)
+                return false;
+            // A route type that keeps up again is forgiven its earlier too-slow verdicts.
+            foreach (var (connection, rate) in rates)
+            {
+                if (rate >= share * MPRoamProtocol.SlowFraction && connection.RouteIndex >= 0)
+                    _endpointStates[connection.RouteIndex].SlowStrikes = 0;
+            }
+            if (now < _nextSlowEviction || slowestRate >= share * MPRoamProtocol.SlowFraction)
+                return false;
+
+            StreamRouteConnection slow = slowestSlot.Current;
+            _nextSlowEviction = now + MsToTicks(MPRoamProtocol.SlowEvictionSpacingMs);
+            Interlocked.Increment(ref _slowEvictions);
+            Logger.Log($"[MPRoam] Stream route {slow.Id} via {slow.Description} is too slow: {slowestRate / 1024:0.0} KiB/s " +
+                       $"over {MPRoamProtocol.SlowWindowSeconds} s, fair share {share / 1024:0.0} KiB/s; replacing it with the next route type.");
+            // The rotation would bring the same route type back on its next lap; skip it for a while (30 s, doubling
+            // with each verdict in a row up to 5 min) so the slot goes to types that keep up.
+            if (slow.RouteIndex >= 0)
+            {
+                EndpointState state = _endpointStates[slow.RouteIndex];
+                state.SlowStrikes++;
+                double skipMs = Math.Min(SlowSkipMaxMs, SlowSkipMs * Math.Pow(2, Math.Min(state.SlowStrikes - 1, 4)));
+                state.NextAttemptTimestamp = Math.Max(state.NextAttemptTimestamp, now + MsToTicks((long)skipMs));
+            }
+            slow.RetireReason = "too slow";
+            slow.BeginDrain();
+            _draining.Add(slow);
+            slowestSlot.Current = null;
+            return true;
         }
 
         private void RebuildReady()
@@ -256,10 +375,10 @@ namespace MozUtil.Clients.MPRoam
             _ready = _slots.Select(s => s.Current).OfType<StreamRouteConnection>().Where(c => !c.IsClosed && !c.IsDraining).ToArray();
         }
 
-        private void BeginConnect(Slot slot)
+        private void BeginConnect(Slot slot, int endpointIndex)
         {
             slot.Connecting = true;
-            int endpointIndex = slot.EndpointIndex;
+            slot.ConnectingRoute = endpointIndex;
             MPRoamEndpoint endpoint = _endpoints[endpointIndex];
             int id = Interlocked.Increment(ref _nextConnectionId);
             var thread = new Thread(() => Connect(slot, endpoint, endpointIndex, id), 256 * 1024)
@@ -277,7 +396,7 @@ namespace MozUtil.Clients.MPRoam
             try
             {
                 var sw = Stopwatch.StartNew();
-                channel = StreamRouteChannel.Open(endpoint, _options.ConnectTimeoutMs);
+                channel = StreamRouteChannel.Open(endpoint, _options.HandshakeTimeoutMs, _options.ConnectTimeoutMs);
 
                 // Hello / HelloAck bind the connection to the session.
                 channel.WriteFrame(_helloFactory());
@@ -304,7 +423,7 @@ namespace MozUtil.Clients.MPRoam
 
                 channel.ClearReadTimeout();
                 connection = new StreamRouteConnection(id, endpoint.ToString(), channel, _typeMask,
-                    _onData, OnConnectionClosed);
+                    _onData, OnConnectionClosed) { RouteIndex = endpointIndex };
                 channel = null;
                 if (_options.RotateMaxSeconds > 0)
                 {
@@ -353,25 +472,44 @@ namespace MozUtil.Clients.MPRoam
                     backoffMs *= 0.8 + Random.Shared.NextDouble() * 0.4;
                     state.NextAttemptTimestamp = Stopwatch.GetTimestamp() + MsToTicks((long)backoffMs);
                     slot.Connecting = false;
+                    AddRecent(new LinkStat("f" + id, RouteLabel(endpoint) + "#" + id, "fail", 0, 0, false));
                     if (state.Failures <= 3 || DebugLog)
-                        Logger.Log($"[MPRoam] Stream route {id} via {endpoint} failed: {ex.Message} (retry in {backoffMs / 1000:0.0} s).");
+                        Logger.Log($"[MPRoam] Stream route {id} via {endpoint} failed: {ex.Message} (next route type; this one again in {backoffMs / 1000:0.0} s or later).");
                 }
             }
         }
 
         private void OnConnectionClosed(StreamRouteConnection connection, string reason)
         {
-            if (!connection.IsDraining && Volatile.Read(ref _disposed) == 0)
+            bool disposed = Volatile.Read(ref _disposed) != 0;
+            if (!connection.IsDraining && !disposed)
                 Logger.Log($"[MPRoam] Stream route {connection.Id} via {connection.Description} closed: {reason}.");
             lock (_lock)
             {
+                // Rotations are routine; anything else (too slow, dead, reset) stays in the table for a while.
+                if (!disposed && reason != "rotated")
+                {
+                    string state = connection.RetireReason ?? (reason.StartsWith("nothing received", StringComparison.Ordinal) ? "dead" : "closed");
+                    AddRecent(new LinkStat("x" + connection.Id, Label(connection), state,
+                        Interlocked.Read(ref connection.BytesSent), Interlocked.Read(ref connection.BytesReceived), false));
+                }
                 RebuildReady();
             }
         }
 
+        /// <summary>Called under the lock.</summary>
+        private void AddRecent(LinkStat row)
+        {
+            _recent.RemoveAll(r => r.Row.Key == row.Key);
+            _recent.Add((row, Stopwatch.GetTimestamp() + MsToTicks(RecentRowMs)));
+            if (_recent.Count > MaxRecentRows)
+                _recent.RemoveAt(0);
+        }
+
         /// <summary>
         /// Appends one row per stream connection: each slot's live connection, its replacement while it is being brought
-        /// up, a dial in progress, then connections still draining after a rotation.
+        /// up, a dial in progress, then connections still draining (after a rotation, or "slow" when retired for being
+        /// too slow), then recently failed dials and closed connections with the reason ("too slow", "dead", ...).
         /// </summary>
         public void CollectStats(List<LinkStat> into)
         {
@@ -383,36 +521,41 @@ namespace MozUtil.Clients.MPRoam
                 for (int i = 0; i < _slots.Length; i++)
                 {
                     Slot slot = _slots[i];
-                    MPRoamEndpoint endpoint = _endpoints[slot.EndpointIndex];
                     if (slot.Current is { } current)
                     {
                         string state = current.IsClosed ? "closed"
                             : current.Probe.IsStalled(now, bestRtt) ? "stall"
                             : Array.IndexOf(ready, current) < 0 ? "wait"
                             : current.RttMs > 0 ? $"{current.RttMs:0}ms" : "up";
-                        into.Add(Row(current, endpoint, state, !current.IsClosed));
+                        into.Add(Row(current, state, !current.IsClosed));
                     }
                     if (slot.Pending is { } pending)
-                        into.Add(Row(pending, endpoint, slot.PendingReady ? "swap" : "hello", true));
+                        into.Add(Row(pending, slot.PendingReady ? "swap" : "hello", true));
                     else if (slot.Connecting)
-                        into.Add(new LinkStat("d" + i, ShortKind(endpoint) + " …", "dial", 0, 0, true));
+                        into.Add(new LinkStat("d" + i, RouteLabel(_endpoints[slot.ConnectingRoute]) + " …", "dial", 0, 0, true));
                     else if (slot.Current == null)
-                        into.Add(new LinkStat("d" + i, ShortKind(endpoint) + " …", "retry", 0, 0, false));
+                        into.Add(new LinkStat("d" + i, "…", "retry", 0, 0, false));
                 }
                 foreach (StreamRouteConnection draining in _draining)
                 {
                     if (!draining.IsClosed)
-                        into.Add(Row(draining, null, "drain", false));
+                        into.Add(Row(draining, draining.RetireReason != null ? "slow" : "drain", false));
                 }
+                for (int i = _recent.Count - 1; i >= 0; i--)
+                    into.Add(_recent[i].Row);
             }
 
-            LinkStat Row(StreamRouteConnection c, MPRoamEndpoint? endpoint, string state, bool active) =>
-                new LinkStat("s" + c.Id, (endpoint != null ? ShortKind(endpoint) : ShortKind(c.Description)) + "#" + c.Id, state,
+            LinkStat Row(StreamRouteConnection c, string state, bool active) =>
+                new LinkStat("s" + c.Id, Label(c), state,
                     Interlocked.Read(ref c.BytesSent), Interlocked.Read(ref c.BytesReceived), active);
         }
 
-        private static string ShortKind(MPRoamEndpoint endpoint) =>
-            endpoint.Kind == MPRoamRouteKind.Tcp ? "tcp" : endpoint.Tls ? "wss" : "ws";
+        private string Label(StreamRouteConnection c) =>
+            (c.RouteIndex >= 0 && c.RouteIndex < _endpoints.Count ? RouteLabel(_endpoints[c.RouteIndex]) : ShortKind(c.Description)) + "#" + c.Id;
+
+        /// <summary>"wss:443", "tcp:993".</summary>
+        private static string RouteLabel(MPRoamEndpoint endpoint) =>
+            (endpoint.Kind == MPRoamRouteKind.Tcp ? "tcp" : endpoint.Tls ? "wss" : "ws") + ":" + endpoint.Port;
 
         private static string ShortKind(string description)
         {
@@ -423,7 +566,7 @@ namespace MozUtil.Clients.MPRoam
         public string DescribeState()
         {
             StreamRouteConnection[] ready = _ready;
-            return $"mode={Mode} ready={ready.Length}/{_slots.Length} fullDrops={Interlocked.Read(ref _queueFullDrops)} " +
+            return $"mode={Mode} ready={ready.Length}/{_slots.Length} fullDrops={Interlocked.Read(ref _queueFullDrops)} slowEvictions={Interlocked.Read(ref _slowEvictions)} " +
                    string.Join(" ", ready.Select(c => $"[{c.Id} rtt={c.RttMs:0}ms hol={c.Probe.UnansweredMs(System.Diagnostics.Stopwatch.GetTimestamp()):0}ms q={c.QueuedBytes / 1024}KiB tx={c.BytesSent / 1024}KiB rx={c.BytesReceived / 1024}KiB]"));
         }
 
@@ -449,9 +592,9 @@ namespace MozUtil.Clients.MPRoam
 
         private sealed class Slot
         {
-            public Slot(int endpointIndex) => EndpointIndex = endpointIndex;
-            public int EndpointIndex { get; }
             public StreamRouteConnection? Current;
+            /// <summary>Endpoint of the dial in progress (valid while <see cref="Connecting"/>).</summary>
+            public int ConnectingRoute;
             public StreamRouteConnection? Pending;
             public bool PendingReady;
             public bool Connecting;
@@ -460,6 +603,8 @@ namespace MozUtil.Clients.MPRoam
         private sealed class EndpointState
         {
             public int Failures;
+            /// <summary>Too-slow verdicts in a row on this route type (reset when one of its connections keeps up).</summary>
+            public int SlowStrikes;
             public long NextAttemptTimestamp;
         }
     }

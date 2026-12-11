@@ -33,6 +33,33 @@ public sealed class SettingsStore
 
     public string Path => _path;
 
+    /// <summary>
+    /// Reads only the saved theme name, synchronously, so a frontend can apply its theme before the first window
+    /// draws (the full load is async and finishes after the window is shown). Returns null when unknown.
+    /// </summary>
+    /// <summary>
+    /// The saved theme and mode, read synchronously so the frontend can style its first frame; nulls when unknown.
+    /// </summary>
+    public (string? Theme, string? Mode) PeekTheme()
+    {
+        try
+        {
+            if (!File.Exists(_path)) return (null, null);
+            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var document = JsonDocument.Parse(stream);
+            return (Read(nameof(AppSettings.Theme)), Read(nameof(AppSettings.ThemeMode)));
+
+            string? Read(string name) =>
+                document.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()
+                    : null;
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
     public async Task<AppSettings> LoadAsync()
     {
         await FileLock.WaitAsync();

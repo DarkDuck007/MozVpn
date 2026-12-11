@@ -74,7 +74,9 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
 
     /// <summary>
     /// MPRoam = MZRoam plus TCP/WebSocket stream routes, described to MozManager as a server line
-    /// (<c>address#seed=..&amp;ws=/path&amp;tcp=port</c>); the seed also travels separately as the roam seed.
+    /// (<c>address#seed=..&amp;ws=/path&amp;tcp=993&amp;tcp=123..</c>); the seed also travels separately as the roam seed.
+    /// The routes come from the profile's route selection (<see cref="MozUtil.NatUtils.MPRoamRouteTypes"/>, default:
+    /// wss then raw TCP ports) in rotation order, plus the profile's extra TCP port.
     /// </summary>
     private string BuildMPRoamServerLine(string server)
     {
@@ -83,17 +85,41 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         var parts = new List<string>();
         var seed = !string.IsNullOrWhiteSpace(Profile.RoamSeed) ? Profile.RoamSeed.Trim() : parsed?.RoamSeed;
         if (!string.IsNullOrWhiteSpace(seed)) parts.Add("seed=" + Uri.EscapeDataString(seed));
+        string? ws = null;
         if (!string.IsNullOrWhiteSpace(Profile.StreamWsPath))
         {
             // A bare path rides the Moz server's own HTTP port; a full ws:// or wss:// URL (optionally with
             // @host=/@sni=/@insecure) dials somewhere else, e.g. nginx on 443 for networks that only allow TLS.
-            var ws = Profile.StreamWsPath.Trim();
+            ws = Profile.StreamWsPath.Trim();
             bool fullUrl = ws.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ||
                            ws.StartsWith("wss://", StringComparison.OrdinalIgnoreCase);
-            parts.Add("ws=" + Uri.EscapeDataString(fullUrl ? ws : "/" + ws.TrimStart('/')));
+            if (!fullUrl) ws = "/" + ws.TrimStart('/');
         }
-        if (Profile.StreamTcpPort is > 0 and <= 65535) parts.Add("tcp=" + Profile.StreamTcpPort);
+        var specs = MozUtil.NatUtils.MPRoamRouteTypes.ExpandSpecs(Profile.StreamRoutes, ws);
+        if (Profile.StreamTcpPort is > 0 and <= 65535 && !specs.Contains("tcp=" + Profile.StreamTcpPort))
+            specs.Add("tcp=" + Profile.StreamTcpPort);
+        foreach (var spec in specs)
+        {
+            int eq = spec.IndexOf('=');
+            parts.Add(spec[..(eq + 1)] + Uri.EscapeDataString(spec[(eq + 1)..]));
+        }
         return parts.Count == 0 ? address : address + "#" + string.Join("&", parts);
+    }
+
+    /// <summary>The first entry of an MPRoam route selection that is neither a known type, "default" nor a spec; null if all are fine.</summary>
+    public static string? FindInvalidStreamRoute(string? selection)
+    {
+        if (string.IsNullOrWhiteSpace(selection)) return null;
+        foreach (var token in selection.Split([',', ';', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (token.Equals(MozUtil.NatUtils.MPRoamRouteTypes.DefaultSelection, StringComparison.OrdinalIgnoreCase)) continue;
+            if (MozUtil.NatUtils.MPRoamRouteTypes.Default.Any(t => t.Name.Equals(token, StringComparison.OrdinalIgnoreCase))) continue;
+            if (token.Contains('=') &&
+                MozUtil.NatUtils.MPRoamEndpoint.TryParse(token.Replace(MozUtil.NatUtils.MPRoamRouteTypes.WebSocketPlaceholder, "/mproam")
+                    .Replace(MozUtil.NatUtils.MPRoamRouteTypes.HostPlaceholder, "localhost"), "localhost", 80, false, out _)) continue;
+            return token;
+        }
+        return null;
     }
 
     private void OnConnectionTuningChanged()

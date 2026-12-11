@@ -9,6 +9,6 @@
         CanResize="True"
         ShowInTaskbar="False"
         WindowStartupLocation="CenterOwner"
-        Background="#101D29">
+        Background="{DynamicResource MozDialogBrush}">
   <views:BrowserSessionsView x:Name="SessionsView" Margin="14" />
 </Window>

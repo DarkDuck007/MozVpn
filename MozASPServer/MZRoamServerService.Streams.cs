@@ -23,12 +23,13 @@ namespace DirtySocksASP
     /// </summary>
     public sealed partial class MZRoamServerService
     {
-        private Socket? _streamTcpListener;
+        private readonly System.Collections.Generic.List<Socket> _streamTcpListeners = new();
         private int _nextStreamRouteId;
 
         /// <summary>WebSocket route path (null = disabled). <c>MOZ_MPROAM_WS_PATH</c>, default <c>/mproam</c>, <c>off</c> disables.</summary>
         public string? StreamWebSocketPath { get; private set; }
-        public int StreamTcpPort { get; private set; }
+        /// <summary>Raw TCP route ports being listened on (<c>MOZ_MPROAM_TCP_PORTS</c> and/or <c>MOZ_MPROAM_TCP_PORT</c>).</summary>
+        public System.Collections.Generic.List<int> StreamTcpPorts { get; } = new();
         public int ActiveStreamRouteCount => _sessionsById.Values.Sum(s => s.StreamCount);
         /// <summary>Downstream packets dropped because every stream connection's queue was full (LiteNet resends them).</summary>
         public static long StreamFullDrops;
@@ -41,10 +42,28 @@ namespace DirtySocksASP
             else if (!wsPath.Trim().Equals("off", StringComparison.OrdinalIgnoreCase))
                 StreamWebSocketPath = "/" + wsPath.Trim().TrimStart('/');
 
+            // MOZ_MPROAM_TCP_PORTS: comma/space separated list, or "default" for the clients' built-in rotation
+            // (MPRoamRouteTypes.Default). MOZ_MPROAM_TCP_PORT (one port) still works and is added to the list.
+            var ports = new System.Collections.Generic.List<int>();
+            string? portList = Environment.GetEnvironmentVariable("MOZ_MPROAM_TCP_PORTS");
+            if (!string.IsNullOrWhiteSpace(portList))
+            {
+                foreach (string item in portList.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (item.Equals("default", StringComparison.OrdinalIgnoreCase))
+                        ports.AddRange(MPRoamRouteTypes.DefaultTcpPorts());
+                    else if (int.TryParse(item, out int listed) && listed is > 0 and <= 65535)
+                        ports.Add(listed);
+                    else
+                        Logger.Log($"[MPRoam] Ignoring invalid TCP route port '{item}'.");
+                }
+            }
             if (int.TryParse(Environment.GetEnvironmentVariable("MOZ_MPROAM_TCP_PORT"), out int tcpPort) && tcpPort is > 0 and <= 65535)
-                StartStreamTcpListener(tcpPort);
+                ports.Add(tcpPort);
+            foreach (int port in ports.Distinct())
+                StartStreamTcpListener(port);
 
-            Logger.Log($"[MPRoam] Stream routes: WebSocket {(StreamWebSocketPath ?? "off")}, TCP {(StreamTcpPort > 0 ? StreamTcpPort.ToString() : "off")}.");
+            Logger.Log($"[MPRoam] Stream routes: WebSocket {(StreamWebSocketPath ?? "off")}, TCP {(StreamTcpPorts.Count > 0 ? string.Join(",", StreamTcpPorts) : "off")}.");
         }
 
         private void StartStreamTcpListener(int port)
@@ -55,14 +74,15 @@ namespace DirtySocksASP
                 listener.DualMode = true;
                 listener.Bind(new IPEndPoint(IPAddress.IPv6Any, port));
                 listener.Listen(256);
-                _streamTcpListener = listener;
-                StreamTcpPort = port;
+                _streamTcpListeners.Add(listener);
+                StreamTcpPorts.Add(port);
                 var thread = new Thread(() => AcceptLoop(listener), 256 * 1024) { IsBackground = true, Name = $"MPRoam TCP :{port}" };
                 thread.Start();
             }
             catch (SocketException ex)
             {
-                Logger.Log($"[MPRoam] Could not listen on TCP port {port} ({ex.SocketErrorCode}); TCP routes disabled.");
+                // Ports below 1024 need root or CAP_NET_BIND_SERVICE; the other ports keep working.
+                Logger.Log($"[MPRoam] Could not listen on TCP port {port} ({ex.SocketErrorCode}); skipping it.");
             }
         }
 
@@ -230,7 +250,10 @@ namespace DirtySocksASP
 
         private void StopStreamRoutes()
         {
-            try { _streamTcpListener?.Dispose(); } catch { }
+            foreach (Socket listener in _streamTcpListeners)
+            {
+                try { listener.Dispose(); } catch { }
+            }
         }
 
         private sealed partial class MZRoamSession

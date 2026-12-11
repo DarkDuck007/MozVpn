@@ -1,13 +1,14 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:Moz_Avalonia.Controls"
              xmlns:vm="using:Moz.App.Core.ViewModels"
              xmlns:services="using:Moz.App.Core.Services"
              x:Class="Moz_Avalonia.Views.BrowserSessionsView"
              x:DataType="vm:BrowserSessionsViewModel">
   <UserControl.Styles>
     <Style Selector="Border.sessionRow">
-      <Setter Property="Background" Value="#121F2C" />
-      <Setter Property="BorderBrush" Value="#24384A" />
+      <Setter Property="Background" Value="{DynamicResource MozCardBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource MozCardBorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="4" />
       <Setter Property="Padding" Value="10,8" />
@@ -25,7 +26,7 @@
       <Setter Property="HorizontalAlignment" Value="Stretch" />
       <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="Background" Value="Transparent" />
-      <Setter Property="BorderBrush" Value="#24384A" />
+      <Setter Property="BorderBrush" Value="{DynamicResource MozCardBorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="4" />
       <Setter Property="Padding" Value="8" />
@@ -48,7 +49,7 @@
         </ItemsControl.ItemsPanel>
         <ItemsControl.ItemTemplate>
           <DataTemplate x:DataType="vm:BrowserSessionItemViewModel">
-            <Border Classes="sessionRow">
+            <controls:GridBorder Classes="sessionRow">
               <StackPanel Spacing="8">
                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
                   <StackPanel VerticalAlignment="Center" Spacing="1">
@@ -75,7 +76,7 @@
                     </Button>
                     <Button Classes="icon danger" Command="{Binding RequestDeleteCommand}" ToolTip.Tip="Delete session and its data"
                             AutomationProperties.Name="Delete">
-                      <PathIcon Width="12" Height="12" Foreground="#FF8A8A"
+                      <PathIcon Width="12" Height="12" Foreground="{DynamicResource MozDangerBrush}"
                                 Data="M19,6.41 L17.59,5 L12,10.59 L6.41,5 L5,6.41 L10.59,12 L5,17.59 L6.41,19 L12,13.41 L17.59,19 L19,17.59 L13.41,12 Z" />
                     </Button>
                   </StackPanel>
@@ -94,7 +95,7 @@
                       </DataTemplate>
                     </ComboBox.ItemTemplate>
                   </ComboBox>
-                  <TextBlock IsVisible="{Binding ShowBrowserChangeWarning}" TextWrapping="Wrap" FontSize="11" Foreground="#F2C14E"
+                  <TextBlock IsVisible="{Binding ShowBrowserChangeWarning}" TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource MozWarningBrush}"
                              Text="This session already has data from another browser. Browsers can corrupt each other's profiles; a new session is safer." />
                   <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
                     <Button Content="Cancel" Command="{Binding CancelEditCommand}" />
@@ -106,16 +107,16 @@
                 <StackPanel Spacing="6" IsVisible="{Binding IsConfirmingDelete}">
                   <TextBlock Text="{Binding DeletePrompt}" TextWrapping="Wrap" FontSize="12" />
                   <TextBlock Text="This browser session is open. Close it before deleting." IsVisible="{Binding IsRunning}"
-                             TextWrapping="Wrap" FontSize="11" Foreground="#F2C14E" />
+                             TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource MozWarningBrush}" />
                   <TextBlock Text="{Binding DeleteError}" IsVisible="{Binding DeleteError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                             TextWrapping="Wrap" FontSize="11" Foreground="#FF8A8A" />
+                             TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource MozDangerBrush}" />
                   <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
                     <Button Content="Cancel" Command="{Binding CancelDeleteCommand}" />
                     <Button Content="Delete" Classes="danger" Command="{Binding ConfirmDeleteCommand}" />
                   </StackPanel>
                 </StackPanel>
               </StackPanel>
-            </Border>
+            </controls:GridBorder>
           </DataTemplate>
         </ItemsControl.ItemTemplate>
       </ItemsControl>
@@ -127,7 +128,7 @@
 
       <!-- Folders left by older builds, which kept one browser profile per connection -->
       <StackPanel Spacing="6" IsVisible="{Binding HasLegacy}" Margin="0,6,0,0">
-        <Border Height="1" Background="#223548" />
+        <Border Height="1" Background="{DynamicResource MozDividerBrush}" />
         <Grid ColumnDefinitions="*,Auto">
           <StackPanel>
             <TextBlock Text="Old browser data" FontWeight="SemiBold" />
@@ -155,7 +156,7 @@
           </ItemsControl.ItemsPanel>
           <ItemsControl.ItemTemplate>
             <DataTemplate x:DataType="vm:LegacyBrowserDataItemViewModel">
-              <Border Classes="sessionRow" Opacity="0.9">
+              <controls:GridBorder Classes="sessionRow" Opacity="0.9">
                 <StackPanel Spacing="6">
                   <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
                     <StackPanel VerticalAlignment="Center" Spacing="1">
@@ -167,13 +168,13 @@
                               ToolTip.Tip="Turn this folder into a browser session" />
                       <Button Classes="icon danger" Command="{Binding RequestDeleteCommand}" ToolTip.Tip="Delete this folder"
                               AutomationProperties.Name="Delete">
-                        <PathIcon Width="12" Height="12" Foreground="#FF8A8A"
+                        <PathIcon Width="12" Height="12" Foreground="{DynamicResource MozDangerBrush}"
                                   Data="M19,6.41 L17.59,5 L12,10.59 L6.41,5 L5,6.41 L10.59,12 L5,17.59 L6.41,19 L12,13.41 L17.59,19 L19,17.59 L13.41,12 Z" />
                       </Button>
                     </StackPanel>
                   </Grid>
                   <TextBlock Text="{Binding Error}" IsVisible="{Binding Error, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                             TextWrapping="Wrap" FontSize="11" Foreground="#FF8A8A" />
+                             TextWrapping="Wrap" FontSize="11" Foreground="{DynamicResource MozDangerBrush}" />
                   <StackPanel Spacing="6" IsVisible="{Binding IsConfirmingDelete}">
                     <TextBlock Text="Delete this folder and the browsing data in it?" TextWrapping="Wrap" FontSize="12" />
                     <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
@@ -182,7 +183,7 @@
                     </StackPanel>
                   </StackPanel>
                 </StackPanel>
-              </Border>
+              </controls:GridBorder>
             </DataTemplate>
           </ItemsControl.ItemTemplate>
         </ItemsControl>

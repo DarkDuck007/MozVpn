@@ -1,3 +1,4 @@
+using Moz_Avalonia.Theming;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
@@ -17,8 +18,8 @@ internal sealed class DialogHostDialogService : IDialogService
     public async Task<bool> ShowAsync(string title, string message, string acceptText, string? cancelText)
     {
         var content = new StackPanel { Spacing = 14, Width = 280 };
-        content.Children.Add(new TextBlock { Text = title, FontWeight = FontWeight.Bold, FontSize = 16, Foreground = Brush.Parse("White") });
-        content.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, FontSize = 13, Foreground = Brush.Parse("#B8CAD9") });
+        content.Children.Add(ThemeRes.Res(new TextBlock { Text = title, FontWeight = FontWeight.Bold, FontSize = 16 }, TextBlock.ForegroundProperty, "MozTextBrush"));
+        content.Children.Add(ThemeRes.Res(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, FontSize = 13 }, TextBlock.ForegroundProperty, "MozStatusTextBrush"));
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
         if (cancelText is not null)
@@ -40,38 +41,35 @@ internal sealed class DialogHostDialogService : IDialogService
     public async Task ShowErrorAsync(string title, string whatHappened, string? hint, string? technicalDetail)
     {
         var content = new StackPanel { Spacing = 12, Width = 360 };
-        content.Children.Add(new TextBlock
+        content.Children.Add(ThemeRes.Res(new TextBlock
         {
-            Text = "⚠ " + title, FontWeight = FontWeight.Bold, FontSize = 16,
-            Foreground = Brush.Parse("#FF8A80"), TextWrapping = TextWrapping.Wrap
-        });
-        content.Children.Add(new TextBlock
+            Text = "⚠ " + title, FontWeight = FontWeight.Bold, FontSize = 16, TextWrapping = TextWrapping.Wrap
+        }, TextBlock.ForegroundProperty, "MozDangerBrush"));
+        content.Children.Add(ThemeRes.Res(new TextBlock
         {
-            Text = whatHappened, TextWrapping = TextWrapping.Wrap, FontSize = 13, Foreground = Brush.Parse("White")
-        });
+            Text = whatHappened, TextWrapping = TextWrapping.Wrap, FontSize = 13
+        }, TextBlock.ForegroundProperty, "MozTextBrush"));
         if (!string.IsNullOrWhiteSpace(hint))
         {
-            content.Children.Add(new TextBlock
+            content.Children.Add(ThemeRes.Res(new TextBlock
             {
-                Text = hint, TextWrapping = TextWrapping.Wrap, FontSize = 13, Foreground = Brush.Parse("#B8CAD9")
-            });
+                Text = hint, TextWrapping = TextWrapping.Wrap, FontSize = 13
+            }, TextBlock.ForegroundProperty, "MozStatusTextBrush"));
         }
         if (technicalDetail is not null)
         {
-            content.Children.Add(new TextBlock { Text = "Details", FontSize = 11, Foreground = Brush.Parse("#7F93A6") });
-            content.Children.Add(new Border
-            {
-                Background = Brush.Parse("#1AFFFFFF"), CornerRadius = new CornerRadius(4), Padding = new Thickness(8),
+            content.Children.Add(ThemeRes.Res(new TextBlock { Text = "Details", FontSize = 11 }, TextBlock.ForegroundProperty, "MozMutedBrush"));
+            content.Children.Add(ThemeRes.Res(new Border
+            { CornerRadius = new CornerRadius(4), Padding = new Thickness(8),
                 MaxHeight = 160,
                 Child = new ScrollViewer
                 {
-                    Content = new SelectableTextBlock
+                    Content = ThemeRes.Res(new SelectableTextBlock
                     {
-                        Text = technicalDetail, TextWrapping = TextWrapping.Wrap, FontSize = 11,
-                        Foreground = Brush.Parse("#B8CAD9"), FontFamily = new FontFamily("Consolas, Menlo, monospace")
-                    }
+                        Text = technicalDetail, TextWrapping = TextWrapping.Wrap, FontSize = 11, FontFamily = new FontFamily("Consolas, Menlo, monospace")
+                    }, TextBlock.ForegroundProperty, "MozStatusTextBrush")
                 }
-            });
+            }, Border.BackgroundProperty, "MozInsetBrush"));
         }
 
         var ok = new Button { Content = "OK", Classes = { "accent" }, MinWidth = 80, HorizontalContentAlignment = HorizontalAlignment.Center };

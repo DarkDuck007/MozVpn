@@ -104,7 +104,9 @@ namespace MozUtil.Clients.MPRoam
         /// <summary>After the handshake reads block indefinitely (the owner closes dead connections, which unblocks them).</summary>
         public void ClearReadTimeout() => _socket.ReceiveTimeout = 0;
 
-        public static StreamRouteChannel Open(MPRoamEndpoint endpoint, int timeoutMs)
+        /// <param name="timeoutMs">Read/write timeout for the TLS, WebSocket and Hello handshakes.</param>
+        /// <param name="connectTimeoutMs">TCP connect timeout (0 = <paramref name="timeoutMs"/>).</param>
+        public static StreamRouteChannel Open(MPRoamEndpoint endpoint, int timeoutMs, int connectTimeoutMs = 0)
         {
             IPAddress[] addresses = IPAddress.TryParse(endpoint.ConnectHost, out IPAddress? literal)
                 ? new[] { literal }
@@ -117,7 +119,7 @@ namespace MozUtil.Clients.MPRoam
             try
             {
                 MPRoamProtocol.ConfigureStreamSocket(socket);
-                ConnectWithTimeout(socket, new IPEndPoint(address, endpoint.Port), timeoutMs);
+                ConnectWithTimeout(socket, new IPEndPoint(address, endpoint.Port), connectTimeoutMs > 0 ? connectTimeoutMs : timeoutMs);
                 socket.ReceiveTimeout = timeoutMs;
                 socket.SendTimeout = timeoutMs;
 

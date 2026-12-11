@@ -7,29 +7,58 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Moz.App.Core.ViewModels;
+using Moz_Avalonia.Theming;
 
 namespace Moz_Avalonia.Controls;
 
 public sealed class BandwidthGraph : Control
 {
+    // Redraw with the new palette when the theme changes (pens are rebuilt lazily on render).
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        ThemeManager.Changed += InvalidateVisual;
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        ThemeManager.Changed -= InvalidateVisual;
+        base.OnDetachedFromVisualTree(e);
+    }
+
     public static readonly StyledProperty<ConnectionViewModel?> ConnectionProperty =
         AvaloniaProperty.Register<BandwidthGraph, ConnectionViewModel?>(nameof(Connection));
 
-    private static readonly Pen InboundPen = new(new SolidColorBrush(Color.Parse("#4CC9F0")), 2.0);
-    private static readonly Pen OutboundPen = new(new SolidColorBrush(Color.Parse("#F72585")), 2.0);
-    private static readonly Pen GridPen = new(new SolidColorBrush(Color.Parse("#294052")), 1);
-    private static readonly IBrush AxisTextBrush = new SolidColorBrush(Color.Parse("#8FA4B7"));
-    private static readonly Typeface AxisTypeface = new(FontFamily.Default, FontStyle.Normal, FontWeight.Normal);
-    private static readonly LinearGradientBrush BackgroundBrush = new()
+    // Pens and brushes for the current theme, rebuilt when it changes (see ThemeManager.Palette).
+    private static ThemePalette? _paletteFor;
+    private static Pen _inboundPen = null!;
+    private static Pen _outboundPen = null!;
+    private static Pen _gridPen = null!;
+    private static IBrush _axisTextBrush = null!;
+    private static IBrush _backgroundBrush = null!;
+    private static Typeface _axisTypeface;
+
+    private static void EnsureTheme()
     {
-        StartPoint = RelativePoint.TopLeft,
-        EndPoint = RelativePoint.BottomRight,
-        GradientStops =
+        var p = ThemeManager.Palette;
+        if (ReferenceEquals(p, _paletteFor)) return;
+        _paletteFor = p;
+        _inboundPen = new Pen(new SolidColorBrush(p.Inbound), 2.0, lineJoin: PenLineJoin.Round);
+        _outboundPen = new Pen(new SolidColorBrush(p.Outbound), p.DashedOutbound ? 1.8 : 2.0,
+            dashStyle: p.DashedOutbound ? new DashStyle([2.8, 2.2], 0) : null, lineJoin: PenLineJoin.Round);
+        _gridPen = new Pen(new SolidColorBrush(p.GraphGrid), 1);
+        _axisTextBrush = new SolidColorBrush(p.AxisText);
+        _backgroundBrush = new LinearGradientBrush
         {
-            new GradientStop(Color.Parse("#142536"), 0),
-            new GradientStop(Color.Parse("#0B1724"), 1)
-        }
-    };
+            StartPoint = RelativePoint.TopLeft,
+            EndPoint = RelativePoint.BottomRight,
+            GradientStops = { new GradientStop(p.GraphTop, 0), new GradientStop(p.GraphBottom, 1) }
+        };
+        var family = ThemeManager.IsPaper && Application.Current?.TryGetResource("MozHandFont", null, out var font) == true && font is FontFamily hand
+            ? hand
+            : FontFamily.Default;
+        _axisTypeface = new Typeface(family, FontStyle.Normal, FontWeight.Normal);
+    }
 
     public ConnectionViewModel? Connection
     {
@@ -58,8 +87,9 @@ public sealed class BandwidthGraph : Control
         base.Render(context);
         if (Bounds.Width <= 4 || Bounds.Height <= 4) return;
 
+        EnsureTheme();
         var bounds = new Rect(Bounds.Size);
-        context.FillRectangle(BackgroundBrush, bounds, 3);
+        context.FillRectangle(_backgroundBrush, bounds, 3);
 
         double rawMax = Connection is null
             ? 0
@@ -87,7 +117,7 @@ public sealed class BandwidthGraph : Control
 
             if (i > 0 && i < divisions)
             {
-                context.DrawLine(GridPen, new Point(plotLeft, y), new Point(plotRight, y));
+                context.DrawLine(_gridPen, new Point(plotLeft, y), new Point(plotRight, y));
             }
 
             string label = FormatRate(value);
@@ -95,9 +125,9 @@ public sealed class BandwidthGraph : Control
                 label,
                 CultureInfo.InvariantCulture,
                 FlowDirection.LeftToRight,
-                AxisTypeface,
+                _axisTypeface,
                 fontSize,
-                AxisTextBrush);
+                _axisTextBrush);
 
             double textX = Math.Max(3, plotLeft - ft.Width - 6);
             double textY = Math.Clamp(y - ft.Height / 2.0, 1, Math.Max(1, Bounds.Height - ft.Height - 1));
@@ -105,11 +135,11 @@ public sealed class BandwidthGraph : Control
         }
 
         // Subtle vertical axis separator
-        context.DrawLine(GridPen, new Point(plotLeft, topPad), new Point(plotLeft, Bounds.Height - bottomPad));
+        context.DrawLine(_gridPen, new Point(plotLeft, topPad), new Point(plotLeft, Bounds.Height - bottomPad));
 
         if (Connection is null) return;
-        DrawSeries(context, Connection.InboundHistory, maximum, InboundPen, plotLeft, plotWidth, topPad, plotHeight);
-        DrawSeries(context, Connection.OutboundHistory, maximum, OutboundPen, plotLeft, plotWidth, topPad, plotHeight);
+        DrawSeries(context, Connection.InboundHistory, maximum, _inboundPen, plotLeft, plotWidth, topPad, plotHeight);
+        DrawSeries(context, Connection.OutboundHistory, maximum, _outboundPen, plotLeft, plotWidth, topPad, plotHeight);
     }
 
     private static string FormatRate(double bytesPerSecond)
@@ -139,16 +169,29 @@ public sealed class BandwidthGraph : Control
         double plotRight = plotLeft + plotWidth;
         double plotBottom = topPad + plotHeight;
 
-        for (int i = 1; i < values.Count; i++)
+        // One polyline per series (a dashed pen then dashes evenly instead of restarting on every segment).
+        var geometry = new StreamGeometry();
+        using (var g = geometry.Open())
         {
-            double x1 = plotRight - (values.Count - i) * step;
-            double x0 = x1 - step;
-            if (x1 < plotLeft) continue;
-            if (x0 < plotLeft) x0 = plotLeft;
+            bool started = false;
+            for (int i = 1; i < values.Count; i++)
+            {
+                double x1 = plotRight - (values.Count - i) * step;
+                double x0 = x1 - step;
+                if (x1 < plotLeft) continue;
+                if (x0 < plotLeft) x0 = plotLeft;
 
-            double y0 = plotBottom - Math.Clamp(values[i - 1] / maximum, 0, 1) * plotHeight;
-            double y1 = plotBottom - Math.Clamp(values[i] / maximum, 0, 1) * plotHeight;
-            context.DrawLine(pen, new Point(x0, y0), new Point(x1, y1));
+                double y1 = plotBottom - Math.Clamp(values[i] / maximum, 0, 1) * plotHeight;
+                if (!started)
+                {
+                    double y0 = plotBottom - Math.Clamp(values[i - 1] / maximum, 0, 1) * plotHeight;
+                    g.BeginFigure(new Point(x0, y0), false);
+                    started = true;
+                }
+                g.LineTo(new Point(x1, y1));
+            }
+            if (started) g.EndFigure(false);
         }
+        context.DrawGeometry(null, pen, geometry);
     }
 }

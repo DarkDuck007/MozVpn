@@ -8,32 +8,36 @@
              xmlns:views="using:Moz_Avalonia.Views"
              x:Class="Moz_Avalonia.Views.MobileMainView"
              x:Name="Root"
-             x:DataType="vm:MainViewModel"
-             Background="#09131D">
+             x:DataType="vm:MainViewModel">
+  <controls:GridSurface Background="{DynamicResource MozPageBrush}">
     <Grid RowDefinitions="Auto,*,Auto">
     <!-- Top Header -->
-    <Border Grid.Row="0" Background="#101D29" BorderBrush="#223548" BorderThickness="0,0,0,1" Padding="14,10">
+    <Border Grid.Row="0" Background="{DynamicResource MozPanelBrush}" BorderBrush="{DynamicResource MozDividerBrush}" BorderThickness="0,0,0,1" Padding="14,10">
       <Grid ColumnDefinitions="*,Auto">
         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <Button Classes="logo" Command="{Binding ToggleViewCommand}" AutomationProperties.Name="Switch mode">
           <StackPanel Orientation="Horizontal" Spacing="8">
-            <Border Width="28" Height="28" CornerRadius="6" Background="#13263A" ClipToBounds="True" Padding="2">
+            <Border Width="28" Height="28" CornerRadius="6" Background="{DynamicResource MozLogoTileBrush}"
+                    BorderBrush="{DynamicResource MozLogoTileBorderBrush}" BorderThickness="{DynamicResource MozLogoTileBorderThickness}"
+                    ClipToBounds="True" Padding="2">
               <Image Source="{StaticResource MozDuckImage}" Stretch="Uniform" />
             </Border>
-            <TextBlock Text="MOZ VPN" FontWeight="Bold" FontSize="16" VerticalAlignment="Center" />
+            <TextBlock Text="MOZ VPN" Classes="brand" VerticalAlignment="Center" />
           </StackPanel>
           </Button>
         </StackPanel>
-        <Button Grid.Column="1" Command="{Binding ToggleSettingsCommand}"
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+        <views:ThemePickerButton ButtonSize="34" />
+        <Button Command="{Binding ToggleSettingsCommand}"
+                Classes="headerIcon"
                 Classes.accent="{Binding IsSettingsOpen}"
                 ToolTip.Tip="Settings"
                 AutomationProperties.Name="Settings"
-                Width="34" Height="34" Padding="0"
-                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                Cursor="Hand">
+                Width="34" Height="34">
           <PathIcon Width="17" Height="17"
                     Data="M19.14,12.94 C19.18,12.64 19.2,12.33 19.2,12 C19.2,11.67 19.18,11.36 19.13,11.06 L21.16,9.48 C21.34,9.34 21.39,9.07 21.28,8.87 L19.36,5.55 C19.24,5.33 18.99,5.26 18.77,5.33 L16.38,6.29 C15.88,5.91 15.35,5.59 14.76,5.35 L14.4,2.81 C14.36,2.57 14.16,2.4 13.92,2.4 L10.08,2.4 C9.84,2.4 9.65,2.57 9.61,2.81 L9.25,5.35 C8.66,5.59 8.12,5.92 7.63,6.29 L5.24,5.33 C5.02,5.25 4.77,5.33 4.65,5.55 L2.74,8.87 C2.62,9.08 2.66,9.34 2.86,9.48 L4.89,11.06 C4.84,11.36 4.8,11.69 4.8,12 C4.8,12.31 4.82,12.64 4.87,12.94 L2.84,14.52 C2.66,14.66 2.61,14.93 2.72,15.13 L4.64,18.45 C4.76,18.67 5.01,18.74 5.23,18.67 L7.62,17.71 C8.12,18.09 8.65,18.41 9.24,18.65 L9.6,21.19 C9.65,21.43 9.84,21.6 10.08,21.6 L13.92,21.6 C14.16,21.6 14.36,21.43 14.39,21.19 L14.75,18.65 C15.34,18.41 15.88,18.09 16.37,17.71 L18.76,18.67 C18.98,18.75 19.23,18.67 19.35,18.45 L21.27,15.13 C21.39,14.91 21.34,14.66 21.15,14.52 L19.14,12.94 Z M12,15.6 C10.02,15.6 8.4,13.98 8.4,12 C8.4,10.02 10.02,8.4 12,8.4 C13.98,8.4 15.6,10.02 15.6,12 C15.6,13.98 13.98,15.6 12,15.6 Z" />
         </Button>
+        </StackPanel>
       </Grid>
     </Border>
 
@@ -52,7 +56,7 @@
               <ListBox Grid.Row="1" ItemsSource="{Binding Connections}" SelectedItem="{Binding SelectedConnection}" Background="Transparent">
                 <ListBox.ItemTemplate>
                   <DataTemplate x:DataType="vm:ConnectionViewModel">
-                    <Border Classes="card" Padding="6" Margin="0,0,0,0" HorizontalAlignment="Stretch">
+                    <controls:GridBorder Classes="card" Padding="6" Margin="0,0,0,0" HorizontalAlignment="Stretch">
                       <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto">
                         <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                           <Ellipse Width="8" Height="8" Fill="{Binding StatusTone, Converter={x:Static controls:ToneBrushes.Status}}" VerticalAlignment="Center" />
@@ -79,15 +83,15 @@
                           </StackPanel>
                           <StackPanel Grid.Column="2">
                             <TextBlock Text="Inbound" Classes="muted" FontSize="8" />
-                            <TextBlock Text="{Binding InboundRate}" Foreground="#4CC9F0" FontSize="10" />
+                            <TextBlock Text="{Binding InboundRate}" Foreground="{DynamicResource MozInboundBrush}" FontSize="10" />
                           </StackPanel>
                           <StackPanel Grid.Column="3">
                             <TextBlock Text="Outbound" Classes="muted" FontSize="8" />
-                            <TextBlock Text="{Binding OutboundRate}" Foreground="#F72585" FontSize="10" />
+                            <TextBlock Text="{Binding OutboundRate}" Foreground="{DynamicResource MozOutboundBrush}" FontSize="10" />
                           </StackPanel>
                         </Grid>
                       </Grid>
-                    </Border>
+                    </controls:GridBorder>
                   </DataTemplate>
                 </ListBox.ItemTemplate>
               </ListBox>
@@ -95,8 +99,10 @@
           </Grid>
 
           <!-- Selected Profile Detail (visible if selected and editor is closed) -->
-          <ScrollViewer IsVisible="{Binding SelectedConnection, Converter={x:Static ObjectConverters.IsNotNull}}" Margin="10">
-            <ContentControl Content="{Binding SelectedConnection}">
+          <ScrollViewer IsVisible="{Binding SelectedConnection, Converter={x:Static ObjectConverters.IsNotNull}}">
+            <controls:GridSurface Background="{DynamicResource MozPageBrush}"
+                                  MinHeight="{Binding $parent[ScrollViewer].Viewport.Height}">
+            <ContentControl Content="{Binding SelectedConnection}" Margin="10">
               <ContentControl.ContentTemplate>
                 <DataTemplate DataType="vm:ConnectionViewModel" x:DataType="vm:ConnectionViewModel">
                   <StackPanel Spacing="12">
@@ -112,24 +118,24 @@
 
                     <!-- Connection Stats Grid -->
                     <Grid ColumnDefinitions="*,*,*" ColumnSpacing="8">
-                      <Border Classes="card" Padding="8">
+                      <controls:GridBorder Classes="card" Padding="8">
                         <StackPanel>
                           <TextBlock Text="UDP tunnel" Classes="muted" FontSize="10" />
                           <TextBlock Text="{Binding UdpStatus}" Foreground="{Binding StatusTone, Converter={x:Static controls:ToneBrushes.Status}}" FontSize="13" FontWeight="Bold" />
                         </StackPanel>
-                      </Border>
-                      <Border Grid.Column="1" Classes="card" Padding="8">
+                      </controls:GridBorder>
+                      <controls:GridBorder Grid.Column="1" Classes="card" Padding="8">
                         <StackPanel>
                           <TextBlock Text="HTTP" Classes="muted" FontSize="10" />
                           <TextBlock Text="{Binding HttpStatus}" FontSize="13" FontWeight="Bold" />
                         </StackPanel>
-                      </Border>
-                      <Border Grid.Column="2" Classes="card" Padding="8">
+                      </controls:GridBorder>
+                      <controls:GridBorder Grid.Column="2" Classes="card" Padding="8">
                         <StackPanel>
                           <TextBlock Text="Uptime" Classes="muted" FontSize="10" />
                           <TextBlock Text="{Binding Uptime}" FontSize="13" FontWeight="Bold" />
                         </StackPanel>
-                      </Border>
+                      </controls:GridBorder>
                     </Grid>
 
                     <!-- Control Panel Buttons (Start, Stop, Browser) -->
@@ -143,7 +149,7 @@
                     </Grid>
 
                     <!-- Local proxy details -->
-                    <Border Classes="card" Padding="12">
+                    <controls:GridBorder Classes="card" Padding="12">
                       <StackPanel Spacing="6">
                         <TextBlock Text="Local proxies" FontWeight="SemiBold" FontSize="12" />
                         <Grid ColumnDefinitions="Auto,*" Margin="0,4,0,0">
@@ -155,15 +161,15 @@
                           <SelectableTextBlock Grid.Column="1" Text="{Binding HttpAddress}" FontSize="11" FontWeight="SemiBold"/>
                         </Grid>
                       </StackPanel>
-                    </Border>
+                    </controls:GridBorder>
 
                     <!-- Bandwidth Graph -->
-                    <Border Classes="card" Padding="10">
+                    <controls:GridBorder Classes="card" Padding="10">
                       <StackPanel Spacing="6">
                         <Grid ColumnDefinitions="*,Auto,Auto">
                           <TextBlock Text="Bandwidth" FontWeight="SemiBold" FontSize="12" />
-                          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" Margin="0,0,8,0"><Ellipse Fill="#4CC9F0" Width="6" Height="6" /><TextBlock Text="In" Classes="muted" FontSize="9" /></StackPanel>
-                          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4"><Ellipse Fill="#F72585" Width="6" Height="6" /><TextBlock Text="Out" Classes="muted" FontSize="9" /></StackPanel>
+                          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" Margin="0,0,8,0"><Ellipse Fill="{DynamicResource MozInboundBrush}" Width="6" Height="6" /><TextBlock Text="In" Classes="muted" FontSize="9" /></StackPanel>
+                          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4"><Ellipse Fill="{DynamicResource MozOutboundBrush}" Width="6" Height="6" /><TextBlock Text="Out" Classes="muted" FontSize="9" /></StackPanel>
                         </Grid>
                         <controls:BandwidthGraph Height="120" Connection="{Binding}" />
                         <Grid ColumnDefinitions="*,*,*,*" Margin="0,4,0,0">
@@ -173,19 +179,19 @@
                           <StackPanel Grid.Column="3"><TextBlock Text="Total Up" Classes="muted" FontSize="9" /><TextBlock Text="{Binding TotalOut}" FontSize="11" /></StackPanel>
                         </Grid>
                       </StackPanel>
-                    </Border>
+                    </controls:GridBorder>
 
                     <!-- Mobile Sub-tabs for Logs, Stats, Relays -->
                     <TabControl MinHeight="160">
                       <TabItem Header="Status">
-                        <Border Classes="card" Margin="0,6,0,0" Padding="10">
+                        <controls:GridBorder Classes="card" Margin="0,6,0,0" Padding="10">
                           <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" RowSpacing="10">
                             <StackPanel><TextBlock Text="Latency" Classes="muted" FontSize="10" /><TextBlock Text="{Binding Latency}" Foreground="{Binding LatencyTone, Converter={x:Static controls:ToneBrushes.Latency}}" FontSize="16" /></StackPanel>
                             <StackPanel Grid.Column="1"><TextBlock Text="Packet loss" Classes="muted" FontSize="10" /><TextBlock Text="{Binding PacketLoss}" FontSize="16" /></StackPanel>
                             <StackPanel Grid.Row="1"><TextBlock Text="Connections" Classes="muted" FontSize="10" /><TextBlock Text="{Binding ActiveConnections}" FontSize="16" /></StackPanel>
                             <StackPanel Grid.Row="1" Grid.Column="1"><TextBlock Text="Transport" Classes="muted" FontSize="10" /><TextBlock Text="{Binding Transport}" FontSize="16" /></StackPanel>
                           </Grid>
-                        </Border>
+                        </controls:GridBorder>
                       </TabItem>
                       <TabItem Header="Relays">
                         <Grid Margin="0,6,0,0" RowDefinitions="Auto,*">
@@ -198,14 +204,14 @@
                           <ItemsControl Grid.Row="1" Margin="0,6,0,0" ItemsSource="{Binding Relays}">
                             <ItemsControl.ItemTemplate>
                               <DataTemplate x:DataType="moz:SubTunInfo">
-                                <Border Classes="card" Padding="8" Margin="0,0,0,4">
+                                <controls:GridBorder Classes="card" Padding="8" Margin="0,0,0,4">
                                   <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="6">
                                     <TextBlock Text="{Binding DestinationHostName}" TextTrimming="CharacterEllipsis" FontSize="11" VerticalAlignment="Center"/>
                                     <TextBlock Grid.Column="1" Text="{Binding Type}" FontSize="11" VerticalAlignment="Center"/>
                                     <TextBlock Grid.Column="2" Text="{Binding Status}" FontSize="11" VerticalAlignment="Center"/>
                                     <Button Grid.Column="3" Content="Retry" Command="{Binding $parent[ItemsControl].((vm:ConnectionViewModel)DataContext).ReconnectRelayCommand}" CommandParameter="{Binding}" Padding="4" FontSize="10"/>
                                   </Grid>
-                                </Border>
+                                </controls:GridBorder>
                               </DataTemplate>
                             </ItemsControl.ItemTemplate>
                           </ItemsControl>
@@ -219,10 +225,11 @@
                 </DataTemplate>
               </ContentControl.ContentTemplate>
             </ContentControl>
+            </controls:GridSurface>
           </ScrollViewer>
 
-          <!-- Overlay profile editor (visible if IsEditorOpen is true) -->
-          <Border IsVisible="{Binding IsEditorOpen}" Background="#101D29" Padding="12">
+          <!-- Overlay profile editor (visible if IsEditorOpen is true); an opaque page so the list does not show through -->
+          <controls:GridSurface IsVisible="{Binding IsEditorOpen}" Background="{DynamicResource MozPageBrush}" Padding="12">
             <Grid RowDefinitions="Auto,*">
               <TextBlock Text="{Binding EditorHeader}" FontSize="16" FontWeight="Bold" Margin="0,0,0,8" />
               <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
@@ -281,10 +288,12 @@
                           <TextBox Text="{Binding StreamWsPath}" PlaceholderText="/mproam or wss://host/mproam" Padding="6" />
                         </StackPanel>
                         <StackPanel Grid.Column="1">
-                          <TextBlock Text="TCP port (0 = none)" Classes="muted" FontSize="11" />
+                          <TextBlock Text="Extra TCP port (0 = none)" Classes="muted" FontSize="11" />
                           <TextBox Text="{Binding StreamTcpPort}" Padding="6" />
                         </StackPanel>
                       </Grid>
+                      <TextBlock Text="Route types, in rotation order" Classes="muted" FontSize="11" />
+                      <TextBox Text="{Binding StreamRoutes}" PlaceholderText="default (wss + TCP ports)" Padding="6" />
                       <TextBlock Text="Connection rotation (s, max 0 = off)" Classes="muted" FontSize="11" TextWrapping="Wrap" />
                       <Grid ColumnDefinitions="*,Auto,*" ColumnSpacing="6">
                         <TextBox Text="{Binding StreamRotateMinSeconds}" Padding="6" />
@@ -315,7 +324,7 @@
                 </StackPanel>
               </ScrollViewer>
             </Grid>
-          </Border>
+          </controls:GridSurface>
         </Grid>
       </TabItem>
 
@@ -335,15 +344,15 @@
           </StackPanel>
 
           <!-- STUN Results List -->
-          <Border Grid.Row="2" Classes="card" Padding="8">
+          <controls:GridBorder Grid.Row="2" Classes="card" Padding="8">
             <ScrollViewer VerticalScrollBarVisibility="Auto">
               <ItemsControl ItemsSource="{Binding StunResults}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="services:StunProbeResult">
-                    <Border BorderBrush="#223548" BorderThickness="0,0,0,1" Padding="0,6">
+                    <Border BorderBrush="{DynamicResource MozDividerBrush}" BorderThickness="0,0,0,1" Padding="0,6">
                       <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto">
                         <TextBlock Text="{Binding Server}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" FontSize="12"/>
-                        <TextBlock Grid.Column="1" Text="{Binding LatencyMs, StringFormat={}{0} ms}" FontSize="12" Foreground="#4CC9F0" />
+                        <TextBlock Grid.Column="1" Text="{Binding LatencyMs, StringFormat={}{0} ms}" FontSize="12" Foreground="{DynamicResource MozAccentTextBrush}" />
                         <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding Detail}" FontSize="10" Classes="muted" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
                       </Grid>
                     </Border>
@@ -351,7 +360,7 @@
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
             </ScrollViewer>
-          </Border>
+          </controls:GridBorder>
         </Grid>
       </TabItem>
     </TabControl>
@@ -365,11 +374,14 @@
     </Border>
 
     <!-- Footer -->
-    <Border Grid.Row="2" Background="#101D29" BorderBrush="#223548" BorderThickness="0,1,0,0" Padding="10,6">
+    <Border Grid.Row="2" Background="{DynamicResource MozPanelBrush}" BorderBrush="{DynamicResource MozDividerBrush}" BorderThickness="0,1,0,0" Padding="10,6">
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-        <TextBlock Grid.Column="0" Text="{Binding StatusMessage}" Foreground="#B8CAD9" FontSize="10" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-        <Button Grid.Column="1" Content="Check for Updates" Command="{Binding CheckForUpdatesCommand}" Padding="6,1" FontSize="10" Background="Transparent" BorderThickness="0" Foreground="#2962FF" Cursor="Hand" />
+        <TextBlock Grid.Column="0" Text="{Binding StatusMessage}" Foreground="{DynamicResource MozStatusTextBrush}" FontSize="10" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        <Button Grid.Column="1" Classes="link" Command="{Binding CheckForUpdatesCommand}" Padding="6,1" FontSize="10">
+          <TextBlock Text="Check for Updates" />
+        </Button>
       </Grid>
     </Border>
   </Grid>
+  </controls:GridSurface>
 </UserControl>

@@ -79,6 +79,14 @@ namespace MozUtil.Clients.MPRoam
         public int QueuedBytes => Volatile.Read(ref _queuedBytes);
         public long BytesSent;
         public long BytesReceived;
+        /// <summary>LiteNet payload carried as data frames, both directions (pings and other control frames excluded).</summary>
+        public long DataBytes;
+        /// <summary>Client pool: data rate window for the too-slow check.</summary>
+        public StreamRouteRate DataRate { get; } = new();
+        /// <summary>Client pool: index of the route type (endpoint) this connection was dialled with; -1 = unknown.</summary>
+        public int RouteIndex { get; set; } = -1;
+        /// <summary>Client pool: why it was taken out of service (closed with this reason once drained); null = rotation.</summary>
+        public string? RetireReason { get; set; }
         public string CloseReason { get; private set; } = string.Empty;
 
         public void Start()
@@ -114,8 +122,11 @@ namespace MozUtil.Clients.MPRoam
                 return false;
             Span<byte> header = stackalloc byte[MPRoamProtocol.DataHeaderLength];
             MPRoamProtocol.WriteDataHeader(header, _typeMask);
-            return TryEnqueue(header, liteNetPacket,
-                overflow ? MPRoamProtocol.ConnectionOverflowLimitBytes : MPRoamProtocol.ConnectionQueueLimitBytes);
+            if (!TryEnqueue(header, liteNetPacket,
+                    overflow ? MPRoamProtocol.ConnectionOverflowLimitBytes : MPRoamProtocol.ConnectionQueueLimitBytes))
+                return false;
+            Interlocked.Add(ref DataBytes, liteNetPacket.Length);
+            return true;
         }
 
         /// <summary>Control frames ignore the drain flag and get extra queue room so data cannot starve them.</summary>
@@ -225,6 +236,7 @@ namespace MozUtil.Clients.MPRoam
                 if (MPRoamProtocol.IsData(span, _typeMask))
                 {
                     Volatile.Write(ref LastDataTimestamp, LastReceiveTimestamp);
+                    Interlocked.Add(ref DataBytes, length - MPRoamProtocol.DataHeaderLength);
                     _onData(span.Slice(MPRoamProtocol.DataHeaderLength));
                     continue;
                 }

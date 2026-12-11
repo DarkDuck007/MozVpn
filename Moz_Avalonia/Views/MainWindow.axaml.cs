@@ -1,3 +1,4 @@
+using Moz_Avalonia.Theming;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
@@ -86,7 +87,7 @@ public partial class MainWindow : Window
         bool result = false;
         var accept = new Button { Content = acceptText, Classes = { isDestructive ? "danger" : "accent" }, MinWidth = 88 };
         var cancel = new Button { Content = "Cancel", MinWidth = 88 };
-        var dialog = new Window
+        var dialog = ThemeRes.Res(new Window
         {
             Title = title,
             Icon = Icon,
@@ -95,7 +96,6 @@ public partial class MainWindow : Window
             SizeToContent = SizeToContent.Height,
             CanResize = false,
             WindowStartupLocation = useOwner ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
-            Background = Brush.Parse("#101D29"),
             Content = new Grid
             {
                 RowDefinitions = RowDefinitions.Parse("*,Auto"),
@@ -114,7 +114,7 @@ public partial class MainWindow : Window
                     }
                 }
             }
-        };
+        }, Avalonia.Controls.Primitives.TemplatedControl.BackgroundProperty, "MozDialogBrush");
         cancel.Click += (_, _) =>
         {
             result = false;
@@ -215,7 +215,7 @@ public partial class MainWindow : Window
         var cancelBtn = new Button { Content = "Cancel", MinWidth = 80 };
 
         bool useOwner = CanUseAsDialogOwner();
-        var dialog = new Window
+        var dialog = ThemeRes.Res(new Window
         {
             Title = "Close MozVPN",
             Icon = Icon,
@@ -223,7 +223,6 @@ public partial class MainWindow : Window
             Height = 180,
             CanResize = false,
             WindowStartupLocation = useOwner ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
-            Background = Brush.Parse("#101D29"),
             Content = new Grid
             {
                 RowDefinitions = RowDefinitions.Parse("*,Auto"),
@@ -237,7 +236,7 @@ public partial class MainWindow : Window
                         Children =
                         {
                             new TextBlock { Text = "What would you like to do?", FontWeight = FontWeight.Bold, FontSize = 15 },
-                            new TextBlock { Text = "You can minimize MozVPN to the system tray to keep active connections alive, or close it entirely.", TextWrapping = TextWrapping.Wrap, Foreground = Brush.Parse("#B8CAD9"), FontSize = 12 }
+                            ThemeRes.Res(new TextBlock { Text = "You can minimize MozVPN to the system tray to keep active connections alive, or close it entirely.", TextWrapping = TextWrapping.Wrap, FontSize = 12 }, TextBlock.ForegroundProperty, "MozStatusTextBrush")
                         }
                     },
                     new StackPanel
@@ -250,7 +249,7 @@ public partial class MainWindow : Window
                     }
                 }
             }
-        };
+        }, Avalonia.Controls.Primitives.TemplatedControl.BackgroundProperty, "MozDialogBrush");
 
         cancelBtn.Click += (_, _) =>
         {

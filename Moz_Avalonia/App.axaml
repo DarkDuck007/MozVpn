@@ -9,6 +9,7 @@
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <ResourceInclude Source="avares://Moz_Avalonia/Styles/MozArt.axaml" />
+                <!-- The theme dictionary (Styles/Themes/*.axaml) is added in code by Theming/ThemeManager. -->
             </ResourceDictionary.MergedDictionaries>
         </ResourceDictionary>
     </Application.Resources>
@@ -34,19 +35,74 @@
             </Setter>
         </Style>
 
+        <!-- Colours come from Styles/Themes/*.axaml; Paper adds Styles/PaperStyles.axaml on top of these. -->
         <Style Selector="Border.card">
-            <Setter Property="Background" Value="#121F2C" />
-            <Setter Property="BorderBrush" Value="#24384A" />
-            <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="Background" Value="{DynamicResource MozCardBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource MozCardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="{DynamicResource MozCardBorderThickness}" />
+            <Setter Property="CornerRadius" Value="{DynamicResource MozCardRadius}" />
             <Setter Property="Padding" Value="14" />
+        </Style>
+        <!-- A settings-page section frame (Tunnel, Apps, Domains & IPs, Connection). -->
+        <Style Selector="Border.section">
+            <Setter Property="Background" Value="{DynamicResource MozSectionBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource MozCardBorderBrush}" />
+            <Setter Property="BorderThickness" Value="{DynamicResource MozCardBorderThickness}" />
+            <Setter Property="CornerRadius" Value="{DynamicResource MozSectionRadius}" />
+            <Setter Property="Padding" Value="14,12" />
         </Style>
         <Style Selector="TextBlock.heading">
             <Setter Property="FontSize" Value="20" />
             <Setter Property="FontWeight" Value="SemiBold" />
         </Style>
+        <Style Selector="TextBlock.brand">
+            <Setter Property="FontSize" Value="20" />
+            <Setter Property="FontWeight" Value="Bold" />
+        </Style>
+        <Style Selector="TextBlock.title">
+            <Setter Property="FontSize" Value="20" />
+            <Setter Property="FontWeight" Value="Bold" />
+        </Style>
+        <Style Selector="TextBlock.section">
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource MozAccentTextBrush}" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+        </Style>
+        <Style Selector="TextBlock.paneTitle">
+            <Setter Property="FontSize" Value="18" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style Selector="TextBlock.subsection">
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
         <Style Selector="TextBlock.muted">
-            <Setter Property="Foreground" Value="#8FA4B7" />
+            <Setter Property="Foreground" Value="{DynamicResource MozMutedBrush}" />
+        </Style>
+        <Style Selector="SelectableTextBlock.muted">
+            <Setter Property="Foreground" Value="{DynamicResource MozMutedBrush}" />
+        </Style>
+        <Style Selector="Border.divider">
+            <Setter Property="Background" Value="{DynamicResource MozDividerBrush}" />
+        </Style>
+        <!-- Header icon buttons (Themes, Settings). -->
+        <Style Selector="Button.headerIcon">
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <!-- Text links such as "Check for Updates". -->
+        <Style Selector="Button.link">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Foreground" Value="{DynamicResource MozLinkBrush}" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style Selector="Button.link:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource MozLinkBrush}" />
         </Style>
         <!-- Header logo: a flat button that opens the advanced view. -->
         <Style Selector="Button.logo">
@@ -62,11 +118,11 @@
             <Setter Property="Opacity" Value="0.75" />
         </Style>
         <Style Selector="Button.accent">
-            <Setter Property="Background" Value="#2962FF" />
-            <Setter Property="Foreground" Value="White" />
+            <Setter Property="Background" Value="{DynamicResource MozAccentButtonBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource MozAccentButtonTextBrush}" />
         </Style>
         <Style Selector="Button.danger">
-            <Setter Property="Foreground" Value="#FF8A8A" />
+            <Setter Property="Foreground" Value="{DynamicResource MozDangerBrush}" />
         </Style>
     </Application.Styles>
 </Application>

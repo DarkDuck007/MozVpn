@@ -4,15 +4,16 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Moz.App.Core.Models;
+using Moz_Avalonia.Theming;
 
 namespace Moz_Avalonia.Controls;
 
-/// <summary>Track and arc colors per <see cref="RingActivity"/>. Change them here to restyle every ring at once.</summary>
+/// <summary>Track and arc colors per <see cref="RingActivity"/>, from the current theme's palette.</summary>
 public static class RingPalette
 {
-    public static readonly Color Green = Color.Parse("#34C759");
-    public static readonly Color Red = Color.Parse("#FF5A5A");
-    public static readonly Color Yellow = Color.Parse("#FFC736");
+    public static Color Green => ThemeManager.Palette.RingGreen;
+    public static Color Red => ThemeManager.Palette.RingRed;
+    public static Color Yellow => ThemeManager.Palette.RingYellow;
 
     /// <summary>A transparent track draws only the comet, so the ring blends into whatever is behind it.</summary>
     public static (Color Track, Color Arc) For(RingActivity activity) => activity switch
@@ -151,7 +152,14 @@ public sealed class ActivityRing : Control
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        ThemeManager.Changed += InvalidatePens;
         EnsureAnimating();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        ThemeManager.Changed -= InvalidatePens;
+        base.OnDetachedFromVisualTree(e);
     }
 
     private void EnsureAnimating()

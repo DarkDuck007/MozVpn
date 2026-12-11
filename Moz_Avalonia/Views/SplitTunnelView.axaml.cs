@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
@@ -23,7 +24,11 @@ public partial class SplitTunnelView : UserControl
             if (Environment.TickCount64 < _suppressBringIntoViewUntilTicks)
                 e.Handled = true;
         }, RoutingStrategies.Bubble);
-        DataContextChanged += (_, _) => ResetScrollPosition();
+        DataContextChanged += (_, _) =>
+        {
+            ResetScrollPosition();
+            WatchSplitEnabled();
+        };
         AttachedToVisualTree += (_, _) =>
         {
             UpdateResponsiveLayout(Bounds.Width);
@@ -34,6 +39,34 @@ public partial class SplitTunnelView : UserControl
             if (e.Property == IsVisibleProperty && IsVisible)
                 ResetScrollPosition();
         };
+    }
+
+    private SplitTunnelViewModel? _watched;
+
+    // The rules start open when split tunneling is on and closed when it is off, and open when it is turned on.
+    private void WatchSplitEnabled()
+    {
+        if (_watched is not null) _watched.PropertyChanged -= OnViewModelPropertyChanged;
+        _watched = DataContext as SplitTunnelViewModel;
+        if (_watched is null) return;
+        _watched.PropertyChanged += OnViewModelPropertyChanged;
+        SplitExpander.IsChecked = _watched.Enabled;
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SplitTunnelViewModel.Enabled) && _watched is { Enabled: true })
+            SplitExpander.IsChecked = true;
+    }
+
+    private void OnSplitRowTapped(object? sender, Avalonia.Input.TappedEventArgs e)
+    {
+        // The chevron toggles itself; the switch keeps its own meaning.
+        if (e.Source is Visual source
+            && (Avalonia.VisualTree.VisualExtensions.FindAncestorOfType<ToggleSwitch>(source, includeSelf: true) is not null
+                || Avalonia.VisualTree.VisualExtensions.FindAncestorOfType<ToggleButton>(source, includeSelf: true) is not null))
+            return;
+        SplitExpander.IsChecked = SplitExpander.IsChecked != true;
     }
 
     protected override void OnSizeChanged(SizeChangedEventArgs e)

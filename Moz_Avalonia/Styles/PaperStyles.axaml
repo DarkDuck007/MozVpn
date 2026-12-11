@@ -1,0 +1,98 @@
+<!-- Styles added on top of App.axaml's while the Paper theme is active (Theming/ThemeManager adds/removes them).
+     Colours come from Themes/PaperLight.axaml or PaperDark.axaml; this file only changes lettering and a few shapes. -->
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Moz_Avalonia.Theming.PaperStyles">
+    <!-- Hand lettering everywhere (windows, popups, flyouts and the Android root are all TopLevels). -->
+    <Style Selector=":is(TopLevel)">
+        <Setter Property="FontFamily" Value="{DynamicResource MozHandFont}" />
+        <Setter Property="Foreground" Value="{DynamicResource MozTextBrush}" />
+    </Style>
+
+    <!-- Titles in Caveat, the design's marker pen. -->
+    <Style Selector="TextBlock.brand">
+        <Setter Property="FontFamily" Value="{DynamicResource MozTitleFont}" />
+        <Setter Property="FontSize" Value="30" />
+        <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+    <Style Selector="TextBlock.heading">
+        <Setter Property="FontFamily" Value="{DynamicResource MozTitleFont}" />
+        <Setter Property="FontSize" Value="28" />
+        <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+    <Style Selector="TextBlock.title">
+        <Setter Property="FontFamily" Value="{DynamicResource MozTitleFont}" />
+        <Setter Property="FontSize" Value="34" />
+        <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+    <Style Selector="TextBlock.section">
+        <Setter Property="FontFamily" Value="{DynamicResource MozTitleFont}" />
+        <Setter Property="FontSize" Value="25" />
+        <Setter Property="FontWeight" Value="Bold" />
+        <Setter Property="Padding" Value="4,0" />
+        <Setter Property="Background" Value="{DynamicResource MozMarkBrush}" />
+    </Style>
+    <Style Selector="TextBlock.paneTitle">
+        <Setter Property="FontFamily" Value="{DynamicResource MozTitleFont}" />
+        <Setter Property="FontSize" Value="28" />
+        <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+    <Style Selector="TextBlock.subsection">
+        <Setter Property="FontFamily" Value="{DynamicResource MozTitleFont}" />
+        <Setter Property="FontSize" Value="21" />
+        <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+    <!-- Highlighter stroke behind a title, e.g. "Connected". -->
+    <!-- Caveat's last glyph overhangs its advance width; a little room keeps it from being clipped. -->
+    <Style Selector="TextBlock.title, TextBlock.brand, TextBlock.paneTitle, TextBlock.heading">
+        <Setter Property="Padding" Value="2,0,6,0" />
+    </Style>
+    <!-- The simple view's status: highlighter by connection state (red by default, yellow connecting, green
+         connected), and a smaller hand for the longer "Connected to <server>". -->
+    <Style Selector="TextBlock.status">
+        <Setter Property="Background" Value="{DynamicResource MozMarkBadBrush}" />
+        <Setter Property="Padding" Value="8,0" />
+    </Style>
+    <Style Selector="TextBlock.status.connecting">
+        <Setter Property="Background" Value="{DynamicResource MozMarkPendingBrush}" />
+    </Style>
+    <Style Selector="TextBlock.status.connected">
+        <Setter Property="Background" Value="{DynamicResource MozMarkGoodBrush}" />
+        <Setter Property="FontSize" Value="26" />
+    </Style>
+    <Style Selector="TextBlock.marked">
+        <Setter Property="Background" Value="{DynamicResource MozMarkBrush}" />
+        <Setter Property="Padding" Value="8,0" />
+    </Style>
+
+    <!-- Tabs read like notebook tabs. -->
+    <Style Selector="TabItem">
+        <Setter Property="FontFamily" Value="{DynamicResource MozTitleFont}" />
+        <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+
+    <!-- Danger buttons get a red-pen outline. -->
+    <Style Selector="Button.danger">
+        <Setter Property="BorderBrush" Value="{DynamicResource MozDangerBrush}" />
+    </Style>
+
+    <!-- The "Check for updates" link gets the design's wavy underline feel: a plain underline. -->
+    <Style Selector="Button.link TextBlock">
+        <Setter Property="TextDecorations" Value="Underline" />
+    </Style>
+
+    <!-- Selected text: a translucent highlighter under the ink, never an opaque accent block. -->
+    <Style Selector="TextBox">
+        <Setter Property="SelectionBrush" Value="{DynamicResource MozSelectionBrush}" />
+        <Setter Property="SelectionForegroundBrush" Value="{DynamicResource MozTextBrush}" />
+        <Setter Property="CaretBrush" Value="{DynamicResource MozTextBrush}" />
+    </Style>
+    <Style Selector="SelectableTextBlock">
+        <Setter Property="SelectionBrush" Value="{DynamicResource MozSelectionBrush}" />
+    </Style>
+
+    <!-- Code-style text (logs, rule editors) keeps a monospace font. -->
+    <Style Selector="TextBox.mono">
+        <Setter Property="FontFamily" Value="Consolas,Menlo,monospace" />
+    </Style>
+</Styles>

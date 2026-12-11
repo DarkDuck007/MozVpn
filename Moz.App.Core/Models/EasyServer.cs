@@ -28,6 +28,8 @@ public sealed class EasyServer
     [JsonPropertyName("wsPath")] public string? WsPath { get; set; }
     /// <summary>MPRoam raw TCP route port (0 = none).</summary>
     [JsonPropertyName("tcpPort")] public int TcpPort { get; set; }
+    /// <summary>MPRoam route types to rotate through (empty = the built-in default list); see AppSettings.StreamRoutes.</summary>
+    [JsonPropertyName("streamRoutes")] public string? StreamRoutes { get; set; }
     [JsonPropertyName("stunSpoofLocalAddr")] public string? StunSpoofLocalAddr { get; set; }
     [JsonPropertyName("stunSpoofPublicAddr")] public string? StunSpoofPublicAddr { get; set; }
     [JsonPropertyName("stunSpoofNatType")] public string? StunSpoofNatType { get; set; }
@@ -63,6 +65,7 @@ public sealed class EasyServer
         VlessPath = VlessPath ?? string.Empty,
         StreamWsPath = WsPath ?? (TransportNames.IsMPRoam(Protocol) ? "/mproam" : string.Empty),
         StreamTcpPort = Math.Clamp(TcpPort, 0, 65535),
+        StreamRoutes = StreamRoutes ?? string.Empty,
         HttpProxy = HttpProxy ?? string.Empty,
         UseHttpProxy = !string.IsNullOrWhiteSpace(HttpProxy),
         StunSpoofLocalAddr = StunSpoofLocalAddr,

@@ -1,0 +1,67 @@
+<!-- Classic (dark navy) theme: the original Moz colours. Every Moz* key here must exist in all four theme dictionaries.
+     Views use these through {DynamicResource ...}; Theming/ThemeManager swaps this dictionary at runtime. -->
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    x:Class="Moz_Avalonia.Theming.ClassicDarkTheme">
+    <!-- Surfaces -->
+    <SolidColorBrush x:Key="MozPageBrush" Color="#09131D" />
+    <SolidColorBrush x:Key="MozPanelBrush" Color="#101D29" />
+    <SolidColorBrush x:Key="MozRailBrush" Color="#0D1924" />
+    <SolidColorBrush x:Key="MozSectionBrush" Color="#0D1924" />
+    <SolidColorBrush x:Key="MozCardBrush" Color="#121F2C" />
+    <SolidColorBrush x:Key="MozInsetBrush" Color="#09131D" />
+    <SolidColorBrush x:Key="MozLogoTileBrush" Color="#13263A" />
+    <SolidColorBrush x:Key="MozLogoTileBorderBrush" Color="Transparent" />
+    <Thickness x:Key="MozLogoTileBorderThickness">0</Thickness>
+    <SolidColorBrush x:Key="MozDialogBrush" Color="#101D29" />
+
+    <!-- Lines -->
+    <SolidColorBrush x:Key="MozCardBorderBrush" Color="#24384A" />
+    <SolidColorBrush x:Key="MozDividerBrush" Color="#223548" />
+    <SolidColorBrush x:Key="MozInactiveFrameBrush" Color="#202226" />
+    <SolidColorBrush x:Key="MozInactiveFrameBorderBrush" Color="#4A4E55" />
+    <Thickness x:Key="MozCardBorderThickness">1</Thickness>
+    <CornerRadius x:Key="MozCardRadius">4</CornerRadius>
+    <CornerRadius x:Key="MozSectionRadius">3</CornerRadius>
+
+    <!-- Text -->
+    <SolidColorBrush x:Key="MozTextBrush" Color="#DDE7F0" />
+    <SolidColorBrush x:Key="MozMutedBrush" Color="#8FA4B7" />
+    <SolidColorBrush x:Key="MozStatusTextBrush" Color="#B8CAD9" />
+    <SolidColorBrush x:Key="MozAccentTextBrush" Color="#4CC9F0" />
+    <SolidColorBrush x:Key="MozLinkBrush" Color="#2962FF" />
+    <SolidColorBrush x:Key="MozDangerBrush" Color="#FF8A8A" />
+    <SolidColorBrush x:Key="MozWarningBrush" Color="#F2C14E" />
+    <SolidColorBrush x:Key="MozErrorBrush" Color="IndianRed" />
+    <!-- Highlighter behind a title (Paper only). -->
+    <SolidColorBrush x:Key="MozMarkBrush" Color="Transparent" />
+    <!-- Connection-state highlighter behind the simple view's status (Paper only). -->
+    <SolidColorBrush x:Key="MozMarkGoodBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="MozMarkPendingBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="MozMarkBadBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="MozSelectionBrush" Color="#994CC9F0" />
+
+    <!-- Traffic -->
+    <SolidColorBrush x:Key="MozInboundBrush" Color="#4CC9F0" />
+    <SolidColorBrush x:Key="MozOutboundBrush" Color="#F72585" />
+
+    <!-- Buttons and badges -->
+    <SolidColorBrush x:Key="MozAccentButtonBrush" Color="#2962FF" />
+    <SolidColorBrush x:Key="MozAccentButtonTextBrush" Color="White" />
+    <SolidColorBrush x:Key="MozTunBadgeBrush" Color="#00E676" />
+    <SolidColorBrush x:Key="MozTunBadgeTextBrush" Color="Black" />
+
+    <!-- Simple view connect button -->
+    <SolidColorBrush x:Key="MozConnectBrush" Color="#13263A" />
+    <SolidColorBrush x:Key="MozConnectHoverBrush" Color="#183049" />
+    <SolidColorBrush x:Key="MozConnectedBrush" Color="#13263A" />
+    <SolidColorBrush x:Key="MozFailedBrush" Color="#13263A" />
+    <SolidColorBrush x:Key="MozConnectBorderBrush" Color="#24384A" />
+    <SolidColorBrush x:Key="MozConnectHoverBorderBrush" Color="#4CC9F0" />
+    <SolidColorBrush x:Key="MozConnectedBorderBrush" Color="#34C759" />
+    <SolidColorBrush x:Key="MozFailedBorderBrush" Color="#FF8A8A" />
+    <SolidColorBrush x:Key="MozConnectingBorderBrush" Color="#FFC736" />
+    <SolidColorBrush x:Key="MozCaptionBrush" Color="#DDE7F0" />
+    <!-- Laid over settings that are kept but not in use (split tunneling off): greys them out. -->
+    <SolidColorBrush x:Key="MozShadeBrush" Color="#9909131D" />
+</ResourceDictionary>

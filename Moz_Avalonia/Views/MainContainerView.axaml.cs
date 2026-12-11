@@ -83,6 +83,7 @@ public partial class MainContainerView : UserControl
     {
         bool isMobile = width < 750;
 
+        if (width <= 0) return;
         if (isMobile ? _currentView is MobileMainView : _currentView is DesktopMainView) return;
 
         _currentView = isMobile ? new MobileMainView() : new DesktopMainView();

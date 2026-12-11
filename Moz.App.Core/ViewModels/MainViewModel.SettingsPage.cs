@@ -191,6 +191,7 @@ public partial class MainViewModel
         _settings.StreamRotateMaxSeconds = StreamRotateMaxSeconds;
         _settings.StreamWsPath = StreamWsPath.Trim();
         _settings.StreamTcpPort = StreamTcpPort;
+        _settings.StreamRoutes = StreamRoutes.Trim();
         _settings.VlessUuid = VlessUuid.Trim();
         _settings.VlessPath = VlessPath.Trim();
         _settings.UseHttpProxy = UseHttpProxy;

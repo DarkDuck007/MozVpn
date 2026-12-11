@@ -174,7 +174,21 @@ namespace MozUtil.NatUtils
         /// </summary>
         public const int MaxLiteNetPacket = 1500 - 68;
 
-        public const int DefaultConnectionCount = 4;
+        /// <summary>Stream connections kept up, spread over the route types in rotation (MPRoamRouteTypes).</summary>
+        public const int DefaultConnectionCount = 8;
+        /// <summary>
+        /// Too-slow check: a connection whose data rate (both directions) over the last <see cref="SlowWindowSeconds"/>
+        /// is below <see cref="SlowFraction"/> of the fair share (total of the judged connections / their count) is
+        /// drained and replaced by the next route type. Judged only once it is that old, with at least two judged
+        /// connections and a fair share of at least <see cref="SlowMinShareBytesPerSecond"/> (idle sessions say nothing).
+        /// </summary>
+        public const int SlowWindowSeconds = 30;
+        public const double SlowFraction = 0.2;
+        public const int SlowMinShareBytesPerSecond = 16 * 1024;
+        /// <summary>At most one too-slow eviction this often, so the pool never drops several connections at once.</summary>
+        public const int SlowEvictionSpacingMs = 5000;
+        /// <summary>TCP connect timeout per dial: a filtered port should not hold a slot for long before the next type.</summary>
+        public const int ConnectTimeoutMs = 5000;
         /// <summary>Default stream connection lifetime range (seconds) before a make-before-break replacement.</summary>
         public const int DefaultRotateMinSeconds = 30;
         public const int DefaultRotateMaxSeconds = 120;

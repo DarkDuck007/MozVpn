@@ -135,6 +135,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty] private int _streamRotateMaxSeconds = 120;
     [ObservableProperty] private string _streamWsPath = "/mproam";
     [ObservableProperty] private int _streamTcpPort;
+    [ObservableProperty] private string _streamRoutes = string.Empty;
     [ObservableProperty] private string _vlessUuid = VlessDefaults.DefaultUuid;
     [ObservableProperty] private string _vlessPath = VlessDefaults.DefaultWsPath;
     [ObservableProperty] private bool _useHttpProxy;
@@ -186,6 +187,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         _settings.SplitTunnel ??= new SplitTunnelSettings();
         _settings.SplitTunnel.MigrateLegacyMode();
         OnPropertyChanged(nameof(SplitTunnelSummary));
+        LoadThemeFromSettings();
         ServerAddress = _settings.ServerAddress;
         StunServer = _settings.StunServer;
         HttpProxy = _settings.HttpProxy;
@@ -198,6 +200,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         StreamRotateMaxSeconds = _settings.StreamRotateMaxSeconds;
         StreamWsPath = _settings.StreamWsPath ?? "/mproam";
         StreamTcpPort = _settings.StreamTcpPort;
+        StreamRoutes = _settings.StreamRoutes ?? string.Empty;
         VlessUuid = string.IsNullOrWhiteSpace(_settings.VlessUuid) ? VlessDefaults.DefaultUuid : _settings.VlessUuid;
         VlessPath = string.IsNullOrWhiteSpace(_settings.VlessPath) ? VlessDefaults.DefaultWsPath : _settings.VlessPath;
         UseHttpProxy = _settings.UseHttpProxy;

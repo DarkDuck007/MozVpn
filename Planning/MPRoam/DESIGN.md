@@ -126,17 +126,41 @@ A UDP path smaller than 1500 bytes that only becomes usable after a session star
   also get `TCP_USER_TIMEOUT` so dead connections error out on their own.
 - The server closes a route the client has not sent anything on for 10 s (the client pings every second), so a
   connection that died without a FIN or RST stops taking downstream data.
-- Reconnects back off per endpoint (1 s doubling to 30 s, with jitter).
+- **Route types and the rotation** (2026-12-11): the endpoints come from an ordered, editable list of route
+  types, `MPRoamRouteTypes.Default` (MozUtil/NatUtils/MPRoamRouteTypes.cs): `wss` (the profile's WebSocket
+  URL, normally wss on 443 through nginx), then raw TCP (length-prefixed frames, no WebSocket, as FORCESPEED
+  does) on 993, 123, 554, 4381, 5004, 7070 and 8554. A new way is one more `MPRoamRouteType(name, spec)` in
+  server-line route grammar (`{ws}` = the profile's WebSocket, `{host}` = the server host). Profiles and catalogue
+  entries pick types with `StreamRoutes` / `streamRoutes` (empty = default; names, `default` or raw specs);
+  the app expands them into `ws=`/`tcp=` entries on the server line, in order.
+- The pool keeps 8 connections by default (`conns=`). All slots share one cursor over the endpoints: every dial
+  (first connections, retry after a failure, lifetime rotation, too-slow replacement) takes the next endpoint
+  after the previous dial's, whether that one failed or connected. With 8 types and 8 slots the first lap
+  dials each type once; failed types are tried again on later laps.
+- An endpoint that failed is skipped while it backs off (1 s doubling to 30 s, with jitter); the slot moves on
+  to the next type at once. TCP connect timeout per dial is 5 s (a filtered port), the handshake timeout 10 s.
+- **Too slow**: once a second the pool samples each live connection's data bytes (both directions, pings
+  excluded). A connection at least 30 s old whose rate over the last 30 s is below 20% of the fair share
+  (total of the judged connections / their count) is drained and closed with reason "too slow", and its slot
+  dials the next type. It is judged only with two or more judged connections and a fair share of at least
+  16 KiB/s (an idle session says nothing), at most one eviction per 5 s. The schedulers on both ends prefer
+  connections with queue room and short head-of-line delay, so a slow link gets even less and the test
+  separates it clearly. Its type is then skipped for 30 s, doubling with each verdict in a row up to 5 min;
+  one of its connections keeping up clears that. Example: 8 Mbit/s over 8 connections = 1 Mbit/s share, so
+  anything under 0.2 Mbit/s goes. Local test (throttled proxy at 30 KB/s in front of one port, ~16 MB/s
+  total): evicted at 30 s with 20.8 KiB/s against a 1950 KiB/s share.
+- Link table: rows are labelled with kind and port (`tcp:993#12`); a draining too-slow connection shows
+  `slow`, and failed dials (`fail`) and closed connections (`too slow`, `dead`, `closed`) stay listed for 10 s.
 - **Rotation** (client-driven; default on): each connection draws its lifetime uniformly from a range,
   30–120 s by default (profile setting "MPRoam connection rotation", or `rotate=` on the server line).
   Replacement is make-before-break: a new connection is opened, and it takes over only after a Ping/Pong went
   through it (framing works end to end, not just the handshake). A replacement that never answers within 5 s
-  is dropped and the old connection keeps going for another 30 s before the next try. The old connection then
+  is dropped and the old connection keeps going for another 5 s before the next try (with the next type). The old connection then
   gets a Drain frame, takes no new packets, and is closed once it has been quiet for max(500 ms, 2 RTT) and
   draining for max(1 s, 4 RTT), or after 15 s. The server keeps using every attached connection until the
   client drains or closes it.
-- TIME_WAIT: the client closes first, so the TIME_WAIT entries (60 s on Linux) are on the client: with 4
-  connections rotating every 30–120 s that is about 2–8 sockets at a time. The old 8 s test setting would have
+- TIME_WAIT: the client closes first, so the TIME_WAIT entries (60 s on Linux) are on the client: with 8
+  connections rotating every 30–120 s that is about 4–16 sockets at a time. The old 8 s test setting would have
   been ~30.
 
 ## Congestion control on stream routes
@@ -172,14 +196,15 @@ Server line parameters (in the URI fragment next to `seed=`):
 | `tcp` | `tcp=6890` or `tcp=1.2.3.4:6890` | Raw TCP route endpoint (host defaults to the server host) |
 | `ws` | `ws=ws://de.example.com/mproam`, `ws=wss://cdn.example.com/mproam` | WebSocket route endpoint; repeatable |
 | `ws` with overrides | `ws=ws://104.16.1.2:80/mproam@host=a.example.com` , `...@sni=b.example.com` | Dial the URL's host, send another `Host`/SNI |
-| `conns` | `conns=4` | Stream connections in total (spread over the endpoints) |
+| `conns` | `conns=8` | Stream connections in total (default 8; dials rotate over the endpoints in order) |
 | `rotate` | `rotate=30-120`, `rotate=180` | Connection lifetime range in seconds; one number N means N·3/4..N·5/4; 0 = never rotate. Overrides the profile setting |
 
 Server environment (in `moz.env`, only used when `MOZ_ROAM_ENABLED=true`):
 
 | Variable | Meaning |
 | --- | --- |
-| `MOZ_MPROAM_TCP_PORT` | Raw TCP route listener port (unset = no TCP routes) |
+| `MOZ_MPROAM_TCP_PORTS` | Raw TCP route listener ports, comma/space separated, or `default` (993,123,554,4381,5004,7070,8554). Ports below 1024 need root or `CAP_NET_BIND_SERVICE`; a port that cannot be bound is logged and skipped. Only one instance per host can own a port, so the VoM instance leaves it unset (its catalogue entries use `streamRoutes: "wss"`) |
+| `MOZ_MPROAM_TCP_PORT` | One more raw TCP route listener port (older single-port setting, still honoured) |
 | `MOZ_MPROAM_WS_PATH` | WebSocket route path on the server's HTTP port (unset = `/mproam`, `off` disables) |
 
 ## Test knobs (client)

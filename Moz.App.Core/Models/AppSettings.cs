@@ -20,6 +20,11 @@ public sealed class AppSettings
     public string StreamWsPath { get; set; } = "/mproam";
     /// <summary>MPRoam raw TCP route port (0 = none).</summary>
     public int StreamTcpPort { get; set; }
+    /// <summary>
+    /// MPRoam stream route types to rotate through (MozUtil MPRoamRouteTypes): empty or "default" = the built-in list
+    /// (wss, then raw TCP 993/123/554/4381/5004/7070/8554); otherwise type names or raw specs, e.g. "wss tcp=8443".
+    /// </summary>
+    public string StreamRoutes { get; set; } = string.Empty;
     public string VlessUuid { get; set; } = VlessDefaults.DefaultUuid;
     public string VlessPath { get; set; } = VlessDefaults.DefaultWsPath;
     public bool UseHttpProxy { get; set; }
@@ -54,6 +59,11 @@ public sealed class AppSettings
     public SplitTunnelSettings SplitTunnel { get; set; } = new();
     /// <summary>Settings page "Connection settings": client-side tuning that applies to every connection.</summary>
     public ConnectionTuningSettings ConnectionTuning { get; set; } = new();
+    /// <summary>Name of the frontend's visual theme (Moz_Avalonia: "Classic" or "Paper"). The core only stores it.</summary>
+    public string Theme { get; set; } = "Classic";
+
+    /// <summary>"Light" or "Dark" within <see cref="Theme"/>; empty means the theme's own default.</summary>
+    public string ThemeMode { get; set; } = string.Empty;
 }
 
 /// <summary>Client-side connection tuning from the settings page (applies to every connection, simple and advanced).</summary>
@@ -84,6 +94,11 @@ public sealed class ConnectionProfile
     public string StreamWsPath { get; set; } = "/mproam";
     /// <summary>MPRoam raw TCP route port (0 = none).</summary>
     public int StreamTcpPort { get; set; }
+    /// <summary>
+    /// MPRoam stream route types to rotate through (MozUtil MPRoamRouteTypes): empty or "default" = the built-in list
+    /// (wss, then raw TCP 993/123/554/4381/5004/7070/8554); otherwise type names or raw specs, e.g. "wss tcp=8443".
+    /// </summary>
+    public string StreamRoutes { get; set; } = string.Empty;
     public string VlessUuid { get; set; } = string.Empty;
     public string VlessPath { get; set; } = string.Empty;
     public bool UseHttpProxy { get; set; }

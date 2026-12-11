@@ -7,8 +7,8 @@
         x:DataType="vm:MainViewModel"
         Icon="/Assets/moz-icon.ico"
         Title="Moz VPN"
-        Width="800" Height="500" MinWidth="800" MinHeight="500"
+        Width="800" Height="500" MinWidth="850" MinHeight="550"
         WindowStartupLocation="CenterScreen"
-        Background="#09131D">
+        Background="{DynamicResource MozPageBrush}">
   <views:MainContainerView DataContext="{Binding}" />
 </Window>

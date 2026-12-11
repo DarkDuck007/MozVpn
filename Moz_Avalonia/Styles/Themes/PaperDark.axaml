@@ -1,0 +1,172 @@
+<!-- Paper dark: chalk on dark slate graph paper, the same shapes as Paper light (derived from it), and a dimmed highlighter (claude.ai design "MozVPN Neumorphic Redesign",
+     boards v3 Paper / v4 Graph). Wobble and grain are 0: plain lines, no displacement or noise filters.
+     Same Moz* keys as the other theme dictionaries, plus Fluent overrides so stock controls look drawn in ink. -->
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    x:Class="Moz_Avalonia.Theming.PaperDarkTheme">
+    <!-- Ink #E4E1D6, soft ink #A7B0B8, paper #1B232C, highlighter #FFE45C ("Blue grid" sheet). -->
+    <Color x:Key="MozInkColor">#E4E1D6</Color>
+    <Color x:Key="MozSoftInkColor">#A7B0B8</Color>
+    <Color x:Key="MozPaperColor">#1B232C</Color>
+    <Color x:Key="MozHighlighterColor">#FFE45C</Color>
+
+    <!-- Surfaces: everything but the page is see-through so the grid shows. -->
+    <SolidColorBrush x:Key="MozPageBrush" Color="#1B232C" />
+    <SolidColorBrush x:Key="MozPanelBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="MozRailBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="MozSectionBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="MozCardBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="MozInsetBrush" Color="#B31B232C" />
+    <SolidColorBrush x:Key="MozLogoTileBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="MozLogoTileBorderBrush" Color="#E4E1D6" />
+    <Thickness x:Key="MozLogoTileBorderThickness">1.5</Thickness>
+    <SolidColorBrush x:Key="MozDialogBrush" Color="#1B232C" />
+
+    <!-- Lines -->
+    <SolidColorBrush x:Key="MozCardBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="MozDividerBrush" Color="#80A7B0B8" />
+    <SolidColorBrush x:Key="MozInactiveFrameBrush" Color="#14FFFFFF" />
+    <SolidColorBrush x:Key="MozInactiveFrameBorderBrush" Color="#99A7B0B8" />
+    <Thickness x:Key="MozCardBorderThickness">2</Thickness>
+    <CornerRadius x:Key="MozCardRadius">10</CornerRadius>
+    <CornerRadius x:Key="MozSectionRadius">10</CornerRadius>
+
+    <!-- Text -->
+    <SolidColorBrush x:Key="MozTextBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="MozMutedBrush" Color="#A7B0B8" />
+    <SolidColorBrush x:Key="MozStatusTextBrush" Color="#A7B0B8" />
+    <SolidColorBrush x:Key="MozAccentTextBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="MozLinkBrush" Color="#8DB8FF" />
+    <SolidColorBrush x:Key="MozDangerBrush" Color="#FF8A80" />
+    <SolidColorBrush x:Key="MozWarningBrush" Color="#F2C14E" />
+    <SolidColorBrush x:Key="MozErrorBrush" Color="#FF8A80" />
+    <SolidColorBrush x:Key="MozMarkBrush" Color="#59FFE45C" />
+    <!-- Highlighter behind the simple view's status: green connected, yellow connecting, red otherwise. -->
+    <SolidColorBrush x:Key="MozMarkGoodBrush" Color="#596FD982" />
+    <SolidColorBrush x:Key="MozMarkPendingBrush" Color="#59FFE45C" />
+    <SolidColorBrush x:Key="MozMarkBadBrush" Color="#59FF7F7F" />
+    <!-- Selected text: a highlighter stroke under ink. -->
+    <SolidColorBrush x:Key="MozSelectionBrush" Color="#66FFE45C" />
+
+    <!-- Traffic: blue and red ballpoint. -->
+    <SolidColorBrush x:Key="MozInboundBrush" Color="#8DB8FF" />
+    <SolidColorBrush x:Key="MozOutboundBrush" Color="#FF7F96" />
+
+    <!-- Buttons and badges -->
+    <SolidColorBrush x:Key="MozAccentButtonBrush" Color="#FFE45C" />
+    <SolidColorBrush x:Key="MozAccentButtonTextBrush" Color="#1B232C" />
+    <SolidColorBrush x:Key="MozTunBadgeBrush" Color="#FFE45C" />
+    <SolidColorBrush x:Key="MozTunBadgeTextBrush" Color="#1B232C" />
+
+    <!-- Simple view connect button: hatched when idle, highlighter when connected, all ink outlines. -->
+    <DrawingBrush x:Key="MozConnectBrush" TileMode="Tile" Stretch="None"
+                  SourceRect="0,0,7,7" DestinationRect="0,0,7,7">
+        <DrawingBrush.Transform>
+            <RotateTransform Angle="40" />
+        </DrawingBrush.Transform>
+        <DrawingBrush.Drawing>
+            <DrawingGroup>
+                <GeometryDrawing Brush="#011B232C" Geometry="M0,0 H7 V7 H0 Z" />
+                <GeometryDrawing Geometry="M0.5,-1 V8">
+                    <GeometryDrawing.Pen>
+                        <Pen Brush="#8CA7B0B8" Thickness="1.1" />
+                    </GeometryDrawing.Pen>
+                </GeometryDrawing>
+            </DrawingGroup>
+        </DrawingBrush.Drawing>
+    </DrawingBrush>
+    <SolidColorBrush x:Key="MozConnectHoverBrush" Color="#33FFE45C" />
+    <SolidColorBrush x:Key="MozConnectedBrush" Color="#D9FFE45C" />
+    <SolidColorBrush x:Key="MozFailedBrush" Color="#33FF8A80" />
+    <SolidColorBrush x:Key="MozConnectBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="MozConnectHoverBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="MozConnectedBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="MozFailedBorderBrush" Color="#FF8A80" />
+    <SolidColorBrush x:Key="MozConnectingBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="MozCaptionBrush" Color="#E4E1D6" />
+
+    <!-- Hand lettering: Kalam for text, Caveat for titles (both SIL OFL, Assets/Fonts). -->
+    <FontFamily x:Key="MozHandFont">avares://Moz_Avalonia/Assets/Fonts#Kalam</FontFamily>
+    <FontFamily x:Key="MozTitleFont">avares://Moz_Avalonia/Assets/Fonts#Caveat</FontFamily>
+    <FontFamily x:Key="ContentControlThemeFontFamily">avares://Moz_Avalonia/Assets/Fonts#Kalam</FontFamily>
+
+    <!-- Fluent: the accent is ink, so ticks, switches and selections are drawn in ink. -->
+    <Color x:Key="SystemAccentColor">#E4E1D6</Color>
+    <Color x:Key="SystemAccentColorDark1">#CFCBBF</Color>
+    <Color x:Key="SystemAccentColorDark2">#B9B5A9</Color>
+    <Color x:Key="SystemAccentColorDark3">#A39F93</Color>
+    <Color x:Key="SystemAccentColorLight1">#EDEBE3</Color>
+    <Color x:Key="SystemAccentColorLight2">#F4F3EE</Color>
+    <Color x:Key="SystemAccentColorLight3">#FAF9F6</Color>
+    <CornerRadius x:Key="ControlCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="OverlayCornerRadius">10</CornerRadius>
+
+    <!-- Fluent buttons: ink outline on paper, highlighter on hover/press. -->
+    <SolidColorBrush x:Key="ButtonBackground" Color="#00E4E1D6" />
+    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#33FFE45C" />
+    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#66FFE45C" />
+    <SolidColorBrush x:Key="ButtonBackgroundDisabled" Color="Transparent" />
+    <SolidColorBrush x:Key="ButtonForeground" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ButtonForegroundDisabled" Color="#80A7B0B8" />
+    <SolidColorBrush x:Key="ButtonBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ButtonBorderBrushDisabled" Color="#66A7B0B8" />
+    <Thickness x:Key="ButtonBorderThemeThickness">1.5</Thickness>
+
+    <!-- Fluent text boxes and combo boxes: ink outline, faint paper fill. -->
+    <SolidColorBrush x:Key="TextControlBackground" Color="#0FFFFFFF" />
+    <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="#17FFFFFF" />
+    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#1FFFFFFF" />
+    <SolidColorBrush x:Key="TextControlBorderBrush" Color="#99E4E1D6" />
+    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="TextControlForeground" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#80A7B0B8" />
+    <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#66FFE45C" />
+    <SolidColorBrush x:Key="ComboBoxBackground" Color="#0FFFFFFF" />
+    <SolidColorBrush x:Key="ComboBoxBackgroundPointerOver" Color="#33FFE45C" />
+    <SolidColorBrush x:Key="ComboBoxBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ComboBoxBorderBrushPointerOver" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ComboBoxDropDownBackground" Color="#1B232C" />
+    <SolidColorBrush x:Key="ComboBoxDropDownBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#1B232C" />
+    <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#1B232C" />
+    <SolidColorBrush x:Key="FlyoutBorderThemeBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ToolTipBackground" Color="#1B232C" />
+    <SolidColorBrush x:Key="ToolTipBorderBrush" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ToolTipForeground" Color="#E4E1D6" />
+    <!-- List selection (ListBox, ComboBox items): highlighter instead of the ink accent. -->
+    <SolidColorBrush x:Key="SystemControlHighlightListLowBrush" Color="#1AFFE45C" />
+    <SolidColorBrush x:Key="SystemControlHighlightListMediumBrush" Color="#33FFE45C" />
+    <SolidColorBrush x:Key="SystemControlHighlightListAccentLowBrush" Color="#40FFE45C" />
+    <SolidColorBrush x:Key="SystemControlHighlightListAccentMediumBrush" Color="#59FFE45C" />
+    <SolidColorBrush x:Key="SystemControlHighlightListAccentHighBrush" Color="#73FFE45C" />
+    <SolidColorBrush x:Key="TabItemHeaderSelectedPipeFill" Color="#E4E1D6" />
+    <SolidColorBrush x:Key="ScrollBarThumbFill" Color="#80A7B0B8" />
+    <!-- Laid over settings that are kept but not in use (split tunneling off): a pencil shade. -->
+    <DrawingBrush x:Key="MozShadeBrush" TileMode="Tile" Stretch="None"
+                  SourceRect="0,0,6,6" DestinationRect="0,0,6,6">
+        <DrawingBrush.Transform>
+            <RotateTransform Angle="45" />
+        </DrawingBrush.Transform>
+        <DrawingBrush.Drawing>
+            <DrawingGroup>
+                <GeometryDrawing Brush="#401B232C" Geometry="M0,0 H6 V6 H0 Z" />
+                <GeometryDrawing Geometry="M0.5,-1 V7">
+                    <GeometryDrawing.Pen>
+                        <Pen Brush="#38E4E1D6" Thickness="0.9" />
+                    </GeometryDrawing.Pen>
+                </GeometryDrawing>
+            </DrawingGroup>
+        </DrawingBrush.Drawing>
+    </DrawingBrush>
+    <!-- Disabled accent buttons (e.g. "Open proxied browser" while not connected) look like other disabled buttons. -->
+    <SolidColorBrush x:Key="AccentButtonBackgroundDisabled" Color="Transparent" />
+    <SolidColorBrush x:Key="AccentButtonForegroundDisabled" Color="#80A7B0B8" />
+    <SolidColorBrush x:Key="AccentButtonBorderBrushDisabled" Color="#66A7B0B8" />
+</ResourceDictionary>

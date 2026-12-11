@@ -169,6 +169,7 @@ public partial class MainViewModel
         StreamRotateMaxSeconds = profile.StreamRotateMaxSeconds;
         StreamWsPath = profile.StreamWsPath ?? string.Empty;
         StreamTcpPort = profile.StreamTcpPort;
+        StreamRoutes = profile.StreamRoutes ?? string.Empty;
         VlessUuid = string.IsNullOrWhiteSpace(profile.VlessUuid) ? VlessDefaults.DefaultUuid : profile.VlessUuid;
         VlessPath = string.IsNullOrWhiteSpace(profile.VlessPath) ? VlessDefaults.DefaultWsPath : profile.VlessPath;
         UseHttpProxy = profile.UseHttpProxy;
@@ -337,6 +338,7 @@ public partial class MainViewModel
             StreamRotateMaxSeconds = StreamRotateMaxSeconds,
             StreamWsPath = StreamWsPath.Trim(),
             StreamTcpPort = StreamTcpPort,
+            StreamRoutes = StreamRoutes.Trim(),
             VlessUuid = IsVoMSelected ? VlessUuid.Trim() : string.Empty,
             VlessPath = IsVoMSelected ? VlessPath.Trim() : string.Empty,
             UseHttpProxy = UseHttpProxy,
@@ -361,6 +363,7 @@ public partial class MainViewModel
         current.StreamRotateMaxSeconds == draft.StreamRotateMaxSeconds &&
         string.Equals(current.StreamWsPath, draft.StreamWsPath, StringComparison.Ordinal) &&
         current.StreamTcpPort == draft.StreamTcpPort &&
+        string.Equals(current.StreamRoutes ?? string.Empty, draft.StreamRoutes ?? string.Empty, StringComparison.Ordinal) &&
         string.Equals(current.VlessUuid, draft.VlessUuid, StringComparison.Ordinal) &&
         string.Equals(current.VlessPath, draft.VlessPath, StringComparison.Ordinal) &&
         current.UseHttpProxy == draft.UseHttpProxy &&
@@ -385,6 +388,7 @@ public partial class MainViewModel
         StreamRotateMaxSeconds = _settings.StreamRotateMaxSeconds;
         StreamWsPath = _settings.StreamWsPath ?? "/mproam";
         StreamTcpPort = _settings.StreamTcpPort;
+        StreamRoutes = _settings.StreamRoutes ?? string.Empty;
         VlessUuid = string.IsNullOrWhiteSpace(_settings.VlessUuid) ? VlessDefaults.DefaultUuid : _settings.VlessUuid;
         VlessPath = string.IsNullOrWhiteSpace(_settings.VlessPath) ? VlessDefaults.DefaultWsPath : _settings.VlessPath;
         UseHttpProxy = _settings.UseHttpProxy;
@@ -419,13 +423,16 @@ public partial class MainViewModel
             else if (StreamRotateMaxSeconds != 0 &&
                      (StreamRotateMinSeconds < 10 || StreamRotateMaxSeconds < StreamRotateMinSeconds || StreamRotateMaxSeconds > 86400))
                 error = "Connection rotation must be 0 (off) or a range from at least 10 s, with max ≥ min.";
-            else if (IsMPRoamSelected && string.IsNullOrWhiteSpace(StreamWsPath) && StreamTcpPort == 0)
-                error = "MPRoam needs a WebSocket path (e.g. /mproam) or a TCP port for its stream routes.";
+            else if (IsMPRoamSelected && StreamTcpPort == 0 &&
+                     MozUtil.NatUtils.MPRoamRouteTypes.ExpandSpecs(StreamRoutes, string.IsNullOrWhiteSpace(StreamWsPath) ? null : "/mproam").Count == 0)
+                error = "MPRoam needs at least one stream route: a WebSocket path (e.g. /mproam) for wss, a TCP port, or route types.";
             else if (IsMPRoamSelected && !string.IsNullOrWhiteSpace(StreamWsPath) && !StreamWsPath.Trim().StartsWith('/') &&
                      !MozUtil.NatUtils.MPRoamEndpoint.TryParse("ws=" + StreamWsPath.Trim(), "localhost", 80, false, out _))
                 error = "MPRoam WebSocket must be a path (/mproam) or a ws:// / wss:// URL (e.g. wss://host/mproam).";
             else if (StreamTcpPort is < 0 or > 65535)
                 error = "MPRoam TCP port must be between 1 and 65535 (0 = none).";
+            else if (IsMPRoamSelected && ConnectionViewModel.FindInvalidStreamRoute(StreamRoutes) is { } badRoute)
+                error = $"MPRoam route '{badRoute}' is neither a route type ({string.Join(", ", MozUtil.NatUtils.MPRoamRouteTypes.Default.Select(t => t.Name))}, default) nor a spec such as tcp=8443.";
             else
             {
                 error = string.Empty;

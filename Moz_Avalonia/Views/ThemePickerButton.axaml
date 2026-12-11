@@ -1,0 +1,25 @@
+<!-- Header theme controls, left of Settings: a sun/moon toggle (light/dark within the current theme; shown only for
+     themes that have both modes) and the "Themes" menu (theme > Light / Dark). The menu is built in code-behind so
+     its ticks always match the applied look. Size the buttons with ButtonSize. -->
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:Moz.App.Core.ViewModels"
+             x:Class="Moz_Avalonia.Views.ThemePickerButton"
+             x:DataType="vm:MainViewModel">
+  <StackPanel Orientation="Horizontal" Spacing="8">
+    <Button x:Name="ModeButton" Classes="headerIcon" Click="OnModeClick"
+            HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+      <PathIcon x:Name="ModeIcon" Width="18" Height="18" />
+    </Button>
+    <Button x:Name="ThemesButton" Classes="headerIcon"
+            HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+            ToolTip.Tip="Themes"
+            AutomationProperties.Name="Themes">
+      <PathIcon Width="18" Height="18"
+                Data="M12,3 A9,9 0 0,0 3,12 A9,9 0 0,0 12,21 A1.5,1.5 0 0,0 13.5,19.5 C13.5,19.11 13.35,18.76 13.11,18.5 C12.88,18.23 12.73,17.88 12.73,17.5 A1.5,1.5 0 0,1 14.23,16 L16,16 A5,5 0 0,0 21,11 C21,6.58 16.97,3 12,3 Z M6.5,12 A1.5,1.5 0 0,1 5,10.5 A1.5,1.5 0 0,1 6.5,9 A1.5,1.5 0 0,1 8,10.5 A1.5,1.5 0 0,1 6.5,12 Z M9.5,8 A1.5,1.5 0 0,1 8,6.5 A1.5,1.5 0 0,1 9.5,5 A1.5,1.5 0 0,1 11,6.5 A1.5,1.5 0 0,1 9.5,8 Z M14.5,8 A1.5,1.5 0 0,1 13,6.5 A1.5,1.5 0 0,1 14.5,5 A1.5,1.5 0 0,1 16,6.5 A1.5,1.5 0 0,1 14.5,8 Z M17.5,12 A1.5,1.5 0 0,1 16,10.5 A1.5,1.5 0 0,1 17.5,9 A1.5,1.5 0 0,1 19,10.5 A1.5,1.5 0 0,1 17.5,12 Z" />
+      <Button.Flyout>
+        <MenuFlyout Placement="BottomEdgeAlignedRight" />
+      </Button.Flyout>
+    </Button>
+  </StackPanel>
+</UserControl>

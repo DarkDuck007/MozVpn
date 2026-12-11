@@ -8,6 +8,7 @@ using Moz.App.Core.Hosting;
 using Moz.App.Core.Services;
 using Moz_Avalonia.Services;
 using Moz.App.Core.ViewModels;
+using Moz_Avalonia.Theming;
 using Moz_Avalonia.Views;
 
 namespace Moz_Avalonia;
@@ -90,7 +91,16 @@ public partial class App : Application
 
     public override void OnFrameworkInitializationCompleted()
     {
+        // Apply the saved theme before the first frame (the full settings load finishes after the window shows),
+        // then follow the view model's choice.
+        var (savedTheme, savedMode) = new SettingsStore().PeekTheme();
+        ApplyTheme(savedTheme, savedMode);
         _mainViewModel = new MainViewModel();
+        _mainViewModel.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(MainViewModel.ThemeName) or nameof(MainViewModel.ThemeMode))
+                QueueThemeApply();
+        };
 
 #if ANDROID
         if (ApplicationLifetime is ISingleViewApplicationLifetime singleViewPlatform)
@@ -145,6 +155,35 @@ public partial class App : Application
 #endif
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    private bool _themeApplyQueued;
+
+    // One apply per choice (name and mode change together), after the input that chose it has been handled: the
+    // menu that was tapped closes first.
+    private void QueueThemeApply()
+    {
+        if (_themeApplyQueued) return;
+        _themeApplyQueued = true;
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            _themeApplyQueued = false;
+            if (_mainViewModel is { } vm) ApplyTheme(vm.ThemeName, vm.ThemeMode);
+        });
+    }
+
+    private static void ApplyTheme(string? theme, string? mode)
+    {
+        try
+        {
+            ThemeManager.Apply(theme, mode);
+        }
+        catch (Exception ex)
+        {
+            // A broken theme must never take the app (and its connections) down: keep or fall back to Classic.
+            MozUtil.Logger.Log($"[Theme] Could not apply {theme}/{mode}: {ex}");
+            try { ThemeManager.Apply(MozTheme.Classic, MozThemeMode.Dark); } catch { }
+        }
     }
 
 #if !ANDROID
