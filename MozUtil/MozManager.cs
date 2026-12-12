@@ -145,8 +145,32 @@ namespace MozUtil
             set
             {
                 _highJitterLink = value;
-                if (MClient != null)
-                    MClient.HighJitterPath = value;
+                ApplyJitterMode();
+            }
+        }
+
+        /// <summary>The jitter-tolerant model is also what several interfaces of different delay need (see CombinesInterfaces).</summary>
+        private void ApplyJitterMode()
+        {
+            if (MClient is { } client)
+                client.HighJitterPath = _highJitterLink || _roamRelay?.CombinesInterfaces == true;
+        }
+
+        private volatile MozUtil.Net.NetworkPathPolicy _pathPolicy = MozUtil.Net.NetworkPathPolicy.FromEnvironment() ?? MozUtil.Net.NetworkPathPolicy.Default;
+        private volatile MozUtil.Net.NetworkPathSet? _paths;
+
+        /// <summary>
+        /// Which network interfaces MZRoam / MPRoam connections use (the other transports follow the system's routing). Can
+        /// be changed while connected; the MOZ_PATHS / MOZ_PATHS_EXCLUDE environment variables set the initial value.
+        /// </summary>
+        public MozUtil.Net.NetworkPathPolicy PathPolicy
+        {
+            get => _pathPolicy;
+            set
+            {
+                _pathPolicy = value;
+                if (_paths is { } paths)
+                    paths.Policy = value;
             }
         }
 
@@ -344,15 +368,21 @@ namespace MozUtil
                     _roamRelay?.Dispose();
                     string host = LocalMode ? "127.0.0.1" : MZRoamProtocol.ExtractHost(ServerURL);
                     var streamEndpoints = BuildStreamRouteEndpoints(host);
+                    var paths = new MozUtil.Net.NetworkPathSet(PathPolicy);
+                    _paths = paths;
                     var relay = new MZRoamClientRelay(host, _roamSeed, _roamPortCount, _roamIntervalSeconds,
                         streamEndpoints: streamEndpoints,
                         streamOptions: new MozUtil.Clients.MPRoam.StreamRoutePoolOptions
                         {
                             ConnectionCount = _descriptor?.StreamConnectionCount > 0 ? _descriptor.StreamConnectionCount : MPRoamProtocol.DefaultConnectionCount,
                             RotateMinSeconds = _streamRotateMin,
-                            RotateMaxSeconds = _streamRotateMax
-                        });
+                            RotateMaxSeconds = _streamRotateMax,
+                            Paths = paths
+                        },
+                        paths: paths);
                     _roamRelay = relay;
+                    relay.CombinesInterfacesChanged += ApplyJitterMode;
+                    relay.DeliveredBytes = () => MClient?.DeliveredBytes ?? 0;
                     relay.RouteClassChanged += routeClass => MClient?.SetReorderTolerantPath(routeClass == MPRoamRouteClass.Stream);
 
                     bool handshaked = await relay.InitializeAndHandshakeAsync(HolePunchingTimeout, CTS.Token);
@@ -559,7 +589,7 @@ namespace MozUtil
                         MClient.HttpKeepAliveRequested += MClient_HttpKeepAliveRequested;
                     }
                     MClient.symmetricConnectionClientCount = symmetricConnectionClientCount;
-                    MClient.HighJitterPath = HighJitterLink;
+                    ApplyJitterMode();
                     MClient.HighJitterSuggested += (sender, e) => HighJitterSuggested?.Invoke(this, e);
                     MClient.SetReorderTolerantPath(_roamRelay?.RouteClass == MPRoamRouteClass.Stream);
                     await MClient.Start(udpInfo, stunResult.NATType);
@@ -577,7 +607,7 @@ namespace MozUtil
                     MClient.LatencyUpdate += (sender, e) => { LatencyUpdated?.Invoke(sender, e); };
                     MClient.StatusUpdate += (sender, e) => { StatusUpdated?.Invoke(sender, e); };
                     MClient.symmetricConnectionClientCount = symmetricConnectionClientCount;
-                    MClient.HighJitterPath = HighJitterLink;
+                    ApplyJitterMode();
                     MClient.HighJitterSuggested += (sender, e) => HighJitterSuggested?.Invoke(this, e);
                     await MClient.Start(udpInfo, stunResult.NATType);
                 }

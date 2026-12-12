@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading;
 using MozUtil.NatUtils;
+using MozUtil.Net;
 
 namespace MozUtil.Clients.MPRoam
 {
@@ -85,12 +86,25 @@ namespace MozUtil.Clients.MPRoam
         public StreamRouteRate DataRate { get; } = new();
         /// <summary>Client pool: index of the route type (endpoint) this connection was dialled with; -1 = unknown.</summary>
         public int RouteIndex { get; set; } = -1;
+        /// <summary>Client pool: the interface it was dialled through; null = wherever the system routed it. Set before Start.</summary>
+        public NetworkPath? Path { get; init; }
+        /// <summary>The socket is bound to <see cref="Path"/> (labels name the interface then).</summary>
+        public bool ShowPath { get; init; }
+        public string PathKey => Path?.Key ?? string.Empty;
+        /// <summary>Client pool: since when the interface is no longer one this connection should use (0 = it is fine).</summary>
+        public long MisplacedSinceTimestamp { get; set; }
+        private NetworkPathTraffic.Counter? _traffic;
         /// <summary>Client pool: why it was taken out of service (closed with this reason once drained); null = rotation.</summary>
         public string? RetireReason { get; set; }
         public string CloseReason { get; private set; } = string.Empty;
 
         public void Start()
         {
+            if (Path != null)
+            {
+                _traffic = NetworkPathTraffic.For(Path.Name);
+                _traffic.SocketOpened();
+            }
             StartThread($"MPRoam conn {Id} writer", WriteLoop);
             StartThread($"MPRoam conn {Id} reader", () =>
             {
@@ -196,6 +210,7 @@ namespace MozUtil.Clients.MPRoam
                 {
                     _channel.WriteBatch(batch, reserve, used);
                     Interlocked.Add(ref BytesSent, used);
+                    _traffic?.AddTx(used);
                 }
                 catch (Exception ex)
                 {
@@ -231,6 +246,7 @@ namespace MozUtil.Clients.MPRoam
 
                 Volatile.Write(ref LastReceiveTimestamp, Stopwatch.GetTimestamp());
                 Interlocked.Add(ref BytesReceived, length);
+                _traffic?.AddRx(length);
                 ReadOnlySpan<byte> span = frame.AsSpan(0, length);
 
                 if (MPRoamProtocol.IsData(span, _typeMask))
@@ -268,6 +284,7 @@ namespace MozUtil.Clients.MPRoam
             if (Interlocked.Exchange(ref _closed, 1) != 0)
                 return;
             CloseReason = reason;
+            _traffic?.SocketClosed();
             try { _channel.Dispose(); } catch { }
             try { _signal.Release(); } catch { }
             _onClosed(this, reason);

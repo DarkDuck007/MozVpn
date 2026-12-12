@@ -172,6 +172,9 @@ public partial class SplitTunnelViewModel : ViewModelBase
     [ObservableProperty] private bool highJitterLink;
     private readonly ConnectionTuningSettings _tuning;
 
+    /// <summary>Network interfaces section: which ones connections use, with live state.</summary>
+    public NetworkInterfacesViewModel Interfaces { get; }
+
     [ObservableProperty] private string appSearchQuery = string.Empty;
     [ObservableProperty] private bool showRunningOnly;
     [ObservableProperty] private bool showSystemApps;
@@ -190,6 +193,7 @@ public partial class SplitTunnelViewModel : ViewModelBase
         _working = current.Clone();
         _tuning = tuning?.Clone() ?? new ConnectionTuningSettings();
         highJitterLink = _tuning.HighJitterLink;
+        Interfaces = new NetworkInterfacesViewModel(_tuning);
         _working.EnsureDefaultDictionaries();
         Dictionaries.CollectionChanged += (_, e) =>
         {
@@ -236,9 +240,15 @@ public partial class SplitTunnelViewModel : ViewModelBase
     }
 
     /// <summary>Returns true when any persisted setting differs from the initial snapshot.</summary>
-    public bool HasUnsavedChanges => HasSplitTunnelChanges || HighJitterLink != _tuning.HighJitterLink;
+    public bool HasUnsavedChanges => HasSplitTunnelChanges || HighJitterLink != _tuning.HighJitterLink || Interfaces.HasChanges;
 
-    public ConnectionTuningSettings BuildTuning() => new() { HighJitterLink = HighJitterLink };
+    public ConnectionTuningSettings BuildTuning()
+    {
+        var tuning = _tuning.Clone();
+        tuning.HighJitterLink = HighJitterLink;
+        Interfaces.ApplyTo(tuning);
+        return tuning;
+    }
 
     /// <summary>True when a TUN / split-tunnel setting changed (those need the tunnel restarted).</summary>
     public bool HasSplitTunnelChanges

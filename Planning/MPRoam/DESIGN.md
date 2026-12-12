@@ -219,3 +219,8 @@ Server environment (in `moz.env`, only used when `MOZ_ROAM_ENABLED=true`):
 `MozVPN_CLI` runs non-interactively when `MOZ_CLI_SERVER` is set (server line); also `MOZ_CLI_TRANSPORT`
 (`MZRoam`, `LiteNet`, ...), `MOZ_CLI_SOCKS`, `MOZ_CLI_HTTP`, `MOZ_CLI_STUN`, `MOZ_CLI_CHANNELS`. It runs until
 killed.
+
+## Several network interfaces (2026-12-12)
+
+Stream connections are spread over the usable network interfaces, and large transfers use streams on all of them even
+while UDP works. See [MultiInterface](../MultiInterface/2026-12-12/01-results.md).

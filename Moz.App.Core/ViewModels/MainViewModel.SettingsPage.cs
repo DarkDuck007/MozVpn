@@ -63,11 +63,11 @@ public partial class MainViewModel
 
     private void OpenSettingsPage()
     {
-        if (SettingsViewModel is not null)
-            SettingsViewModel.CloseRequested -= OnSettingsCloseRequested;
+        CloseSettingsPage();
 
         var vm = new SplitTunnelViewModel(_settings.SplitTunnel, _settings.ConnectionTuning);
         vm.CloseRequested += OnSettingsCloseRequested;
+        vm.Interfaces.Start();
         SettingsViewModel = vm;
         IsSettingsOpen = true;
     }
@@ -77,6 +77,7 @@ public partial class MainViewModel
         if (SettingsViewModel is not null)
         {
             SettingsViewModel.CloseRequested -= OnSettingsCloseRequested;
+            SettingsViewModel.Interfaces.Stop();
             SettingsViewModel = null;
         }
         IsSettingsOpen = false;
@@ -103,10 +104,12 @@ public partial class MainViewModel
         OnPropertyChanged(nameof(SplitTunnelSummary));
         await SaveAsync();
         // Connection tuning applies to live connections at once; it never needs the tunnel restarted.
+        bool jitterChanged = ConnectionTuning.HighJitterLink != _settings.ConnectionTuning.HighJitterLink;
         ConnectionTuning.SetHighJitterLink(_settings.ConnectionTuning.HighJitterLink);
+        ConnectionTuning.SetPathPolicy(_settings.ConnectionTuning.BuildPathPolicy());
         if (onlyTuningChanged)
         {
-            StatusMessage = ConnectionTuning.HighJitterLink
+            StatusMessage = jitterChanged && ConnectionTuning.HighJitterLink
                 ? "Settings saved. High-jitter link mode is on for all connections."
                 : "Settings saved.";
             return;

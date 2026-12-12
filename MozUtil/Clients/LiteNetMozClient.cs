@@ -107,6 +107,18 @@ namespace MozUtil.Clients
             }
         }
 
+        /// <summary>Application bytes moved over all channels in both directions, without resends.</summary>
+        public long DeliveredBytes
+        {
+            get
+            {
+                long total = 0;
+                for (int ch = 0; ch < _channelRx.Length; ch++)
+                    total += Interlocked.Read(ref _channelRx[ch]) + Interlocked.Read(ref _channelTx[ch]);
+                return total;
+            }
+        }
+
         /// <summary>MPRoam: the server peer is reached over striped stream routes (see NetPeer.ReorderTolerantPath).</summary>
         public void SetReorderTolerantPath(bool tolerant)
         {

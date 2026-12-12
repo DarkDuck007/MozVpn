@@ -1,0 +1,56 @@
+--- a/MozUtil/Clients/MPRoam/StreamRouteProbe.cs
++++ b/MozUtil/Clients/MPRoam/StreamRouteProbe.cs
+@@ -92,11 +92,21 @@
+         /// <summary>Packets sent elsewhere because a route was stalled (process-wide; shown on the server's /Status).</summary>
+         public static long StalledSkips;
+ 
++        /// <summary>A route with more than this queued is not keeping up; new packets go to the others (about 10 packets).</summary>
++        public const int ReadyQueueBytes = 16 * 1024;
++
++        /// <summary>Routes within this factor (plus slack) of the best probe RTT are "near" and share the data evenly.</summary>
++        public const double NearRttFactor = 2.0;
++        public const double NearRttSlackMs = 15.0;
++
+         /// <summary>
+         /// Round-robin in short bursts over the routes that are open, not draining, not stalled (see
+-        /// <see cref="StreamRouteProbe.IsStalled"/>) and have queue room. If none qualifies, stalled routes are used too;
+-        /// if every queue is past the normal limit, the least loaded route takes the packet up to the hard cap (cold
+-        /// connections after idle or a rotation drain slowly, and a drop costs LiteNet a backed-off timeout).
++        /// <see cref="StreamRouteProbe.IsStalled"/>) and keep up, i.e. have at most <see cref="ReadyQueueBytes"/> waiting. If
++        /// none does, the least loaded route takes the packet, stalled ones last, up to the hard cap (cold connections
++        /// after idle or a rotation drain slowly, and a drop costs LiteNet a backed-off timeout).
++        /// The small limit is what lets routes of different speed add up: with round-robin up to the full queue limit
++        /// every route got the same share, the congestion control never saw more than routes x slowest, and 50 + 20 Mbit/s
++        /// gave 32 (less than the 50 alone).
+         /// </summary>
+         public static bool TrySend<T>(T[] routes, ReadOnlySpan<byte> packet, ref int index, ref int burstLeft, int burst)
+             where T : class, IStreamRoute
+@@ -113,22 +123,24 @@
+                 burstLeft = burst;
+             }
+             bool skipped = false;
++            // Near routes first; far ones (another interface with a longer path) only when the near ones are full.
++            double nearLimit = best <= 0 ? double.MaxValue : best * NearRttFactor + NearRttSlackMs;
+             for (int pass = 0; pass < 2; pass++)
+             {
+                 for (int i = 0; i < count; i++)
+                 {
+                     int candidate = (start + i) % count;
+                     T route = routes[candidate];
+-                    if (route.IsClosed || route.IsDraining)
++                    if (route.IsClosed || route.IsDraining || route.Probe.RttMs > nearLimit != (pass == 1))
+                         continue;
+-                    if (pass == 0 && route.Probe.IsStalled(now, best))
++                    if (route.Probe.IsStalled(now, best))
+                     {
+                         skipped = true;
+                         continue;
+                     }
+-                    if (!route.TrySendData(packet))
++                    if (route.QueuedBytes > ReadyQueueBytes || !route.TrySendData(packet))
+                         continue;
+-                    if (skipped && pass == 0)
++                    if (skipped)
+                         Interlocked.Increment(ref StalledSkips);
+                     if (candidate != index % count)
+                         burstLeft = burst; // the burst continues on the connection that took the packet

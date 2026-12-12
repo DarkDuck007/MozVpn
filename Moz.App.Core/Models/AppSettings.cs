@@ -72,7 +72,24 @@ public sealed class ConnectionTuningSettings
     /// <summary>High-jitter link mode for all connections (a profile can also turn it on just for itself).</summary>
     public bool HighJitterLink { get; set; }
 
-    public ConnectionTuningSettings Clone() => new() { HighJitterLink = HighJitterLink };
+    /// <summary>"All" (use every network interface, also ones that appear later) or "Single" (stay on the first one).</summary>
+    public string InterfaceMode { get; set; } = AllInterfaces;
+    /// <summary>Names of network interfaces that are never used.</summary>
+    public List<string> ExcludedInterfaces { get; set; } = [];
+
+    public const string AllInterfaces = "All";
+    public const string SingleInterface = "Single";
+
+    public MozUtil.Net.NetworkPathPolicy BuildPathPolicy() => new(
+        InterfaceMode == SingleInterface ? MozUtil.Net.NetworkPathMode.Single : MozUtil.Net.NetworkPathMode.All,
+        ExcludedInterfaces ?? []);
+
+    public ConnectionTuningSettings Clone() => new()
+    {
+        HighJitterLink = HighJitterLink,
+        InterfaceMode = InterfaceMode,
+        ExcludedInterfaces = [.. ExcludedInterfaces ?? []]
+    };
 }
 
 public sealed class ConnectionProfile

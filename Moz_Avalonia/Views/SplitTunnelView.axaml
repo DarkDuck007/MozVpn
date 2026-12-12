@@ -310,6 +310,49 @@
         </Panel>
         </StackPanel>
 
+        <!-- Network interfaces: which ones connections use, with live state and traffic. -->
+        <controls:GridBorder Classes="section" IsVisible="{Binding Interfaces.IsSupported}">
+          <StackPanel Spacing="10">
+            <TextBlock Text="Network interfaces" Classes="section" />
+
+            <StackPanel Spacing="4">
+              <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                <RadioButton Classes="segment" GroupName="InterfaceMode" Content="Use all" IsChecked="{Binding Interfaces.UseAll}" />
+                <RadioButton Grid.Column="1" Classes="segment" GroupName="InterfaceMode" Content="Stay on one" IsChecked="{Binding Interfaces.UseOne}" />
+              </Grid>
+              <TextBlock Classes="hint" IsVisible="{Binding Interfaces.UseAll}"
+                         Text="Connections use every interface turned on below, including ones that appear later. MPRoam adds their speeds together in large transfers; MZRoam moves to another one when the current one fails." />
+              <TextBlock Classes="hint" IsVisible="{Binding Interfaces.UseOne}"
+                         Text="A connection stays on the interface it started with, and moves only if that interface disappears." />
+            </StackPanel>
+
+            <ItemsControl ItemsSource="{Binding Interfaces.Rows}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:NetworkInterfaceRowViewModel">
+                  <Border BorderBrush="{DynamicResource MozDividerBrush}" BorderThickness="0,1,0,0" Padding="0,6">
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                      <StackPanel Spacing="1" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Name}" Classes="switchLabel" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Details}" Classes="hint" />
+                      </StackPanel>
+                      <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding State}" Classes="switchLabel" HorizontalAlignment="Right" />
+                        <TextBlock Text="{Binding Rates}" Classes="hint" HorizontalAlignment="Right"
+                                   IsVisible="{Binding Rates, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                      </StackPanel>
+                      <ToggleSwitch Grid.Column="2" Classes="rowSwitch" IsChecked="{Binding IsUsed}"
+                                    AutomationProperties.Name="{Binding Name, StringFormat='Use {0}'}" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <TextBlock Classes="hint" Text="{Binding Interfaces.Notice}"
+                       IsVisible="{Binding Interfaces.Notice, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+            <TextBlock Classes="hint" Text="Applies to MZRoam and MPRoam, also under VoM. Reliable and plain VoM use the system's default interface." />
+          </StackPanel>
+        </controls:GridBorder>
+
         <!-- Connection: client-side tuning for every connection. -->
         <controls:GridBorder Classes="section">
           <StackPanel Spacing="10">

@@ -125,8 +125,9 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     private void OnConnectionTuningChanged()
     {
         var manager = _manager;
-        if (manager is not null)
-            manager.HighJitterLink = Profile.HighJitterLink || ConnectionTuning.HighJitterLink;
+        if (manager is null) return;
+        manager.HighJitterLink = Profile.HighJitterLink || ConnectionTuning.HighJitterLink;
+        manager.PathPolicy = ConnectionTuning.PathPolicy;
     }
 
     private void OnHighJitterSuggested(object? sender, MozUtil.Clients.JitterReport report)
@@ -310,6 +311,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
                 Profile.StreamRotateMinSeconds, Profile.StreamRotateMaxSeconds);
             _manager.symmetricConnectionClientCount = Profile.AggressivePortScan ? 3000 : 100;
             _manager.HighJitterLink = Profile.HighJitterLink || ConnectionTuning.HighJitterLink;
+            _manager.PathPolicy = ConnectionTuning.PathPolicy;
             _manager.HighJitterSuggested += OnHighJitterSuggested;
             _manager.NewLogArrived += OnLog;
             _manager.LatencyUpdated += OnLatency;

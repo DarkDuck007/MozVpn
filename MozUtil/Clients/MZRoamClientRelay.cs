@@ -8,11 +8,12 @@ using System.Threading;
 using System.Threading.Tasks;
 using MozUtil.Clients.MPRoam;
 using MozUtil.NatUtils;
+using MozUtil.Net;
 using MozUtil.Types;
 
 namespace MozUtil.Clients
 {
-    public sealed class MZRoamClientRelay : IDisposable
+    public sealed partial class MZRoamClientRelay : IDisposable
     {
         private readonly string _serverHost;
         private readonly string _seed;
@@ -26,7 +27,6 @@ namespace MozUtil.Clients
 
         private IPAddress? _serverIp;
         private Socket? _localSocket;
-        private Socket? _remoteSocket;
 #if NET8_0_OR_GREATER
         private volatile SocketAddress? _liteNetClientAddress;
         private SocketAddress? _currentTargetAddress;
@@ -84,7 +84,8 @@ namespace MozUtil.Clients
             int minPort = MZRoamProtocol.DefaultMinPort,
             int maxPort = MZRoamProtocol.DefaultMaxPort,
             IReadOnlyList<MPRoamEndpoint>? streamEndpoints = null,
-            StreamRoutePoolOptions? streamOptions = null)
+            StreamRoutePoolOptions? streamOptions = null,
+            NetworkPathSet? paths = null)
         {
             if (string.IsNullOrWhiteSpace(serverHost))
                 throw new ArgumentException("Server host is required for MZRoam.", nameof(serverHost));
@@ -104,6 +105,7 @@ namespace MozUtil.Clients
             RandomNumberGenerator.Fill(nonceBytes);
             _clientNonce = BitConverter.ToUInt64(nonceBytes, 0);
 
+            _paths = paths ?? new NetworkPathSet(NetworkPathPolicy.FromEnvironment());
             _helloCapabilities = MZRoamProtocol.ClientHelloCapabilities;
             _udpBlackhole = UdpBlackhole.FromEnvironment();
             string? forced = Environment.GetEnvironmentVariable("MOZ_MPROAM_FORCE");
@@ -125,6 +127,22 @@ namespace MozUtil.Clients
         public MPRoamRouteClass RouteClass => (MPRoamRouteClass)Volatile.Read(ref _routeClass);
         /// <summary>Raised on the relay's control thread when upstream moves to another route class.</summary>
         public event Action<MPRoamRouteClass>? RouteClassChanged;
+
+        private volatile bool _combinesInterfaces;
+
+        /// <summary>
+        /// Data is striped over stream routes on two or more interfaces. LiteNet's congestion control then has to size its
+        /// window by the typical RTT: the minimum is the fastest interface's, and the slower ones starve (50 Mbit/s at
+        /// 10 ms plus 20 Mbit/s at 60 ms gave 32 Mbit/s, less than the first alone).
+        /// </summary>
+        public bool CombinesInterfaces => _combinesInterfaces;
+        public event Action? CombinesInterfacesChanged;
+
+        /// <summary>
+        /// Running total of application bytes, without LiteNet's resends: what combining interfaces is judged by. (Packets
+        /// seen here will not do: up to 20% of a combined download were duplicates.) Null = never combine.
+        /// </summary>
+        public Func<long>? DeliveredBytes { get; set; }
 
         private bool VerifyStreamHelloAck(ReadOnlySpan<byte> frame, out uint sessionId, out string connectionKey) =>
             MZRoamProtocol.TryParseAndVerifyHelloAck(frame, _seed, _clientNonce, out sessionId, out connectionKey);
@@ -148,15 +166,22 @@ namespace MozUtil.Clients
             CancellationToken ct = linkedCts.Token;
             IPAddress serverIp = _serverIp!;
             AddressFamily remoteFamily = serverIp.AddressFamily;
+            _paths.Server = serverIp;
 
             _localSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             MZRoamProtocol.ConfigureRelaySocket(_localSocket, internetFacing: false);
             _localSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             LocalRelayEndPoint = (IPEndPoint)_localSocket.LocalEndPoint!;
 
-            _remoteSocket = new Socket(remoteFamily, SocketType.Dgram, ProtocolType.Udp);
-            MZRoamProtocol.ConfigureRelaySocket(_remoteSocket, internetFacing: true);
-            _remoteSocket.Bind(new IPEndPoint(remoteFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+            UdpLink? link = OpenFirstLink(after: null);
+            if (link == null)
+            {
+                Logger.Log(_paths.Current.IsBlocked
+                    ? "[MZRoam] Every network interface is turned off in Settings; not connecting."
+                    : "[MZRoam] No network interface could be opened.");
+                return false;
+            }
+            _link = link;
 
             ulong clientNonce = _clientNonce;
 
@@ -168,6 +193,7 @@ namespace MozUtil.Clients
             var sw = Stopwatch.StartNew();
             byte[] receiveBuffer = new byte[2048];
             int probeCursor = 0;
+            long linkOpenedMs = 0;
 
             while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
             {
@@ -178,6 +204,15 @@ namespace MozUtil.Clients
                 if (_pool is { IsSessionReady: true })
                     return CompleteStreamFirstHandshake(bucketIndex, ports);
 
+                // Nothing through this interface: give the next one a turn before the timeout is used up.
+                if (sw.ElapsedMilliseconds - linkOpenedMs > HandshakeLinkTurnMs && UdpPaths().Count > 1 &&
+                    OpenFirstLink(after: link) is { } nextLink)
+                {
+                    link.Close();
+                    _link = link = nextLink;
+                    linkOpenedMs = sw.ElapsedMilliseconds;
+                }
+
                 byte[] helloPacket = MZRoamProtocol.BuildHelloPacket(_seed, clientNonce, bucketIndex, capabilities: _helloCapabilities);
 
                 // Probe up to 4 ports per tick (or all if fewer) so we quickly cover the bucket without flooding
@@ -187,7 +222,7 @@ namespace MozUtil.Clients
                     int port = ports[(probeCursor + i) % ports.Length];
                     try
                     {
-                        _remoteSocket.SendTo(helloPacket, SocketFlags.None, new IPEndPoint(serverIp, port));
+                        link.Socket.SendTo(helloPacket, SocketFlags.None, new IPEndPoint(serverIp, port));
                     }
                     catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                     {
@@ -207,8 +242,8 @@ namespace MozUtil.Clients
                     EndPoint from = new IPEndPoint(remoteFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
                     try
                     {
-                        _remoteSocket.ReceiveTimeout = remaining;
-                        received = _remoteSocket.ReceiveFrom(receiveBuffer, 0, receiveBuffer.Length, SocketFlags.None, ref from);
+                        link.Socket.ReceiveTimeout = remaining;
+                        received = link.Socket.ReceiveFrom(receiveBuffer, 0, receiveBuffer.Length, SocketFlags.None, ref from);
                     }
                     catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
                     {
@@ -238,7 +273,7 @@ namespace MozUtil.Clients
                         if (idx >= 0) _portIndex = idx;
                         _currentBucket = bucketIndex;
                         UsePort(ackPort);
-                        Logger.Log($"[MZRoam] Handshake succeeded via port {ackPort} (SessionId=0x{sessionId:X8}).");
+                        Logger.Log($"[MZRoam] Handshake succeeded via {link.Label}port {ackPort} (SessionId=0x{sessionId:X8}).");
                         // Ask for a probe on the proven port right away: an answer tells us this server confirms routes.
                         SendRouteOpen(ackPort, DateTime.UtcNow.Ticks);
 
@@ -278,18 +313,18 @@ namespace MozUtil.Clients
 
         private void StartRelayThreads()
         {
-            _remoteSocket!.ReceiveTimeout = RelayReceiveTimeoutMs;
             _localSocket!.ReceiveTimeout = RelayReceiveTimeoutMs;
             StartRelayThread("MZRoam client upstream", LoopLocalToRemote);
-            StartRelayThread("MZRoam client downstream", LoopRemoteToLocal);
-            if (_pool != null)
-                StartRelayThread("MPRoam route control", RouteControlLoop);
+            StartLink(_link!);
+            StartRelayThread("MZRoam route control", RouteControlLoop);
         }
 
         /// <summary>
         /// Chooses the route class (failover, milestone 1): UDP until a send to its port stays unanswered for
         /// <see cref="FailoverTicks"/>, then the stream routes. While on streams, route Opens keep testing UDP, and data
         /// returns once UDP has answered for the hold time (3 s, doubled on each flap within 30 s, at most 60 s).
+        /// During bulk transfers streams on two or more interfaces carry the data even though UDP works (only streams can use
+        /// several interfaces at once; see <see cref="InterfaceCombiner"/>). Also runs <see cref="ManageLinks"/> for the UDP side.
         /// </summary>
         private void RouteControlLoop()
         {
@@ -297,6 +332,27 @@ namespace MozUtil.Clients
             {
                 Thread.Sleep(50);
                 long now = DateTime.UtcNow.Ticks;
+                try { ManageLinks(now); }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { Logger.Log($"[MZRoam] Switching interfaces failed: {ex.Message}"); }
+                if (_pool == null)
+                    continue;
+
+                bool severalInterfaces = _pool.ReadyPathCount > 1;
+                if (severalInterfaces)
+                    _lastSeveralInterfacesTicks = now;
+                bool wasCombining = _combiner.IsCombining;
+                bool combine = _combiner.Update(now / TimeSpan.TicksPerMillisecond,
+                    DeliveredBytes?.Invoke() ?? 0,
+                    _pool.ReadyPathCount, wasCombining ? 0 : _pool.PathRttSpreadMs);
+                if (wasCombining && !combine)
+                    Logger.Log($"[MPRoam] Stopped combining interfaces: {_combiner.Reason}.");
+                bool combines = RouteClass == MPRoamRouteClass.Stream &&
+                                (severalInterfaces || (_combinesInterfaces && now - _lastSeveralInterfacesTicks < CombineLingerTicks));
+                if (combines != _combinesInterfaces)
+                {
+                    _combinesInterfaces = combines;
+                    CombinesInterfacesChanged?.Invoke();
+                }
                 long firstUnanswered = Volatile.Read(ref _firstUnansweredSendTicks);
                 bool udpFailing = firstUnanswered != 0 && now - firstUnanswered > FailoverTicks;
                 if (udpFailing)
@@ -310,14 +366,16 @@ namespace MozUtil.Clients
                 }
                 else if (current == MPRoamRouteClass.Udp)
                 {
-                    if (udpFailing && _pool!.HasReadyConnection)
+                    if (combine)
+                        SwitchRouteClass(MPRoamRouteClass.Stream, _combiner.Reason);
+                    else if (udpFailing && _pool.HasReadyConnection)
                         SwitchRouteClass(MPRoamRouteClass.Stream, $"UDP port {Volatile.Read(ref _currentPort)} unanswered for {(now - firstUnanswered) / TimeSpan.TicksPerMillisecond} ms");
                 }
-                else if (!_pool!.HasReadyConnection)
+                else if (!_pool.HasReadyConnection)
                 {
                     SwitchRouteClass(MPRoamRouteClass.Udp, "no stream route left");
                 }
-                else
+                else if (!combine)
                 {
                     long answeredSince = Volatile.Read(ref _udpAnsweredSinceTicks);
                     if (answeredSince != 0 && now - answeredSince >= _returnHoldTicks)
@@ -340,7 +398,7 @@ namespace MozUtil.Clients
                 if (DebugLog && now - _lastStatsLogTicks >= TimeSpan.TicksPerSecond * 10)
                 {
                     _lastStatsLogTicks = now;
-                    Logger.Log($"[MPRoam] class={RouteClass} udpPort={Volatile.Read(ref _currentPort)} {_pool!.DescribeState()}");
+                    Logger.Log($"[MPRoam] class={RouteClass} udpPort={Volatile.Read(ref _currentPort)} {_pool.DescribeState()}");
                 }
             }
         }
@@ -473,14 +531,20 @@ namespace MozUtil.Clients
         private void SendRouteOpen(int port, long nowTicks)
         {
             _lastOpenSentTicks = nowTicks;
-            if (_udpBlackhole.IsActive)
+            if (_link is { } link)
+                SendRouteOpen(link, port, nowTicks);
+        }
+
+        private void SendRouteOpen(UdpLink link, int port, long nowTicks)
+        {
+            if (_udpBlackhole.IsActive || link.Muted)
                 return;
             Span<byte> open = stackalloc byte[MZRoamProtocol.RouteControlLength];
             MZRoamProtocol.WriteRouteControl(open, RouteControlKind.Open, _typeMask, _sessionMask, SessionId, 0);
             try
             {
-                _remoteSocket?.SendTo(open.ToArray(), SocketFlags.None, new IPEndPoint(_serverIp!, port));
-                CountControlTx(port, open.Length, nowTicks);
+                link.Socket.SendTo(open.ToArray(), SocketFlags.None, new IPEndPoint(_serverIp!, port));
+                CountControlTx(link, port, open.Length, nowTicks);
             }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
             {
@@ -556,13 +620,13 @@ namespace MozUtil.Clients
                 if (DebugLog)
                     Logger.Log($"[MZRoam] No answer from port {_currentPort} for {(nowTicks - firstUnanswered) / TimeSpan.TicksPerMillisecond} ms; moving to {next}.");
                 UsePort(next);
+                Interlocked.Increment(ref _unansweredRotations);
             }
         }
 
         private void LoopLocalToRemote()
         {
             Socket local = _localSocket!;
-            Socket remote = _remoteSocket!;
             // Receive each LiteNet packet right after the constant data header, then send header + packet in one go.
             byte[] buffer = new byte[RelayBufferSize];
             MZRoamProtocol.WriteDataHeader(buffer, _typeMask, _sessionMask, SessionId);
@@ -622,26 +686,28 @@ namespace MozUtil.Clients
 
                 if (ExpectsAnswer(buffer[headerLength]) && Volatile.Read(ref _firstUnansweredSendTicks) == 0)
                     Volatile.Write(ref _firstUnansweredSendTicks, now);
-                if (_udpBlackhole.IsActive)
+                UdpLink link = _link!;
+                if (_udpBlackhole.IsActive || link.Muted)
                     continue;
 
                 try
                 {
 #if NET8_0_OR_GREATER
-                    remote.SendTo(buffer.AsSpan(0, headerLength + received), SocketFlags.None, _currentTargetAddress!);
+                    link.Socket.SendTo(buffer.AsSpan(0, headerLength + received), SocketFlags.None, _currentTargetAddress!);
 #else
-                    remote.SendTo(buffer, 0, headerLength + received, SocketFlags.None, _currentTarget!);
+                    link.Socket.SendTo(buffer, 0, headerLength + received, SocketFlags.None, _currentTarget!);
 #endif
                     int sentPort = Volatile.Read(ref _currentPort);
-                    PortCounter? tx = _txCounter;
+                    PortCounter? tx = link.TxCounter;
                     if (tx == null || tx.Port != sentPort)
-                        _txCounter = tx = GetPortCounter(sentPort);
+                        link.TxCounter = tx = GetPortCounter(link, sentPort);
                     Interlocked.Add(ref tx.Tx, headerLength + received);
                     Volatile.Write(ref tx.LastTxTicks, now);
+                    link.Traffic?.AddTx(headerLength + received);
                 }
                 catch (ObjectDisposedException)
                 {
-                    break;
+                    // The link was replaced between reading it and sending; the packet is lost like any other.
                 }
                 catch (SocketException)
                 {
@@ -650,10 +716,10 @@ namespace MozUtil.Clients
             }
         }
 
-        private void LoopRemoteToLocal()
+        private void LoopRemoteToLocal(UdpLink link)
         {
             Socket local = _localSocket!;
-            Socket remote = _remoteSocket!;
+            Socket remote = link.Socket;
             byte[] buffer = new byte[RelayBufferSize];
             byte[] confirm = new byte[MZRoamProtocol.RouteControlLength];
             const int headerLength = MZRoamProtocol.DataHeaderLength;
@@ -661,7 +727,7 @@ namespace MozUtil.Clients
 #if NET8_0_OR_GREATER
             var from = new SocketAddress(v6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork);
 #endif
-            while (Volatile.Read(ref _disposed) == 0)
+            while (Volatile.Read(ref _disposed) == 0 && !link.IsClosed)
             {
                 int received;
                 int sourcePort;
@@ -690,10 +756,11 @@ namespace MozUtil.Clients
                 if (_udpBlackhole.IsActive)
                     continue;
 
-                PortCounter? rx = _rxCounter;
+                PortCounter? rx = link.RxCounter;
                 if (rx == null || rx.Port != sourcePort)
-                    _rxCounter = rx = GetPortCounter(sourcePort);
+                    link.RxCounter = rx = GetPortCounter(link, sourcePort);
                 Interlocked.Add(ref rx.Rx, received);
+                link.Traffic?.AddRx(received);
                 Volatile.Write(ref rx.LastRxTicks, DateTime.UtcNow.Ticks);
 
                 ReadOnlySpan<byte> packet = buffer.AsSpan(0, received);
@@ -702,7 +769,7 @@ namespace MozUtil.Clients
                     if (sessionId != SessionId)
                         continue;
 
-                    if (sourcePort == Volatile.Read(ref _currentPort))
+                    if (ReferenceEquals(link, _link) && sourcePort == Volatile.Read(ref _currentPort))
                         MarkUdpAnswered();
 
                     try
@@ -733,7 +800,14 @@ namespace MozUtil.Clients
                     kind == RouteControlKind.Probe && probeSessionId == SessionId)
                 {
                     Volatile.Write(ref _serverConfirmsRoutes, 1);
-                    if (sourcePort == Volatile.Read(ref _pendingPort))
+                    if (!ReferenceEquals(link, _link))
+                    {
+                        // Only the interface being tried for a return may answer; a retired one must not win the route back.
+                        if (!ReferenceEquals(link, _trialLink) || sourcePort != Volatile.Read(ref _currentPort))
+                            continue;
+                        link.Proven = true;
+                    }
+                    else if (sourcePort == Volatile.Read(ref _pendingPort))
                         Volatile.Write(ref _probedPort, sourcePort);
                     else if (sourcePort == Volatile.Read(ref _currentPort))
                         MarkUdpAnswered();
@@ -746,7 +820,7 @@ namespace MozUtil.Clients
                     try
                     {
                         remote.SendTo(confirm, SocketFlags.None, new IPEndPoint(_serverIp!, sourcePort));
-                        CountControlTx(sourcePort, confirm.Length, DateTime.UtcNow.Ticks);
+                        CountControlTx(link, sourcePort, confirm.Length, DateTime.UtcNow.Ticks);
                     }
                     catch (ObjectDisposedException)
                     {
@@ -762,21 +836,28 @@ namespace MozUtil.Clients
         private void MarkUdpAnswered()
         {
             Volatile.Write(ref _firstUnansweredSendTicks, 0);
+            if (Volatile.Read(ref _unansweredRotations) != 0)
+                Volatile.Write(ref _unansweredRotations, 0);
+            if (_deadLinkSwitches != 0)
+                _deadLinkSwitches = 0;
             if (Volatile.Read(ref _udpAnsweredSinceTicks) == 0)
                 Volatile.Write(ref _udpAnsweredSinceTicks, DateTime.UtcNow.Ticks);
         }
 
-        // Per-server-port traffic for the live link table. The upstream and downstream threads each cache the counter of
-        // the port they last used, so the data path pays one compare + Interlocked.Add per packet; lookups (and the lock)
+        // Traffic per interface and server port for the live link table. Each link caches the counters of the port it last
+        // sent to and received from, so the data path pays one compare + Interlocked.Add per packet; lookups (and the lock)
         // happen only when the port changes, or for control packets.
         private sealed class PortCounter
         {
-            public PortCounter(int port, long nowTicks)
+            public PortCounter(string label, int port, long nowTicks)
             {
+                Label = label;
                 Port = port;
                 FirstTicks = nowTicks;
             }
 
+            /// <summary>The link's <see cref="UdpLink.Label"/>.</summary>
+            public readonly string Label;
             public readonly int Port;
             public readonly long FirstTicks;
             public long Tx;
@@ -785,31 +866,30 @@ namespace MozUtil.Clients
             public long LastRxTicks;
         }
 
-        private readonly Dictionary<int, PortCounter> _portCounters = new();
-        private PortCounter? _txCounter; // upstream thread only
-        private PortCounter? _rxCounter; // downstream thread only
+        private readonly Dictionary<(string Label, int Port), PortCounter> _portCounters = new();
         private static readonly long PortStatRetainTicks = TimeSpan.FromSeconds(90).Ticks;
         private static readonly long PortStatActiveTicks = TimeSpan.FromSeconds(3).Ticks;
 
-        private PortCounter GetPortCounter(int port)
+        private PortCounter GetPortCounter(UdpLink link, int port)
         {
             lock (_portCounters)
             {
-                if (!_portCounters.TryGetValue(port, out PortCounter? counter))
+                if (!_portCounters.TryGetValue((link.Label, port), out PortCounter? counter))
                 {
-                    counter = new PortCounter(port, DateTime.UtcNow.Ticks);
-                    _portCounters[port] = counter;
+                    counter = new PortCounter(link.Label, port, DateTime.UtcNow.Ticks);
+                    _portCounters[(link.Label, port)] = counter;
                 }
                 return counter;
             }
         }
 
-        private void CountControlTx(int port, int bytes, long nowTicks)
+        private void CountControlTx(UdpLink link, int port, int bytes, long nowTicks)
         {
             if (port == 0)
                 return;
-            PortCounter counter = GetPortCounter(port);
+            PortCounter counter = GetPortCounter(link, port);
             Interlocked.Add(ref counter.Tx, bytes);
+            link.Traffic?.AddTx(bytes);
             Volatile.Write(ref counter.LastTxTicks, nowTicks);
         }
 
@@ -819,6 +899,9 @@ namespace MozUtil.Clients
         /// </summary>
         public void CollectPortStats(List<LinkStat> into)
         {
+            UdpLink? link = _link;
+            if (link == null)
+                return;
             long now = DateTime.UtcNow.Ticks;
             int current = Volatile.Read(ref _currentPort);
             int pending = Volatile.Read(ref _pendingPort);
@@ -829,18 +912,20 @@ namespace MozUtil.Clients
             var rows = new List<(int Order, long Recent, LinkStat Stat)>();
             // The data port and the one being opened are always listed, even before their first packet.
             if (current != 0)
-                GetPortCounter(current);
+                GetPortCounter(link, current);
             if (pending != 0)
-                GetPortCounter(pending);
+                GetPortCounter(link, pending);
             lock (_portCounters)
             {
-                List<int>? stale = null;
+                List<(string, int)>? stale = null;
                 foreach (PortCounter c in _portCounters.Values)
                 {
                     long last = Math.Max(Math.Max(Volatile.Read(ref c.LastTxTicks), Volatile.Read(ref c.LastRxTicks)), c.FirstTicks);
-                    if (c.Port != current && c.Port != pending && now - last > PortStatRetainTicks)
+                    bool isCurrent = c.Port == current && c.Label == link.Label;
+                    bool isPending = c.Port == pending && c.Label == link.Label;
+                    if (!isCurrent && !isPending && now - last > PortStatRetainTicks)
                     {
-                        (stale ??= new List<int>()).Add(c.Port);
+                        (stale ??= new List<(string, int)>()).Add((c.Label, c.Port));
                         continue;
                     }
 
@@ -849,16 +934,16 @@ namespace MozUtil.Clients
                     bool active = true;
                     if (_udpBlackhole.IsActive)
                     {
-                        order = c.Port == current ? 0 : 2;
+                        order = isCurrent ? 0 : 2;
                         state = "blocked";
-                        active = c.Port == current;
+                        active = isCurrent;
                     }
-                    else if (c.Port == current)
+                    else if (isCurrent)
                     {
                         order = 0;
                         state = onStreams ? (unanswered ? "dead" : "standby") : unanswered ? "no ans" : "data";
                     }
-                    else if (c.Port == pending)
+                    else if (isPending)
                     {
                         order = 1;
                         state = probed == pending ? "ready" : "opening";
@@ -870,12 +955,12 @@ namespace MozUtil.Clients
                         state = recent ? "drain" : "idle";
                         active = recent;
                     }
-                    rows.Add((order, last, new LinkStat("u" + c.Port, ":" + c.Port, state,
+                    rows.Add((order, last, new LinkStat("u" + c.Label + c.Port, c.Label + ":" + c.Port, state,
                         Interlocked.Read(ref c.Tx), Interlocked.Read(ref c.Rx), active)));
                 }
                 if (stale != null)
-                    foreach (int port in stale)
-                        _portCounters.Remove(port);
+                    foreach (var key in stale)
+                        _portCounters.Remove(key);
             }
             rows.Sort((a, b) => a.Order != b.Order ? a.Order.CompareTo(b.Order) : b.Recent.CompareTo(a.Recent));
             foreach (var row in rows)
@@ -932,7 +1017,7 @@ namespace MozUtil.Clients
             try { _pool?.Dispose(); } catch { }
             try { _cts.Cancel(); } catch { }
             try { _localSocket?.Dispose(); } catch { }
-            try { _remoteSocket?.Dispose(); } catch { }
+            CloseLinks();
             _cts.Dispose();
         }
     }

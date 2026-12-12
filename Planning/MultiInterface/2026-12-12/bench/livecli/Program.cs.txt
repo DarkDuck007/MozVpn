@@ -1,0 +1,8 @@
+using MozUtil.NatUtils;
+using MozUtil.Types; using static MozUtil.MozManager;
+using MozUtil; using MozUtil.Net; using MozUtil.Clients;
+var m = new MozManager(Environment.GetEnvironmentVariable("MOZ_CLI_SERVER")!, 32, "", 26075, 26085, 10000, false, TransportMode.MZRoam, false, null, false, true, null, null, null);
+_ = Task.Run(m.InitiateConnection);
+void Set(NetworkPathMode mode, params string[] off) { Console.WriteLine($"{DateTime.Now:HH:mm:ss} ### policy {mode} off=[{string.Join(",", off)}]"); m.PathPolicy = new NetworkPathPolicy(mode, off); }
+void Links() { var l = new LinkStatsSnapshot(); m.CollectLinkStats(l); Console.WriteLine("### links: " + string.Join(" | ", l.Left.Concat(l.Right.Take(9)).Select(x => x.Label + " " + x.State))); }
+Thread.Sleep(14000); Links(); Set(NetworkPathMode.All, "w0"); Thread.Sleep(7000); Links(); Set(NetworkPathMode.All, "w0", "c0"); Thread.Sleep(3000); Set(NetworkPathMode.All); Thread.Sleep(5000); Set(NetworkPathMode.Single); Thread.Sleep(60000);

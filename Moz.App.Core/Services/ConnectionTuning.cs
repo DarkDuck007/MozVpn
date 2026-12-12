@@ -1,5 +1,6 @@
 using System;
 using MozUtil.Clients;
+using MozUtil.Net;
 
 namespace Moz.App.Core.Services;
 
@@ -14,6 +15,9 @@ public static class ConnectionTuning
     /// <summary>Settings page switch: high-jitter link mode for all connections.</summary>
     public static bool HighJitterLink => _highJitterLink;
 
+    /// <summary>Settings page: which network interfaces connections may use.</summary>
+    public static NetworkPathPolicy PathPolicy { get; private set; } = NetworkPathPolicy.Default;
+
     /// <summary>Raised on the caller's thread when a setting changes; live connections re-apply it.</summary>
     public static event Action? Changed;
 
@@ -24,6 +28,13 @@ public static class ConnectionTuning
     {
         if (_highJitterLink == value) return;
         _highJitterLink = value;
+        Changed?.Invoke();
+    }
+
+    public static void SetPathPolicy(NetworkPathPolicy value)
+    {
+        if (PathPolicy.Mode == value.Mode && PathPolicy.Excluded.SetEquals(value.Excluded)) return;
+        PathPolicy = value;
         Changed?.Invoke();
     }
 

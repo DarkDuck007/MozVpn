@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using MozUtil.NatUtils;
+using MozUtil.Net;
 
 namespace MozUtil.Clients.MPRoam
 {
@@ -106,19 +107,24 @@ namespace MozUtil.Clients.MPRoam
 
         /// <param name="timeoutMs">Read/write timeout for the TLS, WebSocket and Hello handshakes.</param>
         /// <param name="connectTimeoutMs">TCP connect timeout (0 = <paramref name="timeoutMs"/>).</param>
-        public static StreamRouteChannel Open(MPRoamEndpoint endpoint, int timeoutMs, int connectTimeoutMs = 0)
+        /// <param name="bindTo">Interface to dial through; null = the system's routing.</param>
+        public static StreamRouteChannel Open(MPRoamEndpoint endpoint, int timeoutMs, int connectTimeoutMs = 0, NetworkPath? bindTo = null)
         {
             IPAddress[] addresses = IPAddress.TryParse(endpoint.ConnectHost, out IPAddress? literal)
                 ? new[] { literal }
                 : Dns.GetHostAddresses(endpoint.ConnectHost);
+            if (bindTo != null)
+                addresses = addresses.Where(a => IPAddress.IsLoopback(a) || bindTo.CanReach(a.AddressFamily)).ToArray();
             IPAddress? address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses.FirstOrDefault();
             if (address == null)
-                throw new IOException($"Could not resolve {endpoint.ConnectHost}.");
+                throw new IOException(bindTo == null ? $"Could not resolve {endpoint.ConnectHost}." : $"{endpoint.ConnectHost} has no address reachable through {bindTo.Name}.");
 
             var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             try
             {
                 MPRoamProtocol.ConfigureStreamSocket(socket);
+                if (bindTo != null && !IPAddress.IsLoopback(address))
+                    NetworkPathBinder.Bind(socket, bindTo);
                 ConnectWithTimeout(socket, new IPEndPoint(address, endpoint.Port), connectTimeoutMs > 0 ? connectTimeoutMs : timeoutMs);
                 socket.ReceiveTimeout = timeoutMs;
                 socket.SendTimeout = timeoutMs;
