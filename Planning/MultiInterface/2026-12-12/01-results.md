@@ -77,6 +77,8 @@ include other traffic on the machine.
 
 ## Next: server side (phase 2)
 
+**Done differently, see [02-phase2-results.md](02-phase2-results.md).** The notes below are history.
+
 Unequal links (the Wi-Fi + cellular case) need the server to choose routes by delay:
 
 1. `near-first-scheduler.patch` (not applied): fill routes near the best RTT first, others only when those are full.

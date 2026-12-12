@@ -121,9 +121,12 @@ and kernel TCP collapsed like the controller did. The causes:
 - a lucky packet also ends a BBR "round" in milliseconds, so Startup exited at a fraction of the link rate;
 - the 2048-packet channel window only slides past its oldest packet, so one packet in a delay spike stalls the channel.
 
-It is a per-profile opt-in ("High-jitter link"). The client sets `NetPeer.HighJitterPath` on its own peer (uploads) and
+The switch is on by default since 2026-12-12 and means "allowed": since then both ends engage the mode only while packets
+really overtake each other (more than 10% of a 128-ACK window by more than 10 ms or min RTT / 8) and leave it after two
+windows in order. Older servers keep it engaged whenever the bit is set, so the client does not set it for them on MPRoam
+stream routes. The client sets `NetPeer.HighJitterPath` on its own peer (uploads) and
 advertises `HighJitterPath` in the LiteNet protocol hello; the server sets the flag on that peer only (downloads). Old
-servers ignore the bit. While the flag is set:
+servers ignore the bit. While the mode is engaged:
 
 - RACK's reorder window follows the reordering seen, starting from 4 x RTTVAR, up to max(300 ms, SRTT + 4 RTTVAR,
   recent max RTT), and RACK resends are not congestion;
@@ -136,8 +139,15 @@ servers ignore the bit. While the flag is set:
 
 Result (netem, no rate limit, 20 s transfers; MiB/s down / up, stock LiteNet in brackets): 300 ms +-100 ms 5.55 / 5.46
 (6.3 / 5.85), 1000 ms +-500 ms 1.17 / 1.15 (1.41 / 1.40), 2000 ms +-1000 ms 0.46 / 0.50 (0.69 / 0.72), with wire/payload
-1.15-1.39 (stock 1.12-1.47). The policer loss bound counts only RACK losses, so it is effectively off in this mode: do not
-enable the switch on clean or policed links. `MOZ_CLI_HIGH_JITTER=1` enables it in `MozVPN_CLI`.
+1.15-1.39 (stock 1.12-1.47). The policer loss bound counts only RACK losses, so it is effectively off while
+the mode is engaged; on paths that keep packets in order the mode stays idle and the bound works. `MOZ_CLI_HIGH_JITTER=1` enables it in `MozVPN_CLI`.
+
+## Stream route scheduling (`StreamRouteScheduling`, bit 7)
+
+The server advertises that it sends each packet on the stream route where it should arrive first, instead of in turn. The
+client then uses all network interfaces at once all the time; with older servers only during large transfers. There is no
+new packet: each end measures routes with the existing Ping/Pong frames, so either end gains from it alone. Design and
+numbers: `Planning/MultiInterface/2026-12-12/02-phase2-results.md`.
 
 ## MZRoam route confirmation (`MZRoamRouteConfirmation`, bit 4)
 

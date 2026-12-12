@@ -11,6 +11,10 @@ namespace MozUtil.Clients.MPRoam
 {
     public sealed class StreamRoutePoolOptions
     {
+        /// <summary>
+        /// Connections per interface (or in total without <see cref="Paths"/>). Per interface, because networks often limit
+        /// a single connection: one Wi-Fi gave 30-70 Mbit/s each and 340 Mbit/s over eight.
+        /// </summary>
         public int ConnectionCount { get; init; } = MPRoamProtocol.DefaultConnectionCount;
         /// <summary>
         /// Each connection's lifetime before a make-before-break replacement is drawn uniformly from
@@ -35,14 +39,13 @@ namespace MozUtil.Clients.MPRoam
     /// replacements alike, so the slots end up spread over every way that works. An endpoint that failed is skipped
     /// while it backs off. Each slot keeps one connection up, replaces it make-before-break when it reaches its lifetime,
     /// pings it to find dead connections, and drains it when it carries far less than its share. Data is scheduled
-    /// round-robin in short bursts over ready connections whose queues have room.
+    /// on the ready connection where it should arrive first (<see cref="StreamRouteScheduler"/>).
     /// With several network interfaces (<see cref="StreamRoutePoolOptions.Paths"/>) the slots are spread evenly over them
     /// and each interface has its own rotation, back-off and too-slow judgement, since what works or is fast on one says
     /// nothing about another. See Planning/MultiInterface.
     /// </summary>
     public sealed class StreamRoutePool : IDisposable
     {
-        private const int Burst = 4;
         /// <summary>A draining connection is closed once no data has arrived on it for this long (or 2 RTTs)...</summary>
         private const int DrainQuietMs = 500;
         /// <summary>...but not before this long after the Drain (or 4 RTTs), and at the latest after <see cref="DrainMaxMs"/>.</summary>
@@ -56,6 +59,9 @@ namespace MozUtil.Clients.MPRoam
         private readonly HelloAckVerifier _verifyAck;
         private readonly DataHandler _onData;
         private readonly Slot[] _slots;
+        private readonly int _connectionsPerPath;
+        /// <summary>With more interfaces than this they share the slots.</summary>
+        private const int MaxFilledPaths = 3;
         /// <summary>Per interface (<see cref="NetworkPath.Key"/>, "" = system routed): its rotation and back-off state.</summary>
         private readonly Dictionary<string, PathState> _pathStates = new(StringComparer.Ordinal);
         private volatile NetworkPathSelection _selection = NetworkPathSelection.System;
@@ -82,8 +88,6 @@ namespace MozUtil.Clients.MPRoam
         private volatile StreamRouteConnection[] _ready = Array.Empty<StreamRouteConnection>();
         private readonly ManualResetEventSlim _sessionReady = new(false);
         private int _nextConnectionId;
-        private int _rrIndex;
-        private int _burstLeft;
         /// <summary>Packets dropped because every ready connection's queue was full (LiteNet resends them).</summary>
         private long _queueFullDrops;
         private int _mode = (int)MPRoamRouteClass.Udp;
@@ -105,7 +109,8 @@ namespace MozUtil.Clients.MPRoam
             _helloFactory = helloFactory;
             _verifyAck = verifyAck;
             _onData = onData;
-            _slots = Enumerable.Range(0, Math.Clamp(options.ConnectionCount, 1, 64))
+            _connectionsPerPath = Math.Clamp(options.ConnectionCount, 1, 64);
+            _slots = Enumerable.Range(0, options.Paths == null ? _connectionsPerPath : Math.Min(64, _connectionsPerPath * MaxFilledPaths))
                 .Select(_ => new Slot()).ToArray();
         }
 
@@ -150,9 +155,19 @@ namespace MozUtil.Clients.MPRoam
             thread.Start();
         }
 
-        /// <summary>Called on the relay's upstream thread only.</summary>
-        public bool TrySendData(ReadOnlySpan<byte> liteNetPacket)
+        /// <summary>See <see cref="StreamRouteConnection.InboundBacklog"/>. Set before the first connection is made.</summary>
+        public Func<int>? InboundBacklog { get; set; }
+
+        /// <summary>The ready connections, for <see cref="StreamRouteOutboundPath"/>.</summary>
+        public IStreamRoute[] ReadyRoutes => _ready;
+
+        /// <summary>Thread-safe. Called from the relay's upstream thread and from LiteNet directly.</summary>
+        public bool TrySendData(ReadOnlySpan<byte> liteNetPacket) => TrySendData(liteNetPacket, out _);
+
+        /// <param name="carrier">The connection that carries the packet; null if it was dropped.</param>
+        public bool TrySendData(ReadOnlySpan<byte> liteNetPacket, out StreamRouteProbe? carrier)
         {
+            carrier = null;
             StreamRouteConnection[] ready = _ready;
             int count = ready.Length;
             if (count == 0)
@@ -160,7 +175,7 @@ namespace MozUtil.Clients.MPRoam
             if (liteNetPacket.Length > MPRoamProtocol.MaxLiteNetPacket)
                 return true; // MTU guard: see MPRoamProtocol.MaxLiteNetPacket. Dropped on purpose.
 
-            if (StreamRouteScheduler.TrySend(ready, liteNetPacket, ref _rrIndex, ref _burstLeft, Burst))
+            if (StreamRouteScheduler.TrySend(ready, liteNetPacket, out carrier))
                 return true;
             Interlocked.Increment(ref _queueFullDrops);
             return false;
@@ -414,9 +429,13 @@ namespace MozUtil.Clients.MPRoam
                 return false;
             if (selection.Paths.Count > 0)
             {
-                path = selection.Paths.Where(p => CanDial(p.Key, now)).OrderBy(p => CountSlotsOn(p.Key, slot)).FirstOrDefault();
+                path = selection.Paths.Where(p => CanDial(p.Key, now) && CountSlotsOn(p.Key, slot) < _connectionsPerPath).OrderBy(p => CountSlotsOn(p.Key, slot)).FirstOrDefault();
                 if (path == null)
                     return false;
+            }
+            else if (CountSlotsOn(string.Empty, slot) >= _connectionsPerPath)
+            {
+                return false;
             }
             route = NextRoute(StateOf(path?.Key ?? string.Empty), now);
             return route >= 0;
@@ -581,7 +600,7 @@ namespace MozUtil.Clients.MPRoam
 
                 channel.ClearReadTimeout();
                 connection = new StreamRouteConnection(id, via, channel, _typeMask,
-                    _onData, OnConnectionClosed) { RouteIndex = endpointIndex, Path = path, ShowPath = bind };
+                    _onData, OnConnectionClosed) { RouteIndex = endpointIndex, Path = path, ShowPath = bind, InboundBacklog = InboundBacklog };
                 channel = null;
                 if (_options.RotateMaxSeconds > 0)
                 {
@@ -688,6 +707,8 @@ namespace MozUtil.Clients.MPRoam
             lock (_lock)
             {
                 StreamRouteConnection[] ready = _ready;
+                int wanted = _connectionsPerPath * Math.Max(1, _selection.Paths.Count);
+                int used = _slots.Count(s => s.Current != null || s.Pending != null || s.Connecting);
                 double bestRtt = StreamRouteProbe.BestRtt(ready);
                 for (int i = 0; i < _slots.Length; i++)
                 {
@@ -704,7 +725,7 @@ namespace MozUtil.Clients.MPRoam
                         into.Add(Row(pending, slot.PendingReady ? "swap" : "hello", true));
                     else if (slot.Connecting)
                         into.Add(new LinkStat("d" + i, PathPrefix(slot.ConnectingPath, _selection.Bind) + RouteLabel(_endpoints[slot.ConnectingRoute]) + " …", "dial", 0, 0, true));
-                    else if (slot.Current == null)
+                    else if (slot.Current == null && used++ < wanted)
                         into.Add(new LinkStat("d" + i, "…", "retry", 0, 0, false));
                 }
                 foreach (StreamRouteConnection draining in _draining)
@@ -741,7 +762,7 @@ namespace MozUtil.Clients.MPRoam
         {
             StreamRouteConnection[] ready = _ready;
             return $"mode={Mode} ready={ready.Length}/{_slots.Length} fullDrops={Interlocked.Read(ref _queueFullDrops)} slowEvictions={Interlocked.Read(ref _slowEvictions)} " +
-                   string.Join(" ", ready.Select(c => $"[{PathPrefix(c.Path, c.ShowPath)}{c.Id} rtt={c.RttMs:0}ms hol={c.Probe.UnansweredMs(System.Diagnostics.Stopwatch.GetTimestamp()):0}ms q={c.QueuedBytes / 1024}KiB tx={c.BytesSent / 1024}KiB rx={c.BytesReceived / 1024}KiB]"));
+                   string.Join(" ", ready.Select(c => $"[{PathPrefix(c.Path, c.ShowPath)}{c.Id} rtt={c.RttMs:0}ms hol={c.Probe.UnansweredMs(System.Diagnostics.Stopwatch.GetTimestamp()):0}ms q={c.QueuedBytes / 1024}KiB win={c.Probe.InFlightBytes / 1024}/{c.Probe.WindowBytes / 1024}KiB min={c.Probe.MinRttMs:0}ms bw={c.Probe.BytesPerSecond * 8 / 1e6:0}Mbit tx={c.BytesSent / 1024}KiB rx={c.BytesReceived / 1024}KiB]"));
         }
 
         private static long MsToTicks(long ms) => ms * Stopwatch.Frequency / 1000;

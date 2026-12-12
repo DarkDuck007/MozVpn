@@ -240,6 +240,7 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
         }
 
         _settings.ConnectionTuning ??= new ConnectionTuningSettings();
+        _settings.ConnectionTuning.ApplyNewDefaults(); // written with the next save
         ConnectionTuning.SetHighJitterLink(_settings.ConnectionTuning.HighJitterLink);
         ConnectionTuning.SetPathPolicy(_settings.ConnectionTuning.BuildPathPolicy());
         ConnectionTuning.HighJitterSuggested -= OnHighJitterSuggested;

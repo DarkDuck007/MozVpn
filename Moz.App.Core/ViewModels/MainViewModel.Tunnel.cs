@@ -161,7 +161,7 @@ public partial class MainViewModel
                 $"The latency of “{connectionName}” keeps swinging by about {report.SpreadMs} ms " +
                 $"(typical round trip {report.MedianRttMs} ms). On links like this, High-jitter link mode is usually much faster.\n\n" +
                 "Turn it on for all connections now? It applies without reconnecting, and you can turn it off again in " +
-                "Settings → Connection settings. Leave it off on normal links.",
+                "Settings → Connection settings.",
                 "Turn on");
             if (!enable) return;
             _settings.ConnectionTuning.HighJitterLink = true;

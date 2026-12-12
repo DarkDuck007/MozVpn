@@ -244,6 +244,10 @@ namespace MozUtil.Clients
         public ushort ServerProtocolVersion { get; private set; } = MozProtocol.LegacyVersion;
         public ushort ServerMinimumProtocolVersion { get; private set; } = MozProtocol.LegacyVersion;
         public MozProtocolCapabilities ServerCapabilities { get; private set; } = MozProtocolCapabilities.None;
+        /// <summary>The server's LiteNet protocol hello arrived (LiteNet's receive thread).</summary>
+        public event EventHandler<MozProtocolCapabilities>? ServerCapabilitiesReceived;
+        /// <summary>MPRoam: LiteNet's direct way onto the stream routes. Set before Start.</summary>
+        public INetOutboundPath? OutboundPath { get; set; }
         public event EventHandler<int>? LatencyUpdate;
         public event EventHandler<StatusResult>? StatusUpdate;
         public event EventHandler<Tuple<int, int, int>>? PortsChanged;
@@ -298,7 +302,9 @@ namespace MozUtil.Clients
                 for (int i = 0; i < LiteNetManager.ConnectedPeersCount; i++) LiteNetManager.GetPeerById(i).Disconnect();
                 LiteNetManager.Stop();
             });
-            foreach (var item in Connections.Values) item.Close();
+            MozLiteNetReliableConnection[] open;
+            lock (Connections) open = Connections.Values.ToArray();
+            foreach (var item in open) item.Close();
             foreach (var item in udpRelaysDictionary.Values)
             {
                 try
@@ -487,6 +493,7 @@ namespace MozUtil.Clients
                                 ServerCapabilities = capabilities;
                                 Logger.Log($"Negotiated Moz protocol v{version} (minimum v{minimumVersion}); " +
                                            $"server capabilities: {capabilities}.");
+                                ServerCapabilitiesReceived?.Invoke(this, capabilities);
                             }
                             else
                             {
@@ -499,7 +506,7 @@ namespace MozUtil.Clients
                 }
                 else if (Connections.ContainsKey(ConID))
                 {
-                    Connections[ConID].Close();
+                    Connections[ConID].CloseAfterPendingData();
                     Logger.Log($"Connection {ConID} Closed by the server.");
                 }
                 return;
@@ -509,7 +516,14 @@ namespace MozUtil.Clients
                 HandleOrphanedPayload(peer, ConID, channelNumber, RecData.Length - 2);
                 return;
             }
-            HandleIncomingUdpDataAsync(ConID, channelNumber, RecData[2..], peer).Wait();
+            // Only queued here: this is LiteNet's receive thread, and waiting for one local program to take its data
+            // would stop every other connection, the ACKs and the pings (see MozLiteNetReliableConnection.QueueToClient).
+            MozLiteNetReliableConnection? target;
+            lock (Connections) Connections.TryGetValue(ConID, out target);
+            if (target == null)
+                HandleOrphanedPayload(peer, ConID, channelNumber, RecData.Length - 2);
+            else
+                target.QueueToClient(new ArraySegment<byte>(RecData, 2, RecData.Length - 2));
             //throw new NotImplementedException();
         }
 
@@ -947,7 +961,8 @@ namespace MozUtil.Clients
                     SenderCongestionControl = MozStatic.SenderCongestionControl,
                     DisconnectTimeout = 20000,
                     PingInterval = 5000,
-                    MaxConnectAttempts = MaxConnectionRetries
+                    MaxConnectAttempts = MaxConnectionRetries,
+                    OutboundPath = OutboundPath
                 };
                 LiteNetManager.Start(LocalEndPoint.Port);
                 StartCongestionDebugLog();
@@ -1229,8 +1244,6 @@ namespace MozUtil.Clients
                         return;
                     }
 
-                    while (LiteNetManager.GetPeerById(e.PeerID).GetPacketsCountInReliableQueue(e.ChannelID, true) >
-                           MaxOutboundPackets) Thread.Sleep(1);
                     //Logger.Log($"Client is sending ({e.Length - 2}) {e.Length} bytes to server Con ID {((MozLiteNetReliableConnection)sender).ConnectionID} channel {e.ChannelID}");
                     LiteNetManager.GetPeerById(e.PeerID).Send(rawData, e.StartIndex, e.Length, e.ChannelID,
                        DeliveryMethod.ReliableOrdered);
@@ -1260,28 +1273,6 @@ namespace MozUtil.Clients
             lock (ChannelConnectionCount)
             {
                 ChannelConnectionCount[((MozLiteNetReliableConnection)sender).BoundChannelID]--;
-            }
-        }
-
-        private async Task HandleIncomingUdpDataAsync(ushort ConnectionID, byte ChannelID, ArraySegment<byte> Data,
-           NetPeer peer)
-        {
-            try
-            {
-                await Connections[ConnectionID].SendDataToClientAsync(Data);
-            }
-            catch (KeyNotFoundException)
-            {
-                HandleOrphanedPayload(peer, ConnectionID, ChannelID, Data.Count);
-            }
-            catch (ObjectDisposedException)
-            {
-                Logger.Log("WTF WHICH OBJECT IS DISPOSED????!!!");
-            }
-            catch (Exception ex)
-            {
-                Logger.Log(ex.Message + ex.StackTrace);
-                //Unknown exception when writing to tcpclient. aborting.
             }
         }
     }

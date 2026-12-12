@@ -361,7 +361,7 @@
               <StackPanel Spacing="1">
                 <TextBlock Text="High-jitter link mode" Classes="switchLabel" />
                 <TextBlock Classes="hint"
-                           Text="Keeps speed up on links whose latency swings wildly (unstable mobile, satellite). Leave it off otherwise; MozVPN suggests it when needed." />
+                           Text="Keeps speed up on links whose latency swings wildly (unstable mobile, satellite). It only acts when needed, so it can stay on." />
               </StackPanel>
               <ToggleSwitch Grid.Column="1" Classes="rowSwitch" IsChecked="{Binding HighJitterLink}"
                             AutomationProperties.Name="High-jitter link mode" />

@@ -69,8 +69,27 @@ public sealed class AppSettings
 /// <summary>Client-side connection tuning from the settings page (applies to every connection, simple and advanced).</summary>
 public sealed class ConnectionTuningSettings
 {
-    /// <summary>High-jitter link mode for all connections (a profile can also turn it on just for itself).</summary>
-    public bool HighJitterLink { get; set; }
+    /// <summary>
+    /// High-jitter link mode for all connections (a profile can also turn it on just for itself). On by default: it only
+    /// acts while packets really overtake each other.
+    /// </summary>
+    public bool HighJitterLink { get; set; } = true;
+
+    /// <summary>False in settings written while the mode was off by default; see <see cref="ApplyNewDefaults"/>.</summary>
+    public bool HighJitterDefaultApplied { get; set; }
+
+    /// <summary>
+    /// Turns the mode on once for settings from before it became the default (their "off" was the default, not a choice).
+    /// Turning it off afterwards sticks. Returns whether anything changed.
+    /// </summary>
+    public bool ApplyNewDefaults()
+    {
+        if (HighJitterDefaultApplied)
+            return false;
+        HighJitterDefaultApplied = true;
+        HighJitterLink = true;
+        return true;
+    }
 
     /// <summary>"All" (use every network interface, also ones that appear later) or "Single" (stay on the first one).</summary>
     public string InterfaceMode { get; set; } = AllInterfaces;
@@ -87,6 +106,7 @@ public sealed class ConnectionTuningSettings
     public ConnectionTuningSettings Clone() => new()
     {
         HighJitterLink = HighJitterLink,
+        HighJitterDefaultApplied = HighJitterDefaultApplied,
         InterfaceMode = InterfaceMode,
         ExcludedInterfaces = [.. ExcludedInterfaces ?? []]
     };

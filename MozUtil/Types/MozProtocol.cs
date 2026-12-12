@@ -32,7 +32,13 @@ namespace MozUtil.Types
       /// jitter-tolerant mode (NetPeer.HighJitterPath). Old servers ignore the bit; the client still applies the
       /// mode to its own uploads.
       /// </summary>
-      HighJitterPath = 1 << 6
+      HighJitterPath = 1 << 6,
+      /// <summary>
+      /// MPRoam (advertised in the server's LiteNet protocol hello): the server sends every downstream packet on the stream
+      /// route where it should arrive first. Older servers give all routes equal turns, which makes small responses wait
+      /// for the slowest interface, so the client uses several interfaces with them only during large transfers.
+      /// </summary>
+      StreamRouteScheduling = 1 << 7
    }
 
    public static class MozProtocol
@@ -49,7 +55,7 @@ namespace MozUtil.Types
          MozProtocolCapabilities.OrphanFloodProtection;
 
       public const MozProtocolCapabilities ServerCapabilities =
-         MozProtocolCapabilities.StreamCloseAcknowledgement;
+         MozProtocolCapabilities.StreamCloseAcknowledgement | MozProtocolCapabilities.StreamRouteScheduling;
 
       public static byte[] BuildHello(ushort command, MozProtocolCapabilities capabilities)
       {

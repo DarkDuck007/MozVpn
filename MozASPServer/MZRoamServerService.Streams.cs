@@ -177,12 +177,14 @@ namespace DirtySocksASP
             {
                 // Frames that arrived in the Hello's message after the Hello itself.
                 route.HandleFrames(message.AsSpan(position, messageLength - position), session);
+                await session.WaitForInboundRoomAsync(route).ConfigureAwait(false);
                 while (!route.IsClosed)
                 {
                     messageLength = await ReceiveMessageAsync(webSocket, message, cancellationToken).ConfigureAwait(false);
                     if (messageLength < 0)
                         break;
                     route.HandleFrames(message.AsSpan(0, messageLength), session);
+                    await session.WaitForInboundRoomAsync(route).ConfigureAwait(false);
                 }
                 route.Close("closed by the peer");
             }
@@ -262,10 +264,6 @@ namespace DirtySocksASP
             private IStreamRoute[] _streams = Array.Empty<IStreamRoute>();
             /// <summary>Route class the client asked for (Mode frames): MPRoamRouteClass.</summary>
             private int _downstreamClass = (int)MPRoamRouteClass.Udp;
-            // Scheduling state, only touched by the loopback (downstream) thread.
-            private int _streamIndex;
-            private int _streamBurstLeft;
-            private const int StreamBurst = 4;
 
             public int StreamCount => Volatile.Read(ref _streams).Length;
 
@@ -303,10 +301,27 @@ namespace DirtySocksASP
                     Logger.Log($"[MPRoam] Session 0x{SessionId:X8}: stream route {route.Id} detached ({reason}; {StreamCount} left).");
             }
 
+            /// <summary>See <see cref="MPRoamProtocol.InboundBacklogLimitBytes"/>.</summary>
+            public async ValueTask WaitForInboundRoomAsync(WebSocketStreamRoute route)
+            {
+                while (LNClient.InjectedBacklogBytes > MPRoamProtocol.InboundBacklogLimitBytes &&
+                       !route.IsClosed && Volatile.Read(ref _disposed) == 0)
+                {
+                    await Task.Delay(1).ConfigureAwait(false);
+                    route.TouchReceive(); // paused by us, not silent
+                }
+            }
+
             public void OnStreamData(ReadOnlySpan<byte> liteNetPacket)
             {
                 Volatile.Write(ref LastActivityTicks, DateTime.UtcNow.Ticks);
-                if (liteNetPacket.Length <= MPRoamProtocol.MaxLiteNetPacket)
+                if (liteNetPacket.Length > MPRoamProtocol.MaxLiteNetPacket)
+                    return;
+                byte[] copy = ArrayPool<byte>.Shared.Rent(liteNetPacket.Length);
+                liteNetPacket.CopyTo(copy);
+                bool taken = LNClient.InjectReceived(copy, 0, liteNetPacket.Length, _loopbackEndPoint);
+                ArrayPool<byte>.Shared.Return(copy);
+                if (!taken)
                     ForwardToLNClient(liteNetPacket);
             }
 
@@ -322,9 +337,34 @@ namespace DirtySocksASP
                 Logger.Log($"[MPRoam] Session 0x{SessionId:X8}: downstream {(MPRoamRouteClass)previous} -> {(MPRoamRouteClass)value} (client request via route {route.Id}).");
             }
 
-            /// <summary>See <see cref="StreamRouteScheduler.TrySend"/>: skips stalled routes, overflows instead of dropping.</summary>
+            /// <summary>See <see cref="StreamRouteScheduler.TrySend"/>.</summary>
             private bool TrySendStream(ReadOnlySpan<byte> liteNetPacket) =>
-                StreamRouteScheduler.TrySend(Volatile.Read(ref _streams), liteNetPacket, ref _streamIndex, ref _streamBurstLeft, StreamBurst);
+                StreamRouteScheduler.TrySend(Volatile.Read(ref _streams), liteNetPacket, out _);
+
+            /// <summary>The stream routes while they carry downstream traffic, else null (StreamRouteOutboundPath).</summary>
+            public IStreamRoute[]? ActiveStreams()
+            {
+                IStreamRoute[] streams = Volatile.Read(ref _streams);
+                return streams.Length > 0 && Volatile.Read(ref _disposed) == 0 &&
+                       (_route == null || Volatile.Read(ref _downstreamClass) == (int)MPRoamRouteClass.Stream)
+                    ? streams
+                    : null;
+            }
+
+            /// <summary>
+            /// One LiteNet packet straight from LiteNet's threads. Always taken: oversized packets (MTU guard, see
+            /// MPRoamProtocol.MaxLiteNetPacket) and packets that find every queue at its cap are dropped, never sent on a
+            /// UDP route the client has left.
+            /// </summary>
+            public bool SendOnStreams(ReadOnlySpan<byte> liteNetPacket, out StreamRouteProbe? carrier)
+            {
+                carrier = null;
+                Volatile.Write(ref LastActivityTicks, DateTime.UtcNow.Ticks);
+                if (liteNetPacket.Length <= MPRoamProtocol.MaxLiteNetPacket &&
+                    !StreamRouteScheduler.TrySend(Volatile.Read(ref _streams), liteNetPacket, out carrier))
+                    Interlocked.Increment(ref StreamFullDrops);
+                return true;
+            }
 
             /// <summary>
             /// Closes routes the client has stopped pinging. A connection that died without a FIN or RST (NAT timeout,
@@ -332,6 +372,8 @@ namespace DirtySocksASP
             /// </summary>
             public void CloseSilentStreams()
             {
+                if (LogStreamModels && ActiveStreams() != null)
+                    Logger.Log($"[MPRoam] Session 0x{SessionId:X8}: {DescribeStreams()}");
                 long now = Stopwatch.GetTimestamp();
                 long limit = Stopwatch.Frequency * SilentRouteSeconds;
                 foreach (IStreamRoute route in Volatile.Read(ref _streams))
@@ -345,6 +387,16 @@ namespace DirtySocksASP
             }
 
             private const int SilentRouteSeconds = 10;
+
+            /// <summary>MOZ_CC_DEBUG=1 also logs each stream route's model every second.</summary>
+            private static readonly bool LogStreamModels = Environment.GetEnvironmentVariable("MOZ_CC_DEBUG") == "1";
+
+            private string DescribeStreams()
+            {
+                long now = Stopwatch.GetTimestamp();
+                return string.Join(" ", Volatile.Read(ref _streams).Select(r =>
+                    $"[{r.Id} rtt={r.Probe.RttMs:0}/{r.Probe.MinRttMs:0}ms hol={r.Probe.UnansweredMs(now):0}ms q={r.QueuedBytes / 1024} win={r.Probe.InFlightBytes / 1024}/{r.Probe.WindowBytes / 1024}KiB bw={r.Probe.BytesPerSecond * 8 / 1e6:0}Mbit]"));
+            }
 
             private void CloseStreams()
             {
@@ -395,21 +447,20 @@ namespace DirtySocksASP
             public long LastReceiveTimestamp => Volatile.Read(ref _lastReceiveTimestamp);
             public StreamRouteProbe Probe { get; } = new();
 
-            public bool TrySendData(ReadOnlySpan<byte> liteNetPacket, bool overflow = false)
+            public bool TrySendData(ReadOnlySpan<byte> liteNetPacket)
             {
                 if (_draining)
                     return false;
                 Span<byte> header = stackalloc byte[MPRoamProtocol.DataHeaderLength];
                 MPRoamProtocol.WriteDataHeader(header, _typeMask);
-                return TryEnqueue(header, liteNetPacket,
-                    overflow ? MPRoamProtocol.ConnectionOverflowLimitBytes : MPRoamProtocol.ConnectionQueueLimitBytes);
+                return TryEnqueue(header, liteNetPacket, MPRoamProtocol.ConnectionQueueLimitBytes);
             }
 
             public bool TrySendControl(MPRoamControlKind kind, long value = 0)
             {
                 Span<byte> frame = stackalloc byte[16];
                 int length = MPRoamProtocol.WriteControl(frame, _typeMask, kind, value);
-                if (!TryEnqueue(frame.Slice(0, length), ReadOnlySpan<byte>.Empty, MPRoamProtocol.ConnectionOverflowLimitBytes + 4096))
+                if (!TryEnqueue(frame.Slice(0, length), ReadOnlySpan<byte>.Empty, MPRoamProtocol.ConnectionQueueLimitBytes + 4096))
                     return false;
                 if (kind == MPRoamControlKind.Ping)
                     Probe.OnPingSent(value);
@@ -425,6 +476,8 @@ namespace DirtySocksASP
                     return false;
                 byte[] buffer = ArrayPool<byte>.Shared.Rent(encodedLength);
                 StreamRouteChannel.EncodeFrame(prefix, body, buffer);
+                if (body.Length > 0)
+                    Probe.OnDataQueued(encodedLength);
                 Interlocked.Add(ref _queuedBytes, encodedLength);
                 _queue.Enqueue((buffer, encodedLength));
                 _signal.Release();
@@ -437,6 +490,8 @@ namespace DirtySocksASP
                 int length = StreamRouteChannel.EncodeFrame(frame, ReadOnlySpan<byte>.Empty, buffer);
                 await _webSocket.SendAsync(buffer.AsMemory(0, length), WebSocketMessageType.Binary, true, cancellationToken).ConfigureAwait(false);
             }
+
+            public void TouchReceive() => Volatile.Write(ref _lastReceiveTimestamp, Stopwatch.GetTimestamp());
 
             public void HandleFrames(ReadOnlySpan<byte> message, MZRoamSession session)
             {
@@ -453,7 +508,10 @@ namespace DirtySocksASP
                         if (kind == MPRoamControlKind.Ping)
                             TrySendControl(MPRoamControlKind.Pong, value);
                         else if (kind == MPRoamControlKind.Pong)
-                            Probe.OnPong(value, Stopwatch.GetTimestamp()); // answer to our head-of-line probe
+                        {
+                            Probe.OnPong(value, Stopwatch.GetTimestamp()); // everything queued before that ping has arrived
+                            StreamRouteProbe.MaybeProbe(this);
+                        }
                         else if (kind == MPRoamControlKind.Drain)
                             _draining = true;
                         session.OnStreamControl(this, kind, value);
@@ -506,6 +564,7 @@ namespace DirtySocksASP
             {
                 if (Interlocked.Exchange(ref _closed, 1) != 0)
                     return;
+                Probe.IsClosed = true;
                 CloseReason = reason;
                 try { _cts.Cancel(); } catch { }
                 try { _webSocket.Abort(); } catch { }

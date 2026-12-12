@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
@@ -119,7 +120,14 @@ namespace MozUtil.Clients
                     () => MZRoamProtocol.BuildHelloPacket(_seed, _clientNonce,
                         MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds), capabilities: _helloCapabilities),
                     VerifyStreamHelloAck,
-                    SendToLiteNet);
+                    StreamPacketToLiteNet);
+                _pool.InboundBacklog = () => LiteNetBacklog?.Invoke() ?? 0;
+                OutboundPath = new StreamRouteOutboundPath(ActiveStreamRoutes, (ReadOnlySpan<byte> packet, out StreamRouteProbe? carrier) =>
+                {
+                    // Dropped when oversized (MTU guard) or past the hard cap: LiteNet's problem, never the UDP path's.
+                    _pool.TrySendData(packet, out carrier);
+                    return true;
+                });
             }
         }
 
@@ -136,6 +144,38 @@ namespace MozUtil.Clients
         /// 10 ms plus 20 Mbit/s at 60 ms gave 32 Mbit/s, less than the first alone).
         /// </summary>
         public bool CombinesInterfaces => _combinesInterfaces;
+
+        /// <summary>
+        /// The server schedules each packet onto the route where it arrives first (capability
+        /// <see cref="MozProtocolCapabilities.StreamRouteScheduling"/>), so streams on several interfaces can carry
+        /// everything, not only bulk transfers: small requests still use the nearest interface.
+        /// </summary>
+        public bool ServerSchedulesRoutes { get => _serverSchedulesRoutes; set => _serverSchedulesRoutes = value; }
+        private volatile bool _serverSchedulesRoutes;
+
+        /// <summary>LiteNet's direct way onto the stream routes; null without any.</summary>
+        public LiteNetLib.INetOutboundPath? OutboundPath { get; }
+        /// <summary>LiteNet's counters for the debug log.</summary>
+        public Func<string>? DescribeLiteNet { get; set; }
+
+        /// <summary>
+        /// The stream routes while LiteNet may use them directly: they carry the session, and the relay has already seen
+        /// where LiteNet listens (its first packets come through the loopback socket), or no answer could reach it.
+        /// </summary>
+        private IStreamRoute[]? ActiveStreamRoutes()
+        {
+            if (_pool == null || Volatile.Read(ref _routeClass) != (int)MPRoamRouteClass.Stream || Volatile.Read(ref _disposed) != 0)
+                return null;
+#if NET8_0_OR_GREATER
+            if (_liteNetClientAddress == null)
+                return null;
+#else
+            if (_liteNetClientEndPoint == null)
+                return null;
+#endif
+            IStreamRoute[] routes = _pool.ReadyRoutes;
+            return routes.Length > 0 ? routes : null;
+        }
         public event Action? CombinesInterfacesChanged;
 
         /// <summary>
@@ -343,7 +383,15 @@ namespace MozUtil.Clients
                 bool wasCombining = _combiner.IsCombining;
                 bool combine = _combiner.Update(now / TimeSpan.TicksPerMillisecond,
                     DeliveredBytes?.Invoke() ?? 0,
-                    _pool.ReadyPathCount, wasCombining ? 0 : _pool.PathRttSpreadMs);
+                    _serverSchedulesRoutes ? 0 : _pool.ReadyPathCount, wasCombining ? 0 : _pool.PathRttSpreadMs);
+                string combineReason = _combiner.Reason;
+                if (_serverSchedulesRoutes)
+                {
+                    wasCombining = false;
+                    combine = severalInterfaces || (RouteClass == MPRoamRouteClass.Stream && _lastSeveralInterfacesTicks != 0 &&
+                                                    now - _lastSeveralInterfacesTicks < CombineLingerTicks);
+                    combineReason = $"using {_pool.ReadyPathCount} interfaces";
+                }
                 if (wasCombining && !combine)
                     Logger.Log($"[MPRoam] Stopped combining interfaces: {_combiner.Reason}.");
                 bool combines = RouteClass == MPRoamRouteClass.Stream &&
@@ -367,7 +415,7 @@ namespace MozUtil.Clients
                 else if (current == MPRoamRouteClass.Udp)
                 {
                     if (combine)
-                        SwitchRouteClass(MPRoamRouteClass.Stream, _combiner.Reason);
+                        SwitchRouteClass(MPRoamRouteClass.Stream, combineReason);
                     else if (udpFailing && _pool.HasReadyConnection)
                         SwitchRouteClass(MPRoamRouteClass.Stream, $"UDP port {Volatile.Read(ref _currentPort)} unanswered for {(now - firstUnanswered) / TimeSpan.TicksPerMillisecond} ms");
                 }
@@ -398,7 +446,7 @@ namespace MozUtil.Clients
                 if (DebugLog && now - _lastStatsLogTicks >= TimeSpan.TicksPerSecond * 10)
                 {
                     _lastStatsLogTicks = now;
-                    Logger.Log($"[MPRoam] class={RouteClass} udpPort={Volatile.Read(ref _currentPort)} {_pool.DescribeState()}");
+                    Logger.Log($"[MPRoam] class={RouteClass} udpPort={Volatile.Read(ref _currentPort)} {DescribeLiteNet?.Invoke()} {_pool.DescribeState()}");
                 }
             }
         }
@@ -441,6 +489,26 @@ namespace MozUtil.Clients
             const int Ack = 2, Pong = 4;
             int property = liteNetFirstByte & 0x1F;
             return property != Ack && property != Pong;
+        }
+
+        /// <summary>Gives a packet to the LiteNet client directly (data, start, length); false = use the loopback socket.</summary>
+        public Func<byte[], int, int, bool>? InjectToLiteNet { get; set; }
+
+        /// <summary>Bytes given to <see cref="InjectToLiteNet"/> that LiteNet has not processed yet.</summary>
+        public Func<int>? LiteNetBacklog { get; set; }
+
+        private void StreamPacketToLiteNet(ReadOnlySpan<byte> liteNetPacket)
+        {
+            if (InjectToLiteNet is { } inject)
+            {
+                byte[] copy = ArrayPool<byte>.Shared.Rent(liteNetPacket.Length);
+                liteNetPacket.CopyTo(copy);
+                bool taken = inject(copy, 0, liteNetPacket.Length);
+                ArrayPool<byte>.Shared.Return(copy);
+                if (taken)
+                    return;
+            }
+            SendToLiteNet(liteNetPacket);
         }
 
         /// <summary>Hands a packet that arrived on any route to the local LiteNet client.</summary>
@@ -660,6 +728,9 @@ namespace MozUtil.Clients
                 }
                 catch (SocketException)
                 {
+                    // Receive timeout: on stream routes LiteNet bypasses this socket, but the UDP port still has to rotate.
+                    if (Volatile.Read(ref _disposed) == 0 && RouteClass == MPRoamRouteClass.Stream)
+                        SelectTargetPort(DateTime.UtcNow.Ticks);
                     continue;
                 }
 

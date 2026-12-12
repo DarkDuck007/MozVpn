@@ -1,4 +1,4 @@
-﻿using LiteNetLib;
+using LiteNetLib;
 using LiteNetLib.Utils;
 using Microsoft.AspNetCore.Hosting.Server;
 using MozUtil;
@@ -44,6 +44,20 @@ namespace DirtySocksASP
             peer.ReorderTolerantPath = tolerant;
       }
       public NetManager? LiteNetManager { get { return _Server; } }
+
+      /// <summary>MPRoam: sends LiteNet's packets straight onto the session's stream routes (after StartRoamSession).</summary>
+      public void SetOutboundPath(INetOutboundPath path)
+      {
+         if (_Server != null)
+            _Server.OutboundPath = path;
+      }
+
+      public int InjectedBacklogBytes => _Server?.InjectedBacklogBytes ?? 0;
+
+      /// <summary>MPRoam: a packet from a stream route, handed to LiteNet without the loopback socket. False = not taken.</summary>
+      public bool InjectReceived(byte[] data, int start, int length, IPEndPoint relay) =>
+         _Server?.InjectReceived(data, start, length, relay) ?? false;
+
       readonly List<NetPeer> _Peers = new List<NetPeer>();
       HttpContext? _context;
       STUNQueryResult? _StunResult;
@@ -209,7 +223,7 @@ namespace DirtySocksASP
             srv.GetPeersNonAlloc(peers, ConnectionState.Connected);
             foreach (var p in peers)
                Logger.Log($"[CC] t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} sent={delta * 2 / 1024}KB/s state={p.CongestionState} cwnd={p.CongestionWindow:F0} inflight={p.CongestionInFlight} " +
-                          $"bw={p.CongestionBandwidthMbit:F1}Mbit minrtt={p.CongestionMinRtt:F1} srtt={p.SmoothedAckRtt:F1} pkts={srv.Statistics.PacketsSent} rtx={p.CongestionRetransmits} fast={p.CongestionFastRetransmits} reo={p.CongestionReorderWindowMs:F0}ms mtu={p.Mtu}");
+                          $"bw={p.CongestionBandwidthMbit:F1}Mbit minrtt={p.CongestionMinRtt:F1} srtt={p.SmoothedAckRtt:F1} pkts={srv.Statistics.PacketsSent} rtx={p.CongestionRetransmits} fast={p.CongestionFastRetransmits} reo={p.CongestionReorderWindowMs:F0}ms hj={(p.HighJitterPath ? p.HighJitterEngaged ? "engaged" : "idle" : "off")} mtu={p.Mtu}");
          }, null, 500, 500);
       }
 

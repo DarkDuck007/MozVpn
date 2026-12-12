@@ -15,4 +15,7 @@
     <ProjectReference Include="..\LiteNetLib\LiteNetLib\LiteNetLib.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Moz.App.Core.Tests" />
+  </ItemGroup>
 </Project>

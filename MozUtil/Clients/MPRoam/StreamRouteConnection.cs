@@ -18,10 +18,10 @@ namespace MozUtil.Clients.MPRoam
         int QueuedBytes { get; }
         /// <summary><see cref="Stopwatch"/> timestamp of the last frame received (the client pings every route each second).</summary>
         long LastReceiveTimestamp { get; }
-        /// <summary>Queues a data frame up to the normal queue limit, or up to the hard cap when <paramref name="overflow"/>.</summary>
-        bool TrySendData(ReadOnlySpan<byte> liteNetPacket, bool overflow = false);
+        /// <summary>Queues a data frame. False when closed, draining, or past the hard cap.</summary>
+        bool TrySendData(ReadOnlySpan<byte> liteNetPacket);
         bool TrySendControl(MPRoamControlKind kind, long value = 0);
-        /// <summary>Head-of-line delay probe of this connection (scheduling skips stalled ones).</summary>
+        /// <summary>Delivery model of this connection: window, rate, RTT, stalls.</summary>
         StreamRouteProbe Probe { get; }
         void Close(string reason);
     }
@@ -76,6 +76,8 @@ namespace MozUtil.Clients.MPRoam
         public long DrainStartedTimestamp { get; private set; }
         /// <summary>When this connection should be replaced (rotation); 0 = never.</summary>
         public long ReplaceAtTimestamp { get; set; }
+        /// <summary>Bytes the receiver of the data frames has not processed yet.</summary>
+        public Func<int>? InboundBacklog { get; init; }
         public bool IsClosed => Volatile.Read(ref _closed) != 0;
         public int QueuedBytes => Volatile.Read(ref _queuedBytes);
         public long BytesSent;
@@ -130,14 +132,13 @@ namespace MozUtil.Clients.MPRoam
         }
 
         /// <summary>Queues a LiteNet packet as a data frame. False when the connection is closed, draining or its queue is full.</summary>
-        public bool TrySendData(ReadOnlySpan<byte> liteNetPacket, bool overflow = false)
+        public bool TrySendData(ReadOnlySpan<byte> liteNetPacket)
         {
             if (_draining)
                 return false;
             Span<byte> header = stackalloc byte[MPRoamProtocol.DataHeaderLength];
             MPRoamProtocol.WriteDataHeader(header, _typeMask);
-            if (!TryEnqueue(header, liteNetPacket,
-                    overflow ? MPRoamProtocol.ConnectionOverflowLimitBytes : MPRoamProtocol.ConnectionQueueLimitBytes))
+            if (!TryEnqueue(header, liteNetPacket, MPRoamProtocol.ConnectionQueueLimitBytes))
                 return false;
             Interlocked.Add(ref DataBytes, liteNetPacket.Length);
             return true;
@@ -148,7 +149,7 @@ namespace MozUtil.Clients.MPRoam
         {
             Span<byte> frame = stackalloc byte[16];
             int length = MPRoamProtocol.WriteControl(frame, _typeMask, kind, value);
-            if (!TryEnqueue(frame.Slice(0, length), ReadOnlySpan<byte>.Empty, MPRoamProtocol.ConnectionOverflowLimitBytes + 4096))
+            if (!TryEnqueue(frame.Slice(0, length), ReadOnlySpan<byte>.Empty, MPRoamProtocol.ConnectionQueueLimitBytes + 4096))
                 return false;
             if (kind == MPRoamControlKind.Ping)
                 Probe.OnPingSent(value);
@@ -164,6 +165,8 @@ namespace MozUtil.Clients.MPRoam
                 return false;
             byte[] buffer = ArrayPool<byte>.Shared.Rent(encodedLength);
             StreamRouteChannel.EncodeFrame(prefix, body, buffer);
+            if (body.Length > 0)
+                Probe.OnDataQueued(encodedLength);
             Interlocked.Add(ref _queuedBytes, encodedLength);
             _queue.Enqueue((buffer, encodedLength));
             _signal.Release();
@@ -254,6 +257,12 @@ namespace MozUtil.Clients.MPRoam
                     Volatile.Write(ref LastDataTimestamp, LastReceiveTimestamp);
                     Interlocked.Add(ref DataBytes, length - MPRoamProtocol.DataHeaderLength);
                     _onData(span.Slice(MPRoamProtocol.DataHeaderLength));
+                    // This thread is the connection's own, so it may wait.
+                    while (InboundBacklog != null && InboundBacklog() > MPRoamProtocol.InboundBacklogLimitBytes && !IsClosed)
+                    {
+                        Thread.Sleep(1);
+                        Volatile.Write(ref LastReceiveTimestamp, Stopwatch.GetTimestamp()); // paused by us, not silent
+                    }
                     continue;
                 }
 
@@ -268,6 +277,7 @@ namespace MozUtil.Clients.MPRoam
                             double sample = Probe.OnPong(value, Stopwatch.GetTimestamp());
                             if (sample >= 0)
                                 RttMs = RttMs <= 0 ? sample : RttMs * 0.875 + sample * 0.125;
+                            StreamRouteProbe.MaybeProbe(this);
                             break;
                         case MPRoamControlKind.Drain:
                             // The peer is rotating this connection away: stop scheduling on it.
@@ -283,6 +293,7 @@ namespace MozUtil.Clients.MPRoam
         {
             if (Interlocked.Exchange(ref _closed, 1) != 0)
                 return;
+            Probe.IsClosed = true;
             CloseReason = reason;
             _traffic?.SocketClosed();
             try { _channel.Dispose(); } catch { }

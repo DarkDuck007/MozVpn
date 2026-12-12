@@ -356,6 +356,8 @@ namespace DirtySocksASP
                     GetFallbackListener);
 
                 session.CapLiteNetMtu = (caps & MozProtocolCapabilities.MPRoamStreamRoutes) != 0;
+                if (session.CapLiteNetMtu)
+                    lnClient.SetOutboundPath(new StreamRouteOutboundPath(session.ActiveStreams, session.SendOnStreams));
                 lnClient.Disposed += (_, _) => RemoveSession(session);
 
                 _sessionsById[sessionId] = session;
@@ -616,6 +618,7 @@ namespace DirtySocksASP
                 _loopbackSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
                 MZRoamProtocol.ConfigureRelaySocket(_loopbackSocket, internetFacing: false);
                 _loopbackSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                _loopbackEndPoint = (IPEndPoint)_loopbackSocket.LocalEndPoint!;
                 _loopbackSocket.ReceiveTimeout = RelayReceiveTimeoutMs;
             }
 
@@ -746,6 +749,9 @@ namespace DirtySocksASP
                 if (DebugLog)
                     Logger.Log($"[MZRoam] Session 0x{SessionId:X8} downstream :{previous?.Listener.Port.ToString() ?? "none"} -> :{candidate.Listener.Port} {ToEndPoint(candidate.Address)} ({reason}, switch #{switches}, {candidate.Packets} pkts seen).");
             }
+
+            /// <summary>Where LiteNet sees this session's client.</summary>
+            private readonly IPEndPoint _loopbackEndPoint;
 
             public void ForwardToLNClient(ReadOnlySpan<byte> rawLiteNetPacket)
             {

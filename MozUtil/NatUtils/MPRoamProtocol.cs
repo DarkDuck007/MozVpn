@@ -192,18 +192,18 @@ namespace MozUtil.NatUtils
         /// <summary>Default stream connection lifetime range (seconds) before a make-before-break replacement.</summary>
         public const int DefaultRotateMinSeconds = 30;
         public const int DefaultRotateMaxSeconds = 120;
-        /// <summary>Queued bytes per connection before the scheduler skips it.</summary>
-        public const int ConnectionQueueLimitBytes = 256 * 1024;
         /// <summary>
-        /// Hard cap per connection, used only when every connection is past <see cref="ConnectionQueueLimitBytes"/>. Right
-        /// after idle or a rotation the TCP connections are cold and drain slowly; dropping there made LiteNet resend whole
-        /// windows on its backed-off timer (3-7 s stalls when parallel downloads started). A short delay recovers at once.
+        /// Hard cap on the bytes waiting in one connection's send queue. What is queued normally is bounded by the route's
+        /// window (StreamRouteProbe, at most 4 MiB); dropping a packet here costs LiteNet a backed-off timeout.
         /// </summary>
-        public const int ConnectionOverflowLimitBytes = 1024 * 1024;
+        public const int ConnectionQueueLimitBytes = 6 * 1024 * 1024;
+        /// <summary>
+        /// Stream routes are not read while LiteNet has this much left to process. Otherwise a slow reader behind the
+        /// tunnel stayed invisible to the sender (Pongs came back at once) while seconds of data piled up.
+        /// </summary>
+        public const int InboundBacklogLimitBytes = 1024 * 1024;
         public const int PingIntervalMs = 1000;
-        /// <summary>Data-driven head-of-line probes per route: at most one outstanding, at most this often (StreamRouteProbe).</summary>
-        public const int ProbeIntervalMs = 50;
-        /// <summary>A route whose probe is unanswered longer than this and StallRttFactor x the best route's RTT is skipped.</summary>
+        /// <summary>A route whose ping is unanswered longer than this and StallRttFactor x the RTT is skipped (StreamRouteProbe).</summary>
         public const double StallFloorMs = 200;
         public const double StallRttFactor = 4;
         /// <summary>A connection that has heard nothing from its peer for this long is closed and replaced.</summary>

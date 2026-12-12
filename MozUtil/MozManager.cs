@@ -149,11 +149,18 @@ namespace MozUtil
             }
         }
 
-        /// <summary>The jitter-tolerant model is also what several interfaces of different delay need (see CombinesInterfaces).</summary>
+        /// <summary>
+        /// The jitter-tolerant model is also what several interfaces of different delay need on servers without route
+        /// scheduling (see CombinesInterfaces). Otherwise such servers are not asked for it on stream routes: they keep it
+        /// engaged all the time, which cut a Wi-Fi MPRoam download from 160 to 20-40 Mbit/s.
+        /// </summary>
         private void ApplyJitterMode()
         {
-            if (MClient is { } client)
-                client.HighJitterPath = _highJitterLink || _roamRelay?.CombinesInterfaces == true;
+            if (MClient is not { } client)
+                return;
+            MZRoamClientRelay? relay = _roamRelay;
+            bool unscheduledStreams = relay is { RouteClass: MPRoamRouteClass.Stream, ServerSchedulesRoutes: false };
+            client.HighJitterPath = relay?.CombinesInterfaces == true || (_highJitterLink && !unscheduledStreams);
         }
 
         private volatile MozUtil.Net.NetworkPathPolicy _pathPolicy = MozUtil.Net.NetworkPathPolicy.FromEnvironment() ?? MozUtil.Net.NetworkPathPolicy.Default;
@@ -383,7 +390,11 @@ namespace MozUtil
                     _roamRelay = relay;
                     relay.CombinesInterfacesChanged += ApplyJitterMode;
                     relay.DeliveredBytes = () => MClient?.DeliveredBytes ?? 0;
-                    relay.RouteClassChanged += routeClass => MClient?.SetReorderTolerantPath(routeClass == MPRoamRouteClass.Stream);
+                    relay.RouteClassChanged += routeClass =>
+                    {
+                        MClient?.SetReorderTolerantPath(routeClass == MPRoamRouteClass.Stream);
+                        ApplyJitterMode();
+                    };
 
                     bool handshaked = await relay.InitializeAndHandshakeAsync(HolePunchingTimeout, CTS.Token);
                     if (!handshaked || relay.LocalRelayEndPoint == null || string.IsNullOrEmpty(relay.ConnectionKey))
@@ -592,6 +603,23 @@ namespace MozUtil
                     ApplyJitterMode();
                     MClient.HighJitterSuggested += (sender, e) => HighJitterSuggested?.Invoke(this, e);
                     MClient.SetReorderTolerantPath(_roamRelay?.RouteClass == MPRoamRouteClass.Stream);
+                    if (udpInfo.udpMode == TransportMode.MZRoam && _roamRelay is { } roamRelay)
+                    {
+                        LiteNetMozClient roamClient = MClient;
+                        roamClient.OutboundPath = roamRelay.OutboundPath;
+                        IPEndPoint relayEndPoint = roamRelay.LocalRelayEndPoint!;
+                        roamRelay.InjectToLiteNet = (data, start, length) =>
+                            roamClient.LiteNetManager?.InjectReceived(data, start, length, relayEndPoint) ?? false;
+                        roamRelay.LiteNetBacklog = () => roamClient.LiteNetManager?.InjectedBacklogBytes ?? 0;
+                        roamRelay.DescribeLiteNet = () => roamClient.LiteNetManager?.FirstPeer is { } peer
+                            ? $"sent={roamClient.LiteNetManager.Statistics.PacketsSent} resent={peer.CongestionRetransmits} (lost {peer.CongestionFastRetransmits}) srtt={peer.SmoothedAckRtt:0}ms"
+                            : string.Empty;
+                        MClient.ServerCapabilitiesReceived += (sender, capabilities) =>
+                        {
+                            roamRelay.ServerSchedulesRoutes = (capabilities & MozProtocolCapabilities.StreamRouteScheduling) != 0;
+                            ApplyJitterMode();
+                        };
+                    }
                     await MClient.Start(udpInfo, stunResult.NATType);
                     //StatusUpdated?.Invoke(this, StatusResult.Disconnected);
                 }
