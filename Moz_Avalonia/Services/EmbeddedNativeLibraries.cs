@@ -3,10 +3,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
+using System.Text;
+using Moz.App.Core.Services;
 
 namespace Moz_Avalonia.Services;
 
@@ -30,21 +31,18 @@ internal static class EmbeddedNativeLibraries
             var names = assembly.GetManifestResourceNames().Where(x => x.StartsWith(Prefix, StringComparison.Ordinal)).ToArray();
             if (names.Length == 0) return;
 
-            var payloads = names.ToDictionary(x => x[Prefix.Length..], x => Read(assembly, x));
-            var directory = Path.Combine(CacheRoot(), "MozVpn", "native", ContentKey(payloads));
+            // The names include the original SHA-256 digests. A library update gets a fresh
+            // directory without having to inflate either library on a cache hit.
+            var key = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", names.Order(StringComparer.Ordinal))));
+            var directory = Path.Combine(CacheRoot(), "MozVpn", "native", Convert.ToHexStringLower(key.AsSpan(0, 8)));
             Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
             var paths = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (file, bytes) in payloads)
+            foreach (var name in names)
             {
+                var file = Path.GetFileName(name);
                 var path = Path.Combine(directory, file);
-                if (!File.Exists(path) || new FileInfo(path).Length != bytes.Length)
-                {
-                    // Write-then-rename so a second instance starting at the same time never loads a partial file.
-                    var temporary = $"{path}.{Environment.ProcessId}.tmp";
-                    File.WriteAllBytes(temporary, bytes);
-                    File.Move(temporary, path, overwrite: true);
-                }
+                EmbeddedBinary.ExtractIfChanged(assembly, name, path);
                 paths[file] = path;
             }
 
@@ -86,27 +84,6 @@ internal static class EmbeddedNativeLibraries
         {
         }
         return NativeLibrary.Load(path);
-    }
-
-    private static byte[] Read(Assembly assembly, string name)
-    {
-        using var stream = assembly.GetManifestResourceStream(name)!;
-        var bytes = new byte[stream.Length];
-        stream.ReadExactly(bytes);
-        return bytes;
-    }
-
-    // A new build with different libraries unpacks into a new folder instead of replacing files a running
-    // older instance has mapped.
-    private static string ContentKey(Dictionary<string, byte[]> payloads)
-    {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var (file, bytes) in payloads.OrderBy(x => x.Key, StringComparer.Ordinal))
-        {
-            hash.AppendData(System.Text.Encoding.UTF8.GetBytes(file));
-            hash.AppendData(bytes);
-        }
-        return Convert.ToHexString(hash.GetHashAndReset())[..16].ToLowerInvariant();
     }
 
     private static string CacheRoot()

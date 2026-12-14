@@ -16,6 +16,7 @@
 
     <ItemGroup>
         <Using Include="Xunit" />
+        <AssemblyMetadata Include="TestRuntimeIdentifier" Value="$(RuntimeIdentifier)" />
     </ItemGroup>
 
     <ItemGroup>

@@ -1,0 +1,37 @@
+<Project>
+    <!-- Use the SDK's own runtime so publishing needs no platform-specific compression tools. -->
+    <UsingTask TaskName="MozGzip" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+        <ParameterGroup>
+            <Source Required="true" />
+            <Destination Required="true" />
+        </ParameterGroup>
+        <Task>
+            <Using Namespace="System.IO.Compression" />
+            <Code Type="Fragment" Language="cs"><![CDATA[
+                var temp = Destination + ".tmp";
+                using (var input = File.OpenRead(Source))
+                using (var output = File.Create(temp))
+                using (var gzip = new GZipStream(output, CompressionLevel.Optimal))
+                    input.CopyTo(gzip);
+                File.Move(temp, Destination);
+            ]]></Code>
+        </Task>
+    </UsingTask>
+
+    <!-- The digest identifies the original bytes, so a warm start can validate the cache without inflating. -->
+    <Target Name="EmbedCompressedResources" BeforeTargets="AssignTargetPaths" Condition="'@(MozCompressedResource)' != ''">
+        <GetFileHash Files="@(MozCompressedResource)" Algorithm="SHA256">
+            <Output TaskParameter="Items" ItemName="_MozHashed" />
+        </GetFileHash>
+        <ItemGroup>
+            <_MozHashed PackedPath="$(IntermediateOutputPath)%(FileHash).gz" />
+        </ItemGroup>
+        <MozGzip Source="%(_MozHashed.FullPath)" Destination="%(_MozHashed.PackedPath)"
+                 Condition="!Exists('%(_MozHashed.PackedPath)')" />
+        <ItemGroup>
+            <EmbeddedResource Include="%(_MozHashed.PackedPath)" WithCulture="false" Type="Non-Resx"
+                              LogicalName="%(_MozHashed.Prefix)/%(_MozHashed.FileHash)/%(_MozHashed.Filename)%(_MozHashed.Extension)" />
+            <FileWrites Include="@(_MozHashed->'%(PackedPath)')" />
+        </ItemGroup>
+    </Target>
+</Project>

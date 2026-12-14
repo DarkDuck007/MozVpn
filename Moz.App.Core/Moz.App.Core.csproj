@@ -10,6 +10,8 @@
         <TargetFrameworks Condition="'$(EnableAndroidTarget)' == 'false' or '$(RuntimeIdentifier)' == 'linux-x64' or '$(RuntimeIdentifier)' == 'win-x64'">net11.0</TargetFrameworks>
         <Nullable>enable</Nullable>
         <RootNamespace>Moz.App.Core</RootNamespace>
+        <!-- The SDK otherwise drops the publisher's RID at this library reference, embedding both TUN kits. -->
+        <IsRidAgnostic Condition="'$(TargetFramework)' == 'net11.0'">false</IsRidAgnostic>
         <EnableTrimAnalyzer Condition="'$(TargetFramework)' == 'net11.0-android'">true</EnableTrimAnalyzer>
         <EnableAotAnalyzer Condition="'$(TargetFramework)' == 'net11.0-android'">true</EnableAotAnalyzer>
     </PropertyGroup>
@@ -18,9 +20,18 @@
         <EmbeddedResource Include="..\MozVpnWPF\ServerList.txt" Link="Resources\ServerList.txt" />
         <EmbeddedResource Include="..\MozVpnWPF\StunList.txt" Link="Resources\StunList.txt" />
         <EmbeddedResource Include="Resources\EasyServers.json" />
-        <EmbeddedResource Include="Resources\Binaries\linux-x64\*" Condition="('$(RuntimeIdentifier)' == 'linux-x64' or '$(RuntimeIdentifier)' == '') and '$(TargetFramework)' == 'net11.0'" />
-        <EmbeddedResource Include="Resources\Binaries\win-x64\*" Condition="('$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == '') and '$(TargetFramework)' == 'net11.0'" />
     </ItemGroup>
+
+    <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
+        <_TunTool Include="Resources\Binaries\linux-x64\sing-box" Condition="'$(RuntimeIdentifier)' == 'linux-x64' or '$(RuntimeIdentifier)' == ''" />
+        <_TunTool Include="Resources\Binaries\win-x64\sing-box.exe;Resources\Binaries\win-x64\wintun.dll" Condition="'$(RuntimeIdentifier)' == 'win-x64' or '$(RuntimeIdentifier)' == ''" />
+        <!-- Let the self-contained .NET bundler compress the entire assembly when available.
+             Precompressing the binaries there causes it to store the rest of the assembly verbatim. -->
+        <MozCompressedResource Include="@(_TunTool)" Prefix="tun"
+                               Condition="'$(Configuration)' == 'Release' and ('$(SelfContained)' != 'true' or '$(MozVpnNativeAot)' == 'true')" />
+        <EmbeddedResource Include="@(_TunTool)" Condition="'@(MozCompressedResource)' == ''" />
+    </ItemGroup>
+    <Import Project="../tools/CompressedResources.targets" />
 
     <ItemGroup>
         <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />

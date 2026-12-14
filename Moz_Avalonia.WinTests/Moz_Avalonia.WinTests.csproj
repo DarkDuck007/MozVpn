@@ -23,6 +23,7 @@
     <Compile Include="..\Moz.App.Core\Services\Vpn\SingBoxConfigBuilder.cs" Link="Linked\SingBoxConfigBuilder.cs" />
     <Compile Include="..\Moz.App.Core\Services\Vpn\WindowsVpnBackend.cs" Link="Linked\WindowsVpnBackend.cs" />
     <Compile Include="..\Moz.App.Core\Services\Vpn\BinaryExtractorService.cs" Link="Linked\BinaryExtractorService.cs" />
+    <Compile Include="..\Moz.App.Core\Services\EmbeddedBinary.cs" Link="Linked\EmbeddedBinary.cs" />
     <Compile Include="..\Moz.App.Core\Services\Vpn\VoMProxyRunner.cs" Link="Linked\VoMProxyRunner.cs" />
     <Compile Include="..\Moz.App.Core\Services\Vpn\WindowsChildProcess.cs" Link="Linked\WindowsChildProcess.cs" />
     <Compile Include="..\Moz.App.Core\Services\DesktopVpnServiceManager.cs" Link="Linked\DesktopVpnServiceManager.cs" />

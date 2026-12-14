@@ -44,6 +44,7 @@
         <EnableAotAnalyzer>true</EnableAotAnalyzer>
         <InvariantGlobalization>false</InvariantGlobalization>
         <StripSymbols>true</StripSymbols>
+        <OptimizationPreference>Size</OptimizationPreference>
     </PropertyGroup>
 
     <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0' and '$(Configuration)' == 'Release'">
@@ -53,6 +54,8 @@
 
     <ItemGroup>
         <AvaloniaResource Include="Assets\**" />
+        <!-- These are loaded via avares://. The Android SDK also picks them up as loose APK assets. -->
+        <AndroidAsset Remove="Assets\**" Condition="'$(TargetFramework)' == 'net11.0-android'" />
     </ItemGroup>
 
     <ItemGroup>
@@ -79,10 +82,11 @@
             Condition="'$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' == 'linux-x64'">
         <ItemGroup>
             <_MozBundledNative Include="@(NativeCopyLocalItems)" Condition="'%(Filename)%(Extension)' == 'libSkiaSharp.so' or '%(Filename)%(Extension)' == 'libHarfBuzzSharp.so'" />
-            <EmbeddedResource Include="@(_MozBundledNative)" LogicalName="native/%(Filename)%(Extension)" WithCulture="false" Type="Non-Resx" />
+            <MozCompressedResource Include="@(_MozBundledNative)" Prefix="native" />
         </ItemGroup>
         <Error Condition="'@(_MozBundledNative->Count())' != '2'" Text="Expected libSkiaSharp.so and libHarfBuzzSharp.so in NativeCopyLocalItems, found: @(_MozBundledNative)" />
     </Target>
+    <Import Project="../tools/CompressedResources.targets" />
 
     <Target Name="RemovePdbsFromPublish" AfterTargets="ComputeFilesToPublish">
         <ItemGroup>

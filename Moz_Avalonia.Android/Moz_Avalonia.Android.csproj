@@ -23,6 +23,7 @@
   <!-- Maximum APK Optimization and Compression -->
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <PublishAot Condition="'$(MozVpnNativeAot)' == 'true'">true</PublishAot>
+    <OptimizationPreference Condition="'$(PublishAot)' == 'true'">Size</OptimizationPreference>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
     <PublishTrimmed>true</PublishTrimmed>
     <TrimMode Condition="'$(PublishAot)' != 'true'">partial</TrimMode>

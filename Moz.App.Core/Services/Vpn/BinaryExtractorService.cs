@@ -254,6 +254,7 @@ public static class BinaryExtractorService
         var asm = Assembly.GetExecutingAssembly();
         var names = asm.GetManifestResourceNames();
         var resourceName =
+            names.FirstOrDefault(n => n.StartsWith("tun/", StringComparison.Ordinal) && n.EndsWith("/" + fallbackSuffix, StringComparison.Ordinal)) ??
             names.FirstOrDefault(n => n.EndsWith(preferredSuffix, StringComparison.OrdinalIgnoreCase)) ??
             names.FirstOrDefault(n => n.EndsWith("." + fallbackSuffix, StringComparison.OrdinalIgnoreCase));
 
@@ -263,30 +264,7 @@ public static class BinaryExtractorService
             throw new FileNotFoundException($"Embedded resource ending with '{preferredSuffix}' was not found in assembly.");
         }
 
-        using var stream = asm.GetManifestResourceStream(resourceName);
-        if (stream == null) return;
-
-        // Compare content, not just length: a rebuilt binary (e.g. a patched sing-box) can keep the same size.
-        if (File.Exists(destinationPath) && new FileInfo(destinationPath).Length == stream.Length)
-        {
-            bool identical;
-            using (var existing = File.OpenRead(destinationPath))
-            {
-                identical = System.Security.Cryptography.SHA256.HashData(existing)
-                    .AsSpan().SequenceEqual(System.Security.Cryptography.SHA256.HashData(stream));
-            }
-            if (identical)
-                return;
-            stream.Position = 0;
-        }
-
-        string tempPath = destinationPath + ".tmp";
-        using (var destStream = File.Create(tempPath))
-        {
-            stream.CopyTo(destStream);
-        }
-
-        File.Move(tempPath, destinationPath, overwrite: true);
-        MozUtil.Logger.Log($"[BinaryExtractor] Extracted {fallbackSuffix} to {destinationPath}");
+        if (EmbeddedBinary.ExtractIfChanged(asm, resourceName, destinationPath))
+            MozUtil.Logger.Log($"[BinaryExtractor] Extracted {fallbackSuffix} to {destinationPath}");
     }
 }
