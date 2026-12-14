@@ -1,0 +1,20 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:models="using:Moz.App.Core.Models"
+             x:Class="Moz_Avalonia.Views.LinkDetailsView"
+             x:DataType="models:LinkStatRow">
+  <!-- Everything about one row of the link table: shown while the pointer is over the row, or after a long press. -->
+  <StackPanel Spacing="4" MinWidth="200" MaxWidth="290" Margin="2">
+    <TextBlock Text="{Binding Label}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" />
+    <ItemsControl ItemsSource="{Binding Details}">
+      <ItemsControl.ItemTemplate>
+        <DataTemplate x:DataType="models:LinkDetail">
+          <Grid ColumnDefinitions="66,*" Margin="0,1">
+            <TextBlock Text="{Binding Name}" FontSize="11" Foreground="{DynamicResource MozMutedBrush}" />
+            <TextBlock Grid.Column="1" Text="{Binding Value}" FontSize="11" TextWrapping="Wrap" />
+          </Grid>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+  </StackPanel>
+</UserControl>

@@ -36,6 +36,10 @@ namespace MozUtil.Net
         public bool HasDefaultRoute6 { get; init; }
         /// <summary>Metric of the best default route (lower wins); <see cref="int.MaxValue"/> when unknown.</summary>
         public int Metric { get; init; } = int.MaxValue;
+        /// <summary>True when the OS reports the network as metered (e.g. cellular data on Android).</summary>
+        public bool IsMetered { get; init; }
+        /// <summary>Platform network handle (Android <c>Network.NetworkHandle</c>); 0 when unused.</summary>
+        public long PlatformHandle { get; init; }
 
         public bool CanReach4 => Address4 != null && HasDefaultRoute4;
         public bool CanReach6 => Address6 != null && HasDefaultRoute6;
@@ -45,11 +49,13 @@ namespace MozUtil.Net
         public bool CanReach(AddressFamily family) => family == AddressFamily.InterNetworkV6 ? CanReach6 : CanReach4;
 
         /// <summary>
-        /// Identifies the interface together with the network it is on: joining another network (a new IPv4 address) makes
-        /// it a new path, because sockets opened on the old one are dead. IPv6 counts only without IPv4, since privacy
-        /// addresses change on the same network.
+        /// Identifies the interface together with the network it is on: joining another network (a new IPv4 address or a
+        /// new Android network handle) makes it a new path, because sockets opened on the old one are dead. IPv6 counts
+        /// only without IPv4, since privacy addresses change on the same network.
         /// </summary>
-        public string Key => Name + "|" + (Address4 ?? Address6);
+        public string Key => PlatformHandle != 0
+            ? $"{Name}|{PlatformHandle}|{Address4 ?? Address6}"
+            : Name + "|" + (Address4 ?? Address6);
 
         public override string ToString() => $"{Name} ({Kind}, {Address4 ?? Address6})";
     }
@@ -78,6 +84,9 @@ namespace MozUtil.Net
     {
         public static List<NetworkPath> Scan()
         {
+            if (NetworkPathPlatform.Current is { } platform)
+                return new List<NetworkPath>(platform.Scan());
+
             var paths = new List<NetworkPath>();
             Dictionary<string, int>? routes4 = null, routes6 = null;
             bool linux = OperatingSystem.IsLinux();

@@ -114,6 +114,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         {
             if (token.Equals(MozUtil.NatUtils.MPRoamRouteTypes.DefaultSelection, StringComparison.OrdinalIgnoreCase)) continue;
             if (MozUtil.NatUtils.MPRoamRouteTypes.Default.Any(t => t.Name.Equals(token, StringComparison.OrdinalIgnoreCase))) continue;
+            if (MozUtil.NatUtils.MPRoamRouteTypes.IsDirectionHost(token)) continue;
             if (token.Contains('=') &&
                 MozUtil.NatUtils.MPRoamEndpoint.TryParse(token.Replace(MozUtil.NatUtils.MPRoamRouteTypes.WebSocketPlaceholder, "/mproam")
                     .Replace(MozUtil.NatUtils.MPRoamRouteTypes.HostPlaceholder, "localhost"), "localhost", 80, false, out _)) continue;
@@ -226,6 +227,8 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     [ObservableProperty] private StatusTone _statusTone = StatusTone.Bad;
     [ObservableProperty] private bool _isConnected;
     [ObservableProperty] private bool _isBusy;
+    /// <summary>The server was lost and is being reconnected. <see cref="IsConnected"/> stays true: the proxy ports stay open.</summary>
+    [ObservableProperty] private bool _isReconnecting;
     [ObservableProperty] private bool _isSystemProxy;
     [ObservableProperty] private string _log = $"{AppIdentity.DisplayName} log";
     [ObservableProperty] private string _latency = "0 ms";
@@ -370,6 +373,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
             }
             _serverStatsSubscribed = false;
             IsConnected = false;
+            IsReconnecting = false;
             IsSystemProxy = false;
             IsBusy = false;
             UdpStatus = "Disconnected";
@@ -465,6 +469,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         {
             case StatusResult.UDPConnected:
                 IsConnected = true;
+                IsReconnecting = false;
                 UdpStatus = "Connected";
                 StatusTone = StatusTone.Good;
                 _connectedAt ??= DateTimeOffset.UtcNow;
@@ -518,7 +523,8 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
             case StatusResult.UDPReconnecting:
                 UdpStatus = status == StatusResult.UDPReconnecting ? "Reconnecting…" : "Connecting…";
                 StatusTone = StatusTone.Pending;
-                if (status == StatusResult.UDPReconnecting)
+                IsReconnecting = status == StatusResult.UDPReconnecting;
+                if (IsReconnecting)
                     Notify($"{Name} interrupted", "The tunnel is trying to reconnect.");
                 UpdateVpnNotification(false);
                 break;
@@ -537,6 +543,8 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
             case StatusResult.UDPDisconnected:
                 UdpStatus = "Disconnected"; IsConnected = false; StatusTone = StatusTone.Bad;
                 if (wasConnected) Notify($"{Name} disconnected", "The UDP tunnel is no longer connected.");
+                else if (!_disconnecting && _manager is not null && ErrorMessage.Length == 0)
+                    ErrorMessage = "The server did not answer. See the log for details.";
                 UpdateVpnNotification(false);
                 _ = DisconnectCoreAsync(); break;
             case StatusResult.HTTPConnected: HttpStatus = "Connected"; break;

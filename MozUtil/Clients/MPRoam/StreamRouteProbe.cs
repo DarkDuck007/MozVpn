@@ -278,14 +278,33 @@ namespace MozUtil.Clients.MPRoam
         private const double MaxLatenessMs = 200;
         private const int FullPacket = 1432;
 
+        /// <summary>
+        /// Own connections that have answered nothing for this long count as gone. When the server's address for one direction
+        /// died in the middle of a download, the server kept sending there for 10 s, until it closed the silent connections.
+        /// </summary>
+        private const double OwnLostMs = 2000;
+
+        /// <summary>Whether a connection meant for this end's data is open and answering; only without one are the others used.</summary>
+        private static bool HasOwn<T>(T[] routes, long now) where T : class, IStreamRoute
+        {
+            foreach (T route in routes)
+                if (route.SendsData && !route.IsClosed && !route.IsDraining &&
+                    route.Probe.UnansweredMs(now) < Math.Max(OwnLostMs, MPRoamProtocol.StallRttFactor * route.Probe.RttMs))
+                    return true;
+            return false;
+        }
+
+        private static bool IsUsable(IStreamRoute route, bool hasOwn) =>
+            !route.IsClosed && !route.IsDraining && (route.SendsData || !hasOwn);
+
         private static double LatestUseful(double bestArrivalMs) => bestArrivalMs + Math.Max(MaxLatenessMs, bestArrivalMs);
 
         /// <summary>Earliest arrival over the routes that are not stalled (whether or not they have room).</summary>
-        private static double BestArrival<T>(T[] routes, int bytes, long now, double bestRtt) where T : class, IStreamRoute
+        private static double BestArrival<T>(T[] routes, int bytes, long now, double bestRtt, bool hasOwn) where T : class, IStreamRoute
         {
             double best = double.MaxValue;
             foreach (T route in routes)
-                if (!route.IsClosed && !route.IsDraining && !route.Probe.IsStalled(now, bestRtt))
+                if (IsUsable(route, hasOwn) && !route.Probe.IsStalled(now, bestRtt))
                     best = Math.Min(best, route.Probe.EstimateArrivalMs(bytes, now));
             return best;
         }
@@ -295,10 +314,11 @@ namespace MozUtil.Clients.MPRoam
         {
             long now = Stopwatch.GetTimestamp();
             double bestRtt = StreamRouteProbe.BestRtt(routes);
-            double best = BestArrival(routes, FullPacket, now, bestRtt);
+            bool hasOwn = HasOwn(routes, now);
+            double best = BestArrival(routes, FullPacket, now, bestRtt, hasOwn);
             foreach (T route in routes)
             {
-                if (route.IsClosed || route.IsDraining || !route.Probe.HasRoom)
+                if (!IsUsable(route, hasOwn) || !route.Probe.HasRoom)
                     continue;
                 if (best == double.MaxValue) // all stalled: better there than nowhere
                     return true;
@@ -317,16 +337,17 @@ namespace MozUtil.Clients.MPRoam
             carrier = null;
             long now = Stopwatch.GetTimestamp();
             double bestRtt = StreamRouteProbe.BestRtt(routes);
-            double latest = LatestUseful(BestArrival(routes, packet.Length, now, bestRtt));
+            double latest = LatestUseful(BestArrival(routes, packet.Length, now, bestRtt, HasOwn(routes, now)));
             // A route can close or start draining between the choice and the send; then choose again.
             for (int attempt = 0; attempt < 3; attempt++)
             {
+                bool hasOwn = HasOwn(routes, now);
                 T? chosen = null;
                 double chosenCost = double.MaxValue;
                 bool skipped = false;
                 foreach (T route in routes)
                 {
-                    if (route.IsClosed || route.IsDraining)
+                    if (!IsUsable(route, hasOwn))
                         continue;
                     double cost = route.Probe.EstimateArrivalMs(packet.Length, now);
                     if (!route.Probe.HasRoom && cost <= latest)
@@ -362,17 +383,31 @@ namespace MozUtil.Clients.MPRoam
 
         private readonly Func<IStreamRoute[]?> _activeRoutes;
         private readonly SendHandler _send;
+        private readonly StreamRouteDemand? _demand;
 
         /// <param name="activeRoutes">The routes while they carry the session's data; null otherwise.</param>
         /// <param name="send">Sends one packet; false = use UDP instead.</param>
-        public StreamRouteOutboundPath(Func<IStreamRoute[]?> activeRoutes, SendHandler send)
+        /// <param name="demand">Told when data has to wait because no route has room.</param>
+        public StreamRouteOutboundPath(Func<IStreamRoute[]?> activeRoutes, SendHandler send, StreamRouteDemand? demand = null)
         {
+            _demand = demand;
             _activeRoutes = activeRoutes;
             _send = send;
         }
 
         public bool IsActive => _activeRoutes() != null;
-        public bool HasRoom => _activeRoutes() is { } routes && StreamRouteScheduler.HasRoom(routes);
+        public bool HasRoom
+        {
+            get
+            {
+                if (_activeRoutes() is not { } routes)
+                    return false;
+                if (StreamRouteScheduler.HasRoom(routes))
+                    return true;
+                _demand?.OnBlocked();
+                return false;
+            }
+        }
 
         public bool TrySend(byte[] data, int start, int length, out INetOutboundRoute? route, out long position)
         {

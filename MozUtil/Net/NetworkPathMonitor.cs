@@ -54,6 +54,9 @@ namespace MozUtil.Net
             }
         }
 
+        /// <summary>Marks the cached snapshot stale so the next <see cref="Current"/> read rescans immediately.</summary>
+        public void Invalidate() => Volatile.Write(ref _scannedAt, 0);
+
         private void Rescan()
         {
             IReadOnlyList<NetworkPath> found;
@@ -72,7 +75,7 @@ namespace MozUtil.Net
                 found = found.Where(p => !_drops.Any(d => d.Hides(p.Name, seconds))).ToArray();
 
             string fingerprint = string.Join(";", found.Select(p =>
-                $"{p.Key},{p.Address6 != null},{p.HasDefaultRoute4},{p.HasDefaultRoute6},{p.Metric},{p.Kind}").OrderBy(s => s, StringComparer.Ordinal));
+                $"{p.Key},{p.Address6 != null},{p.HasDefaultRoute4},{p.HasDefaultRoute6},{p.Metric},{p.Kind},{p.IsMetered},{p.PlatformHandle}").OrderBy(s => s, StringComparer.Ordinal));
             if (fingerprint != _fingerprint)
             {
                 _fingerprint = fingerprint;

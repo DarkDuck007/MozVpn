@@ -14,8 +14,10 @@ namespace MozUtil.Net
         private static volatile bool _refused;
 
         /// <summary>False where interfaces cannot be chosen per socket; connections then use the system's routing.</summary>
-        public static bool IsSupported =>
-            !_refused && !OperatingSystem.IsAndroid() && (OperatingSystem.IsLinux() || OperatingSystem.IsWindows());
+        public static bool IsSupported => !_refused && (
+            NetworkPathPlatform.Current is { } platform
+                ? platform.IsBindingSupported
+                : !OperatingSystem.IsAndroid() && (OperatingSystem.IsLinux() || OperatingSystem.IsWindows()));
 
         /// <summary>
         /// Binds a new, unconnected socket to <paramref name="path"/>. Throws when the interface cannot be used (for example
@@ -23,6 +25,24 @@ namespace MozUtil.Net
         /// </summary>
         public static void Bind(Socket socket, NetworkPath path)
         {
+            Restrict(socket, path);
+            if (NetworkPathPlatform.Current != null || !OperatingSystem.IsWindows())
+                return;
+            IPAddress? address = socket.AddressFamily == AddressFamily.InterNetworkV6 ? path.Address6 : path.Address4;
+            if (address != null) socket.Bind(new IPEndPoint(address, 0));
+        }
+
+        /// <summary>
+        /// Ties the socket to the interface without binding it to an address, for code that binds it itself. Also works on a
+        /// socket that is already in use (not a connected TCP one).
+        /// </summary>
+        public static void Restrict(Socket socket, NetworkPath path)
+        {
+            if (NetworkPathPlatform.Current is { } platform)
+            {
+                platform.Bind(socket, path);
+                return;
+            }
             if (OperatingSystem.IsLinux())
             {
                 const int SolSocket = 1, SoBindToDevice = 25;
@@ -51,12 +71,10 @@ namespace MozUtil.Net
                 {
                     // IPv6 takes the index in host byte order, IPv4 in network byte order.
                     socket.SetSocketOption(SocketOptionLevel.IPv6, (SocketOptionName)Ipv6UnicastIf, path.Index6);
-                    if (path.Address6 != null) socket.Bind(new IPEndPoint(path.Address6, 0));
                 }
                 else
                 {
                     socket.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)IpUnicastIf, IPAddress.HostToNetworkOrder(path.Index4));
-                    if (path.Address4 != null) socket.Bind(new IPEndPoint(path.Address4, 0));
                 }
                 return;
             }

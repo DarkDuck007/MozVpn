@@ -14,24 +14,40 @@ namespace MozUtil
       private readonly NetworkStream tcpClientToClientStream;
       private int _closed;
 
-      public MozLiteNetReliableConnection(ushort _ConnectionID, byte _ChannelID, TcpClient _Client, int _PeerID,
-         ref NetManager LNManager, int MaxOutPackets)
+      public MozLiteNetReliableConnection(ushort _ConnectionID, byte _ChannelID, TcpClient _Client, NetPeer peer,
+         int MaxOutPackets)
       {
          BoundChannelID = _ChannelID;
          ConnectionID = _ConnectionID;
          TcpClientToClient = _Client;
-         PeerID = _PeerID;
+         Peer = peer;
          tcpClientToClientStream = TcpClientToClient.GetStream();
-         LiteNetManager = LNManager;
          MaxOutboundPackets = MaxOutPackets;
       }
 
       private int MaxOutboundPackets { get; set; }
-      private NetManager LiteNetManager { get; }
       public ushort ConnectionID { get; set; }
       public TcpClient TcpClientToClient { get; set; }
       public byte BoundChannelID { get; set; }
-      public int PeerID { get; set; }
+      /// <summary>The peer that carries this stream for its whole life; it is closed when the peer is lost.</summary>
+      internal NetPeer Peer { get; }
+      /// <summary>When it last moved data; it counts as active from the start.</summary>
+      internal long LastActiveMs = Environment.TickCount64;
+      /// <summary>It moves a lot of data at the moment (a download rather than a page request).</summary>
+      internal bool IsHeavy(long now) => now < Volatile.Read(ref _heavyUntilMs);
+      private long _heavyUntilMs, _windowStartMs, _windowBytes;
+
+      /// <summary>Both directions call this without a lock; a lost update does not matter.</summary>
+      internal void NoteTraffic(int bytes)
+      {
+         long now = Environment.TickCount64;
+         LastActiveMs = now;
+         if (now - _windowStartMs >= 1000)
+            (_windowStartMs, _windowBytes) = (now, 0);
+         _windowBytes += bytes;
+         if (_windowBytes >= 128 * 1024)
+            Volatile.Write(ref _heavyUntilMs, now + 2000);
+      }
 
       public void Dispose()
       {
@@ -47,7 +63,6 @@ namespace MozUtil
          var RentedArray = MozStatic.BufferByteArrayPool.Rent(CopyBufferLength + 2);
          MozPacket MPacket = new MozPacket { RawData = RentedArray };
          MPacket.ChannelID = BoundChannelID;
-         MPacket.PeerID = PeerID;
          BitConverter.GetBytes(ConnectionID).CopyTo(MPacket.RawData, 0);
          try
          {
@@ -57,24 +72,10 @@ namespace MozUtil
                {
                   MPacket.StartIndex = 0;
                   MPacket.Length = i + 2;
-                  //await UdpSrv.SendAsync(ReadBuffer, i + 2, ClientRemoteEndpoint);
-                  //DataAvailable?.Invoke(this, MPacket);
-                  if (LiteNetManager.IsRunning)
-                     try
-                     {
-                        await WaitForSendRoomAsync();
-                        //while (LiteNetManager.GetPeerById(MPacket.PeerID).GetPacketsCountInReliableQueue(MPacket.ChannelID, true) > MaxOutboundPackets)
-                        //{
-                        //   System.Threading.Thread.Sleep(1);
-                        //}
-                        //Logger.Log($"Client is sending ({e.Length - 2}) {e.Length} bytes to server Con ID {((MozLiteNetReliableConnection)sender).ConnectionID} channel {e.ChannelID}");
-                        //LiteNetManager.GetPeerById(MPacket.PeerID).Send(MPacket.RawData, MPacket.StartIndex, MPacket.Length, MPacket.ChannelID, DeliveryMethod.ReliableOrdered);
-                        DataAvailable?.Invoke(this, MPacket);
-                     }
-                     catch (Exception ex)
-                     {
-                        Logger.Log(ex.Message + Environment.NewLine + ex.StackTrace);
-                     }
+                  if (PeerLost)
+                     break;
+                  await WaitForSendRoomAsync();
+                  DataAvailable?.Invoke(this, MPacket);
                }
                catch (Exception ex)
                {
@@ -90,6 +91,8 @@ namespace MozUtil
             //Logger.Log(ex.Message + Environment.NewLine + ex.StackTrace);
          }
 
+         if (PeerLost)
+            Abort();
          byte[] CloseConReqBuffer = new byte[4];
          BitConverter.GetBytes(ConnectionID).CopyTo(CloseConReqBuffer, 2);
          MPacket.Length = CloseConReqBuffer.Length;
@@ -114,9 +117,8 @@ namespace MozUtil
       {
          while (Volatile.Read(ref _closed) == 0)
          {
-            NetPeer? peer = LiteNetManager.GetPeerById(PeerID);
-            if (peer == null || peer.ConnectionState != ConnectionState.Connected ||
-                peer.GetPacketsCountInReliableQueue(BoundChannelID, true) <= MaxOutboundPackets)
+            if (PeerLost ||
+                Peer.GetPacketsCountInReliableQueue(BoundChannelID, true) <= MaxOutboundPackets)
                return;
             await Task.Delay(1);
          }
@@ -141,6 +143,7 @@ namespace MozUtil
       /// </summary>
       public void QueueToClient(ArraySegment<byte> data)
       {
+         NoteTraffic(data.Count);
          lock (_toClientLock)
          {
             long written = _toClientWritten;
@@ -224,6 +227,29 @@ namespace MozUtil
             _closeWhenWritten = true;
             if (_toClientPumping)
                return;
+         }
+         Close();
+      }
+
+      private bool PeerLost => Peer.ConnectionState != ConnectionState.Connected;
+
+      /// <summary>
+      /// Closes the local connection with a reset. An orderly close would look like the end of the data to a program that
+      /// was never told how much to expect.
+      /// </summary>
+      public void Abort()
+      {
+         lock (_toClientLock)
+            if (_closeWhenWritten)
+               return; // the server had already sent everything; the local program still gets the rest
+         try
+         {
+            if (Volatile.Read(ref _closed) == 0)
+               TcpClientToClient.Client.Close(0); // TcpClient.Close would send an orderly end first
+         }
+         catch (Exception)
+         {
+            // Already closed.
          }
          Close();
       }

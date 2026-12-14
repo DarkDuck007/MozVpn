@@ -1,5 +1,7 @@
 using System;
+using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
+using MozUtil;
 using MozUtil.Types;
 
 namespace Moz.App.Core.Models;
@@ -24,19 +26,47 @@ public sealed partial class LinkStatRow : ObservableObject
     [ObservableProperty] private string _total = "0";
     [ObservableProperty] private double _rowOpacity = 1;
 
+    /// <summary>The whole row in words for the details card, which the narrow columns cannot show. Updated in place, so an open
+    /// card stays live.</summary>
+    public ObservableCollection<LinkDetail> Details { get; } = new();
+
     public void Update(in LinkStat stat, double seconds)
     {
         Label = stat.Label;
         State = stat.State;
+        double up = 0, down = 0;
         if (_lastTx >= 0 && seconds > 0)
         {
-            Up = Compact(Math.Max(0, stat.TxBytes - _lastTx) / seconds);
-            Down = Compact(Math.Max(0, stat.RxBytes - _lastRx) / seconds);
+            up = Math.Max(0, stat.TxBytes - _lastTx) / seconds;
+            down = Math.Max(0, stat.RxBytes - _lastRx) / seconds;
+            Up = Compact(up);
+            Down = Compact(down);
         }
         _lastTx = stat.TxBytes;
         _lastRx = stat.RxBytes;
         Total = Compact(stat.TxBytes + stat.RxBytes);
         RowOpacity = stat.Active ? 1 : 0.45;
+
+        int count = 0;
+        foreach ((string name, string value) in stat.Details ?? [])
+            SetDetail(count++, name, value);
+        SetDetail(count++, "Received", Amount(stat.RxBytes, down));
+        SetDetail(count++, "Sent", Amount(stat.TxBytes, up));
+        while (Details.Count > count)
+            Details.RemoveAt(Details.Count - 1);
+
+        static string Amount(long total, double rate) =>
+            MozStatic.HumanReadable((ulong)Math.Max(0, total)) + (rate >= 1 ? $" ({MozStatic.HumanReadable((ulong)rate)}/s)" : string.Empty);
+    }
+
+    private void SetDetail(int index, string name, string value)
+    {
+        if (index < Details.Count && Details[index].Name == name)
+            Details[index].Value = value;
+        else if (index < Details.Count)
+            Details[index] = new LinkDetail(name, value);
+        else
+            Details.Add(new LinkDetail(name, value));
     }
 
     /// <summary>At most 4-5 characters: 0, 950, 9.5K, 950K, 9.5M, 950M, 9.5G.</summary>
@@ -54,4 +84,13 @@ public sealed partial class LinkStatRow : ObservableObject
         }
         return (value < 10 ? value.ToString("0.0") : value.ToString("0")) + units[unit];
     }
+}
+
+/// <summary>One line of a link's details card.</summary>
+public sealed partial class LinkDetail : ObservableObject
+{
+    public LinkDetail(string name, string value) => (Name, _value) = (name, value);
+
+    public string Name { get; }
+    [ObservableProperty] private string _value;
 }

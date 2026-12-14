@@ -76,16 +76,7 @@ namespace MozUtil.Clients
 
         private async Task HandleTcpClientAsync(TcpClient tcpClient, CancellationToken token)
         {
-            ushort conId = _client.AllocateConnectionId();
-            byte selectedChannel = 0;
-            
-            lock (_client.ChannelConnectionCount)
-            {
-                short lowest = _client.ChannelConnectionCount.Values.Min();
-                selectedChannel = _client.ChannelConnectionCount.FirstOrDefault(x => x.Value == lowest).Key;
-                _client.ChannelConnectionCount[selectedChannel]++;
-            }
-
+            (NetPeer Peer, byte Channel)? unused = null;
             try
             {
                 // Resolve target hostname/IP
@@ -112,39 +103,24 @@ namespace MozUtil.Clients
                     throw new Exception($"Could not resolve destination hostname {_subTunInfo.DestinationHostName}");
                 }
 
+                NetPeer peer = await _client.WaitForPeerAsync() ?? throw new Exception("No active LiteNet connection.");
+                ushort conId = _client.AllocateConnectionId();
+                byte channel = _client.AcquireChannel(peer);
+                unused = (peer, channel);
+
                 // Send OpenEndToEndCustomPipe command to the server
-                byte[] cmd = ClientCommandUtils.BuildCustomPipeCommand(conId, targetIP, _subTunInfo.DestinationPort, selectedChannel, ProtocolType.Tcp, DeliveryMethod.ReliableOrdered);
-                
-                // Get active peer
-                List<NetPeer> connectedPeers = new List<NetPeer>();
-                _client.LiteNetManager.GetPeersNonAlloc(connectedPeers, ConnectionState.Connected);
-                if (connectedPeers.Count == 0)
-                {
-                    throw new Exception("No active LiteNet connection to signaling server.");
-                }
-                
-                connectedPeers[0].Send(cmd, DeliveryMethod.ReliableUnordered);
+                byte[] cmd = ClientCommandUtils.BuildCustomPipeCommand(conId, targetIP, _subTunInfo.DestinationPort, channel, ProtocolType.Tcp, DeliveryMethod.ReliableOrdered);
+                peer.Send(cmd, DeliveryMethod.ReliableUnordered);
 
-                // Create the reliable connection mapping
-                MozLiteNetReliableConnection con = new MozLiteNetReliableConnection(conId, selectedChannel, tcpClient, 0, ref _client.LiteNetManager, _client.MaxOutboundPackets);
-                con.DataAvailable += _client.Con_DataAvailable;
-                con.ConnectionClosed += _client.Con_ConnectionClosed;
-                
-                lock (_client.Connections)
-                {
-                    _client.Connections.Add(conId, con);
-                }
-
-                await con.StartConnectionAsync();
+                unused = null; // the stream gives it back
+                await _client.RunStreamAsync(conId, channel, tcpClient, peer);
             }
             catch (Exception ex)
             {
                 Logger.Log($"Error setting up TCP connection relay to {_subTunInfo.DestinationHostName}:{_subTunInfo.DestinationPort}: {ex.Message}");
                 tcpClient.Dispose();
-                lock (_client.ChannelConnectionCount)
-                {
-                    _client.ChannelConnectionCount[selectedChannel]--;
-                }
+                if (unused is { } held)
+                    _client.ReleaseChannel(held.Peer, held.Channel);
             }
         }
 
@@ -196,21 +172,24 @@ namespace MozUtil.Clients
             UdpRelaySession? session;
             lock (_lock)
             {
-                _udpSessions.TryGetValue(remoteEP, out session);
+                // Its peer may have been lost while the session was being set up, too late for ForgetUdpSessions.
+                if (_udpSessions.TryGetValue(remoteEP, out session) && session.Peer.ConnectionState != ConnectionState.Connected)
+                {
+                    ForgetUdpSession(session);
+                    session = null;
+                }
             }
 
             if (session == null)
             {
                 // Create a new session/connection for this client source endpoint
                 ushort conId = _client.AllocateConnectionId();
-                byte selectedChannel = 0;
-
-                lock (_client.ChannelConnectionCount)
+                if (_client.ActivePeer is not { } peer) // the nearest: games and calls
                 {
-                    short lowest = _client.ChannelConnectionCount.Values.Min();
-                    selectedChannel = _client.ChannelConnectionCount.FirstOrDefault(x => x.Value == lowest).Key;
-                    _client.ChannelConnectionCount[selectedChannel]++;
+                    Logger.Log("No active LiteNet connection for a UDP session.");
+                    return;
                 }
+                byte selectedChannel = _client.AcquireChannel(peer);
 
                 try
                 {
@@ -240,34 +219,21 @@ namespace MozUtil.Clients
                     // Register custom pipe on server
                     byte[] cmd = ClientCommandUtils.BuildCustomPipeCommand(conId, targetIP, _subTunInfo.DestinationPort, selectedChannel, ProtocolType.Udp, DeliveryMethod.Unreliable);
                     
-                    List<NetPeer> connectedPeers = new List<NetPeer>();
-                    _client.LiteNetManager.GetPeersNonAlloc(connectedPeers, ConnectionState.Connected);
-                    if (connectedPeers.Count == 0)
-                    {
-                        throw new Exception("No active LiteNet connection.");
-                    }
-                    
-                    connectedPeers[0].Send(cmd, DeliveryMethod.ReliableUnordered);
+                    peer.Send(cmd, DeliveryMethod.ReliableUnordered);
 
-                    session = new UdpRelaySession(conId, selectedChannel, remoteEP);
+                    session = new UdpRelaySession(conId, selectedChannel, remoteEP, peer);
                     lock (_lock)
                     {
                         _udpSessions[remoteEP] = session;
                         _udpSessionsByConId[conId] = session;
                     }
                     
-                    lock (_client.UdpRelaySessionsByConID)
-                    {
-                        _client.UdpRelaySessionsByConID[conId] = this;
-                    }
+                    _client.UdpRelaySessionsByConID[conId] = this;
                 }
                 catch (Exception ex)
                 {
                     Logger.Log($"Error setting up UDP session to {_subTunInfo.DestinationHostName}:{_subTunInfo.DestinationPort}: {ex.Message}");
-                    lock (_client.ChannelConnectionCount)
-                    {
-                        _client.ChannelConnectionCount[selectedChannel]--;
-                    }
+                    _client.ReleaseChannel(peer, selectedChannel);
                     return;
                 }
             }
@@ -280,12 +246,7 @@ namespace MozUtil.Clients
             BitConverter.GetBytes(session.ConnectionID).CopyTo(sendBuf, 0);
             Array.Copy(data, 0, sendBuf, 2, data.Length);
 
-            List<NetPeer> peers = new List<NetPeer>();
-            _client.LiteNetManager.GetPeersNonAlloc(peers, ConnectionState.Connected);
-            if (peers.Count > 0)
-            {
-                peers[0].Send(sendBuf, session.ChannelID, DeliveryMethod.Unreliable);
-            }
+            session.Peer.Send(sendBuf, session.ChannelID, DeliveryMethod.Unreliable);
         }
 
         public void HandleIncomingUnreliablePacket(ushort connectionId, byte[] payload)
@@ -330,25 +291,13 @@ namespace MozUtil.Clients
                     _udpSessions.Remove(session.SourceEndpoint);
                     _udpSessionsByConId.Remove(session.ConnectionID);
                     
-                    lock (_client.UdpRelaySessionsByConID)
-                    {
-                        _client.UdpRelaySessionsByConID.Remove(session.ConnectionID);
-                    }
-
-                    lock (_client.ChannelConnectionCount)
-                    {
-                        _client.ChannelConnectionCount[session.ChannelID]--;
-                    }
+                    _client.UdpRelaySessionsByConID.TryRemove(session.ConnectionID, out _);
+                    _client.ReleaseChannel(session.Peer, session.ChannelID);
 
                     // Send close connection packet to server
                     byte[] CloseConReqBuffer = new byte[4];
                     BitConverter.GetBytes(session.ConnectionID).CopyTo(CloseConReqBuffer, 2);
-                    List<NetPeer> connectedPeers = new List<NetPeer>();
-                    _client.LiteNetManager.GetPeersNonAlloc(connectedPeers, ConnectionState.Connected);
-                    if (connectedPeers.Count > 0)
-                    {
-                        connectedPeers[0].Send(CloseConReqBuffer, DeliveryMethod.ReliableUnordered);
-                    }
+                    session.Peer.Send(CloseConReqBuffer, DeliveryMethod.ReliableUnordered);
                 }
             }
         }
@@ -362,22 +311,30 @@ namespace MozUtil.Clients
             _tcpListener?.Stop();
             _udpListener?.Dispose();
 
+            ForgetUdpSessions();
+        }
+
+        /// <summary>
+        /// The server ties each UDP session to the peer that opened it, so a lost peer ends them all. The next datagram from a
+        /// local program opens a new one.
+        /// </summary>
+        internal void ForgetUdpSessions(NetPeer? peer = null)
+        {
             lock (_lock)
             {
-                foreach (var session in _udpSessions.Values)
-                {
-                    lock (_client.ChannelConnectionCount)
-                    {
-                        _client.ChannelConnectionCount[session.ChannelID]--;
-                    }
-                    lock (_client.UdpRelaySessionsByConID)
-                    {
-                        _client.UdpRelaySessionsByConID.Remove(session.ConnectionID);
-                    }
-                }
-                _udpSessions.Clear();
-                _udpSessionsByConId.Clear();
+                foreach (var session in _udpSessions.Values.Where(s => peer == null || ReferenceEquals(s.Peer, peer)).ToArray())
+                    ForgetUdpSession(session);
             }
+        }
+
+        /// <summary>Called under the lock.</summary>
+        private void ForgetUdpSession(UdpRelaySession session)
+        {
+            _udpSessions.Remove(session.SourceEndpoint);
+            _udpSessionsByConId.Remove(session.ConnectionID);
+            _client.ReleaseChannel(session.Peer, session.ChannelID);
+            _client.RememberClosedStream(session.ConnectionID);
+            _client.UdpRelaySessionsByConID.TryRemove(session.ConnectionID, out _);
         }
     }
 
@@ -388,8 +345,12 @@ namespace MozUtil.Clients
         public IPEndPoint SourceEndpoint { get; }
         public DateTime LastActive { get; set; }
 
-        public UdpRelaySession(ushort connectionId, byte channelId, IPEndPoint sourceEndpoint)
+        /// <summary>The peer the server ties this session to.</summary>
+        internal NetPeer Peer { get; }
+
+        internal UdpRelaySession(ushort connectionId, byte channelId, IPEndPoint sourceEndpoint, NetPeer peer)
         {
+            Peer = peer;
             ConnectionID = connectionId;
             ChannelID = channelId;
             SourceEndpoint = sourceEndpoint;

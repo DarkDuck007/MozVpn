@@ -64,7 +64,7 @@ namespace DirtySocksASP
       string? LNConnectionKey;
       public string? ConnectionKey { get { return LNConnectionKey; } }
       readonly Dictionary<int, int> PeerLatencies = new Dictionary<int, int>();
-      volatile Dictionary<ushort, LNConnection?> connections = new Dictionary<ushort, LNConnection?>();
+      readonly ConcurrentDictionary<ushort, LNConnection> connections = new ConcurrentDictionary<ushort, LNConnection>();
       System.Timers.Timer ServerStatsUpdateTimer = new System.Timers.Timer();
       readonly System.Timers.Timer IdleTransportGuardTimer = new(5000) { AutoReset = true };
       List<int> ServerStatsUpdatePeers = new List<int>();
@@ -803,7 +803,8 @@ namespace DirtySocksASP
                         int interval = ClientCommandUtils.ReadServerStatsRequestCommand(RecData, 6);
                         if (interval > 0)
                         {
-                           ServerStatsUpdatePeers.Add(peer.Id);
+                           if (!ServerStatsUpdatePeers.Contains(peer.Id)) // clients ask again after a reconnect
+                              ServerStatsUpdatePeers.Add(peer.Id);
                            ServerStatsUpdateTimer.Interval = interval;
                            ServerStatsUpdateTimer_Elapsed(this, null);
                            ServerStatsUpdateTimer.Start();
@@ -831,16 +832,11 @@ namespace DirtySocksASP
                                      TcpClient tcpCli = new TcpClient();
                                      await tcpCli.ConnectAsync(pipeInfo.IPAddress!, pipeInfo.DestinationPort);
  
-                                     LNConnection Con = new LNConnection(pipeInfo.ConnectionID, pipeInfo.Channel, tcpCli, peer.Id, ref _Server, 100);
+                                     LNConnection Con = new LNConnection(pipeInfo.ConnectionID, pipeInfo.Channel, tcpCli, peer, 100);
                                      Con.BoundChannelID = pipeInfo.Channel;
                                      Con.ConnectionClosed += Con_ConnectionClosed;
                                      Con.DataAvailable += Con_DataAvailable;
-                                     lock (connections)
-                                     {
-                                        connections[pipeInfo.ConnectionID] = Con;
-                                     }
-                                     Interlocked.Increment(ref StaticData._TotalActiveConnections);
-                                     _ = Con.StartConnectionAsync();
+                                     AddStream(Con);
                                      tcs.TrySetResult(Con);
                                   }
                                   catch (Exception ex)
@@ -917,12 +913,10 @@ namespace DirtySocksASP
                         TcpClient Cli = new("127.0.0.1", _mtProtoServer.Port);
                         long StopwatchAfterTicks = Stopwatch.GetTimestamp();
                         StaticData.AddTcpClientCreationDelayTick(StopwatchAfterTicks - StopwatchTicks);
-                        LNConnection Con = new(ConnectionID, channelNumber, Cli, peer.Id, ref _Server, 100);
+                        LNConnection Con = new(ConnectionID, channelNumber, Cli, peer, 100);
                         Con.ConnectionClosed += Con_ConnectionClosed;
                         Con.DataAvailable += Con_DataAvailable;
-                        connections.Add(ConnectionID, Con);
-                        Interlocked.Increment(ref StaticData._TotalActiveConnections);
-                        _ = Con.StartConnectionAsync();
+                        AddStream(Con);
                         SendMtProtoResult(peer, true);
                         break;
                      case ClientCommands.CustomUdpRelay:
@@ -958,9 +952,14 @@ namespace DirtySocksASP
                {
                   // Also covers a close that overtakes the stream's first data packet.
                   _recentlyClosedIds[ConIDToRemove] = DateTime.UtcNow.Ticks;
-                  if (connections.ContainsKey(ConIDToRemove))
+                  if (connections.TryGetValue(ConIDToRemove, out LNConnection? closing))
                   {
-                     connections[ConIDToRemove].Close();
+                     // From another peer: the client lost the one this stream belongs to. An orderly end would make a
+                     // truncated upload look complete.
+                     if (ReferenceEquals(closing.Peer, peer))
+                        closing.Close();
+                     else
+                        closing.Abort();
                   }
                   lock (udpConnections)
                   {
@@ -977,7 +976,7 @@ namespace DirtySocksASP
             }
             else
             {
-               _ = HandlePacketAsync(ConnectionID, channelNumber, RecData[2..], peer.Id);
+               _ = HandlePacketAsync(ConnectionID, channelNumber, RecData[2..], peer);
             }
          }
          catch (Exception ex)
@@ -1029,12 +1028,17 @@ namespace DirtySocksASP
             SendPacket[7] = 0;
          }
       }
-      private async Task HandlePacketAsync(ushort ConnectionID, byte ChannelID, ArraySegment<byte> Data, int PeerID)
+      private async Task HandlePacketAsync(ushort ConnectionID, byte ChannelID, ArraySegment<byte> Data, NetPeer peer)
       {
           try
           {
              if (connections.TryGetValue(ConnectionID, out var con) && con != null)
              {
+                if (!ReferenceEquals(con.Peer, peer))
+                {
+                   con.Abort(); // what the old peer had not delivered is lost, so the stream cannot continue here
+                   return;
+                }
                 await con.SendDataToServerAsync(Data);
              }
              else
@@ -1075,15 +1079,11 @@ namespace DirtySocksASP
                 long StopwatchAfterTicks = Stopwatch.GetTimestamp();
                 StaticData.AddTcpClientCreationDelayTick(StopwatchAfterTicks - StopwatchTicks);
                 //ReliableConnection Con = new ReliableConnection(ConnectionID, Cli, ClientEP, RufConm, KeyHol);
-                LNConnection Con = new LNConnection(ConnectionID, ChannelID, Cli, PeerID, ref _Server, 100);
-                //Logger.Log($"Peer ID: {PeerID}, Connection ID: {ConnectionID}, ChannelID {ChannelID}");
-                //Con.PeerID = PeerID;
+                LNConnection Con = new LNConnection(ConnectionID, ChannelID, Cli, peer, 100);
                 Con.BoundChannelID = ChannelID;
                 Con.ConnectionClosed += Con_ConnectionClosed;
                 Con.DataAvailable += Con_DataAvailable;
-                connections.Add(ConnectionID, Con);
-                Interlocked.Increment(ref StaticData._TotalActiveConnections);
-                _ = Con.StartConnectionAsync();
+                AddStream(Con);
                 await Con.SendDataToServerAsync(Data);
              }
           }
@@ -1097,11 +1097,63 @@ namespace DirtySocksASP
           }
       }
 
+      private void AddStream(LNConnection stream)
+      {
+         connections[stream.ConnectionID] = stream;
+         Interlocked.Increment(ref StaticData._TotalActiveConnections);
+         // The peer may have been lost while the backend connection was being opened.
+         if (stream.Peer.ConnectionState != ConnectionState.Connected)
+            stream.Abort();
+         else
+            _ = stream.StartConnectionAsync();
+      }
+
+      // Streams of lost peers that the client has not been told about yet.
+      private readonly ConcurrentQueue<(ushort Id, byte Channel)> _streamsOfLostPeers = new();
+
+      /// <summary>
+      /// A lost peer takes its streams with it. LiteNet forgets what was not acknowledged, and the next peer gets the same
+      /// id, so streams used to continue there with bytes missing in the middle.
+      /// </summary>
+      private void CloseStreamsOf(NetPeer peer)
+      {
+         int closed = 0;
+         foreach (LNConnection stream in connections.Values)
+         {
+            if (!ReferenceEquals(stream.Peer, peer))
+               continue;
+            _streamsOfLostPeers.Enqueue((stream.ConnectionID, stream.BoundChannelID));
+            stream.Abort();
+            closed++;
+         }
+         LNUdpConnection[] pipes;
+         lock (udpConnections)
+            pipes = udpConnections.Values.Where(p => ReferenceEquals(p.Peer, peer)).ToArray();
+         foreach (LNUdpConnection pipe in pipes)
+            pipe.Close();
+         if (closed > 0)
+            Logger.Log($"Closed {closed} stream(s) of a lost peer.");
+         NetPeer? other;
+         lock (_Peers)
+            other = _Peers.FirstOrDefault(p => p.ConnectionState == ConnectionState.Connected);
+         if (other != null)
+            AnnounceLostStreams(other);
+      }
+
+      /// <summary>Clients built before 2026-12-14 keep their end open across a reconnect and have to be told.</summary>
+      private void AnnounceLostStreams(NetPeer peer)
+      {
+         while (_streamsOfLostPeers.TryDequeue(out var stream))
+         {
+            byte[] close = new byte[4];
+            BitConverter.GetBytes(stream.Id).CopyTo(close, 2);
+            peer.Send(close, stream.Channel, DeliveryMethod.ReliableOrdered);
+         }
+      }
+
       private void Con_DataAvailable(object? sender, MozPacket e)
       {
-         NetPeer? peer = _Server?.GetPeerById(e.PeerID);
-         if (peer == null)
-            return;
+         NetPeer peer = ((LNConnection)sender!).Peer;
 
          bool isClose = e.Length == 4 && BitConverter.ToUInt16(e.RawData, e.StartIndex) == 0;
          if (isClose)
@@ -1131,18 +1183,8 @@ namespace DirtySocksASP
          }
          try
          {
-            if (connections.ContainsKey(e))
-            {
-               connections[e] = null;
-               if (connections.Remove(e))
-               {
-                  Interlocked.Decrement(ref StaticData._TotalActiveConnections);
-               }
-               else
-               {
-                  Logger.Log("ConnectionClosed event was called more than once on a single connection.");
-               }
-            }
+            if (connections.TryRemove(e, out _))
+               Interlocked.Decrement(ref StaticData._TotalActiveConnections);
          }
          catch (Exception ex)
          {
@@ -1165,6 +1207,7 @@ namespace DirtySocksASP
          Interlocked.Exchange(ref _noPeerSinceTicks, 0);
          Logger.Log("LN Peer connected.");
          peer.ReorderTolerantPath = _reorderTolerantPath;
+         AnnounceLostStreams(peer);
          //}
       }
       public void OnPeerDisconnected(NetPeer peer, DisconnectInfo disconnectInfo)
@@ -1180,6 +1223,14 @@ namespace DirtySocksASP
             Interlocked.CompareExchange(ref _noPeerSinceTicks, DateTime.UtcNow.Ticks, 0);
          lock (PeerLatencies) PeerLatencies.Remove(peer.Id);
          PeerProtocols.TryRemove(peer.Id, out _);
+         try
+         {
+            CloseStreamsOf(peer);
+         }
+         catch (Exception ex)
+         {
+            Logger.LogException(ex); // never into LiteNet
+         }
          if (!_isRoamSession)
          {
             _ = Task.Run(async () =>

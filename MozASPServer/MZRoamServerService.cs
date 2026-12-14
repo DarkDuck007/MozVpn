@@ -235,6 +235,7 @@ namespace DirtySocksASP
                 else if (session.StreamCount > 0)
                 {
                     session.CloseSilentStreams();
+                    session.ReportDemand();
                 }
             }
         }
@@ -357,7 +358,7 @@ namespace DirtySocksASP
 
                 session.CapLiteNetMtu = (caps & MozProtocolCapabilities.MPRoamStreamRoutes) != 0;
                 if (session.CapLiteNetMtu)
-                    lnClient.SetOutboundPath(new StreamRouteOutboundPath(session.ActiveStreams, session.SendOnStreams));
+                    lnClient.SetOutboundPath(new StreamRouteOutboundPath(session.ActiveStreams, session.SendOnStreams, session.DownstreamDemand));
                 lnClient.Disposed += (_, _) => RemoveSession(session);
 
                 _sessionsById[sessionId] = session;

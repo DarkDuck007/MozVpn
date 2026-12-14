@@ -10,24 +10,23 @@ namespace DirtySocksASP
    {
       int _closed;
       int MaxOutboundPackets { get; set; }
-      NetManager LiteNetManager { get; set; }
       int CopyBufferLength = 4094;
       public ushort ConnectionID { get; set; }
-      public int PeerID { get; set; }
+      /// <summary>The peer that carries this stream for its whole life; it is closed when the peer is lost.</summary>
+      public NetPeer Peer { get; }
       public TcpClient TcpClientToServer { get; set; }
       public byte BoundChannelID { get; set; }
       NetworkStream tcpClientToServerStream;
       public event EventHandler<ushort>? ConnectionClosed;
       public event EventHandler<MozPacket>? DataAvailable;
-      public LNConnection(ushort _ConnectionID, byte _ChannelID, TcpClient _Client, int _PeerID, ref NetManager LNManager, int MaxOutPackets)
+      public LNConnection(ushort _ConnectionID, byte _ChannelID, TcpClient _Client, NetPeer peer, int MaxOutPackets)
       {
          BoundChannelID = _ChannelID;
          ConnectionID = _ConnectionID;
          TcpClientToServer = _Client;
          TcpClientToServer.NoDelay = true;
-         PeerID = _PeerID;
+         Peer = peer;
          tcpClientToServerStream = TcpClientToServer.GetStream();
-         LiteNetManager = LNManager;
          MaxOutboundPackets = MaxOutPackets;
       }
       public async Task StartConnectionAsync()
@@ -36,7 +35,6 @@ namespace DirtySocksASP
          var RentedArray = MozStatic.BufferByteArrayPool.Rent(CopyBufferLength + 2);
          MozPacket MPacket = new MozPacket() { RawData = RentedArray };
          MPacket.ChannelID = BoundChannelID;
-         MPacket.PeerID = PeerID;
          BitConverter.GetBytes(ConnectionID).CopyTo(MPacket.RawData, 0);
          try
          {
@@ -47,12 +45,6 @@ namespace DirtySocksASP
                {
                   //Console.WriteLine($"Server is sending {i} ({i+2}) bytes to a client Con ID {ConnectionID} channel {BoundChannelID}");
                   MPacket.StartIndex = 0; MPacket.Length = i + 2;
-                  //await UdpSrv.SendAsync(ReadBuffer, i + 2, ClientRemoteEndpoint);
-                  //while (LiteNetManager.GetPeerById(MPacket.PeerID).GetPacketsCountInReliableQueue(MPacket.ChannelID, true) > MaxOutboundPackets)
-                  //{
-                  //   System.Threading.Thread.Sleep(2);
-                  //}
-                  //LiteNetManager.GetPeerById(MPacket.PeerID).Send(MPacket.RawData, MPacket.StartIndex, MPacket.Length, MPacket.ChannelID, DeliveryMethod.ReliableOrdered);
                   await WaitForSendRoomAsync().ConfigureAwait(false);
                   DataAvailable?.Invoke(this, MPacket);
                }
@@ -97,9 +89,8 @@ namespace DirtySocksASP
       {
          while (true)
          {
-            NetPeer? peer = LiteNetManager.GetPeerById(PeerID);
-            if (peer == null || peer.ConnectionState != ConnectionState.Connected ||
-                peer.GetPacketsCountInReliableQueue(BoundChannelID, true) <= SendQueueLimit)
+            if (Peer.ConnectionState != ConnectionState.Connected ||
+                Peer.GetPacketsCountInReliableQueue(BoundChannelID, true) <= SendQueueLimit)
                return;
             await Task.Delay(2).ConfigureAwait(false);
          }
@@ -118,6 +109,23 @@ namespace DirtySocksASP
             this.Close();
          }
       }
+      /// <summary>
+      /// Closes the backend connection with a reset: data is missing, and an orderly close would look like a complete upload.
+      /// </summary>
+      public void Abort()
+      {
+         try
+         {
+            if (Volatile.Read(ref _closed) == 0)
+               TcpClientToServer.Client.Close(0); // TcpClient.Close would send an orderly end first
+         }
+         catch (Exception)
+         {
+            // Already closed.
+         }
+         Close();
+      }
+
       public void Close()
       {
          if (Interlocked.Exchange(ref _closed, 1) != 0)

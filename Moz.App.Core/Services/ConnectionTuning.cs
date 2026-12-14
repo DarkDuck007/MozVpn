@@ -33,7 +33,10 @@ public static class ConnectionTuning
 
     public static void SetPathPolicy(NetworkPathPolicy value)
     {
-        if (PathPolicy.Mode == value.Mode && PathPolicy.Excluded.SetEquals(value.Excluded)) return;
+        if (PathPolicy.Mode == value.Mode &&
+            PathPolicy.AllowMeteredWithUnmetered == value.AllowMeteredWithUnmetered &&
+            PathPolicy.Excluded.SetEquals(value.Excluded))
+            return;
         PathPolicy = value;
         Changed?.Invoke();
     }

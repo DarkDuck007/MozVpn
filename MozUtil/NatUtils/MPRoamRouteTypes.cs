@@ -58,7 +58,8 @@ namespace MozUtil.NatUtils
         /// Turns a selection into server-line route specs, in order, without duplicates. The selection is a list
         /// separated by commas, semicolons or whitespace of: <c>default</c> (every type in <paramref name="types"/>),
         /// a type name (<c>wss</c>, <c>tcp993</c>), or a raw spec (<c>tcp=8443</c>, <c>ws=wss://edge/mproam@sni=..</c>).
-        /// Empty means <c>default</c>.
+        /// <c>up=host</c> and <c>down=host</c> are not routes: they open the upstream / downstream connections of all routes
+        /// at that address (<see cref="MPRoamEndpoint.SplitByDirection"/>). No routes means <c>default</c>.
         /// </summary>
         /// <param name="webSocket">Replaces <c>{ws}</c>: a path such as <c>/mproam</c> or a full ws:// / wss:// URL.</param>
         /// <param name="host">Replaces <c>{host}</c>; specs that need it are skipped when it is empty.</param>
@@ -70,6 +71,8 @@ namespace MozUtil.NatUtils
             var tokens = string.IsNullOrWhiteSpace(selection)
                 ? new[] { DefaultSelection }
                 : selection.Split(new[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.All(IsDirectionHost))
+                tokens = tokens.Prepend(DefaultSelection).ToArray();
 
             foreach (string token in tokens)
             {
@@ -107,6 +110,11 @@ namespace MozUtil.NatUtils
                     specs.Add(spec);
             }
         }
+
+        /// <summary>Whether a selection entry is <c>up=host</c> or <c>down=host</c>.</summary>
+        public static bool IsDirectionHost(string token) =>
+            (token.StartsWith("up=", StringComparison.OrdinalIgnoreCase) || token.StartsWith("down=", StringComparison.OrdinalIgnoreCase)) &&
+            Uri.CheckHostName(token[(token.IndexOf('=') + 1)..].Trim('[', ']')) != UriHostNameType.Unknown;
 
         /// <summary>The TCP ports of <see cref="Default"/> (for server setup and docs).</summary>
         public static IEnumerable<int> DefaultTcpPorts() =>

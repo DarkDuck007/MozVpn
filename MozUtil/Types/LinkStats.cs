@@ -1,4 +1,7 @@
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using MozUtil.Net;
 
 namespace MozUtil.Types
 {
@@ -16,8 +19,11 @@ namespace MozUtil.Types
         public long RxBytes;
         /// <summary>False for rows that are winding down or idle (dimmed in the UI).</summary>
         public bool Active;
+        /// <summary>Everything known about the link, in words, for the details card; null = nothing beyond the columns.</summary>
+        public (string Name, string Value)[]? Details;
 
-        public LinkStat(string key, string label, string state, long txBytes, long rxBytes, bool active = true)
+        public LinkStat(string key, string label, string state, long txBytes, long rxBytes, bool active = true,
+            (string Name, string Value)[]? details = null)
         {
             Key = key;
             Label = label;
@@ -25,7 +31,30 @@ namespace MozUtil.Types
             TxBytes = txBytes;
             RxBytes = rxBytes;
             Active = active;
+            Details = details;
         }
+
+        /// <summary>"wlan1 (Wi-Fi), 192.168.1.5"; who picks the interface when none is known.</summary>
+        internal static string DescribeNetwork(NetworkPath? path, AddressFamily family = AddressFamily.InterNetwork)
+        {
+            if (path == null)
+                return "Chosen by the system";
+            string kind = path.Kind switch
+            {
+                NetworkPathKind.WiFi => " (Wi-Fi)",
+                NetworkPathKind.Ethernet => " (Ethernet)",
+                NetworkPathKind.Cellular => " (cellular)",
+                NetworkPathKind.UsbTethering => " (USB tethering)",
+                NetworkPathKind.Tunnel => " (tunnel)",
+                _ => string.Empty
+            };
+            IPAddress? address = family == AddressFamily.InterNetworkV6 ? path.Address6 : path.Address4;
+            return path.Name + kind + (address == null ? string.Empty : ", " + address);
+        }
+
+        /// <summary>The address without the IPv4-in-IPv6 notation of dual-mode sockets.</summary>
+        internal static string DescribeEndPoint(IPEndPoint endPoint) =>
+            (endPoint.Address.IsIPv4MappedToIPv6 ? new IPEndPoint(endPoint.Address.MapToIPv4(), endPoint.Port) : endPoint).ToString();
     }
 
     /// <summary>Left column: the UDP side. Right column: stream connections (MPRoam) or LiteNet channels.</summary>

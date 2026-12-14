@@ -4,6 +4,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
+using Moz.App.Core.Models;
 using Moz.App.Core.ViewModels;
 
 namespace Moz_Avalonia.Views;
@@ -34,6 +35,16 @@ public partial class EasyModeView : UserControl
     {
         if (e.Source is Visual source && source.FindAncestorOfType<ScrollBar>(includeSelf: true) is not null) return;
         if (DataContext is MainViewModel viewModel) viewModel.Easy.ToggleLinkStatsCommand.Execute(null);
+    }
+
+    /// <summary>Touch has no hover: a long press on a row opens the same details, until the next tap.</summary>
+    private void OnLinkAreaHolding(object? sender, HoldingRoutedEventArgs e)
+    {
+        if (e.HoldingState != HoldingState.Started || sender is not Control area ||
+            e.Source is not StyledElement { DataContext: LinkStatRow row }) return;
+        e.Handled = true;
+        // Anchored to the table, because the row itself can disappear while the details are open.
+        new Flyout { Content = new LinkDetailsView { DataContext = row }, Placement = PlacementMode.Top }.ShowAt(area);
     }
 
     private void OnOpenBrowserClick(object? sender, RoutedEventArgs e)

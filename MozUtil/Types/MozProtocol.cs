@@ -38,7 +38,13 @@ namespace MozUtil.Types
       /// route where it should arrive first. Older servers give all routes equal turns, which makes small responses wait
       /// for the slowest interface, so the client uses several interfaces with them only during large transfers.
       /// </summary>
-      StreamRouteScheduling = 1 << 7
+      StreamRouteScheduling = 1 << 7,
+      /// <summary>
+      /// MPRoam, in the Hello of one stream connection (not a property of the session): this connection is for upstream or
+      /// for downstream data only. A server that keeps to it answers with a Direction frame; older ones ignore the bits.
+      /// </summary>
+      StreamRouteUpOnly = 1 << 8,
+      StreamRouteDownOnly = 1 << 9
    }
 
    public static class MozProtocol

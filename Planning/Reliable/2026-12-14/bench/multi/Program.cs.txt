@@ -1,0 +1,32 @@
+// One /InitLN session, N LiteNet peers on sockets of their own; one download per peer (stream ids unique in the session).
+using System.Net; using System.Net.Sockets; using System.Buffers.Binary; using LiteNetLib; using MozUtil;
+int n = int.Parse(args[0]); int secs = 8;
+var probe = new UdpClient(new IPEndPoint(IPAddress.Any, 0)); int port = ((IPEndPoint)probe.Client.LocalEndPoint).Port; probe.Dispose();
+byte[] body = MozStatic.SerializePunchInfo(new STUN.STUNQueryResult { PublicEndPoint = new IPEndPoint(IPAddress.Parse("10.1.0.2"), port), NATType = STUN.STUNNATType.OpenInternet }, 10000);
+var http = new HttpClient(); var req = new HttpRequestMessage(HttpMethod.Post, "http://10.1.0.1:6889/InitLN") { Content = new ByteArrayContent(body) };
+var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+byte[] buf = new byte[4096]; var st = await resp.Content.ReadAsStreamAsync(); int got = await st.ReadAsync(buf);
+var info = MozStatic.DeserializeUdpConnectionInfo(buf[..got], 1);
+Console.WriteLine($"session at {info.ipAddress}:{info.Port}");
+var ps = new P[n];
+for (int i = 0; i < n; i++) { ps[i] = new P((ushort)(100 + i)); ps[i].Start(i == 0 ? port : 0, new IPEndPoint(info.ipAddress, info.Port), info.ConnectionKey); }
+await Task.Delay(3000); long[] a = ps.Select(p => p.Bytes).ToArray(); await Task.Delay(secs * 1000);
+for (int i = 0; i < n; i++) Console.WriteLine($"peer {i}: connected={ps[i].Up} {(ps[i].Bytes - a[i]) * 8 / 1e6 / secs:F1} Mbit/s, foreign packets {ps[i].Foreign}, wrong bytes {ps[i].Bad}");
+Console.WriteLine($"TOTAL {n} peers: {ps.Select((p, i) => p.Bytes - a[i]).Sum() * 8 / 1e6 / secs:F1} Mbit/s");
+Environment.Exit(0);
+class P : INetEventListener {
+    readonly ushort id; NetManager m; int step; readonly List<byte> acc = new(); ulong next; public long Bytes; public int Foreign, Bad; public bool Up;
+    public P(ushort i) { id = i; }
+    public void Start(int port, IPEndPoint ep, string key) { m = new NetManager(this) { ChannelsCount = 16, UnsyncedEvents = true, AutoRecycle = true, UpdateTime = 1, DisconnectTimeout = 20000, PingInterval = 5000 }; m.Start(port); m.Connect(ep, key); }
+    void Send(NetPeer p, byte[] d) { byte[] b = new byte[d.Length + 2]; BitConverter.GetBytes(id).CopyTo(b, 0); d.CopyTo(b, 2); p.Send(b, 3, DeliveryMethod.ReliableOrdered); }
+    public void OnPeerConnected(NetPeer p) { Up = true; Send(p, new byte[] { 5, 1, 0 }); }
+    public void OnNetworkReceive(NetPeer p, NetPacketReader r, byte ch, DeliveryMethod dm) {
+        byte[] d = r.GetRemainingBytes(); if (d.Length < 2) return; ushort c = BitConverter.ToUInt16(d, 0); if (c == 0) return; if (c != id) { Foreign++; return; }
+        for (int i = 2; i < d.Length; i++) acc.Add(d[i]);
+        if (step == 0 && acc.Count >= 2) { acc.RemoveRange(0, 2); step = 1; Send(p, new byte[] { 5, 1, 0, 1, 127, 0, 0, 1, 8001 >> 8, 8001 & 255 }); }
+        if (step == 1 && acc.Count >= 22) { acc.RemoveRange(0, acc[3] == 4 ? 22 : 10); step = 2; }
+        if (step == 2) { var a = acc.ToArray(); int k = a.Length / 8 * 8; for (int i = 0; i < k; i += 8) { ulong v = BinaryPrimitives.ReadUInt64BigEndian(a.AsSpan(i)); if (v != next) Bad++; next = v + 1; } acc.RemoveRange(0, k); Bytes += k; }
+    }
+    public void OnPeerDisconnected(NetPeer p, DisconnectInfo i) { Up = false; } public void OnNetworkError(IPEndPoint e, SocketError s) { }
+    public void OnNetworkReceiveUnconnected(IPEndPoint e, NetPacketReader r, UnconnectedMessageType t) { } public void OnNetworkLatencyUpdate(NetPeer p, int l) { } public void OnConnectionRequest(ConnectionRequest r) { }
+}

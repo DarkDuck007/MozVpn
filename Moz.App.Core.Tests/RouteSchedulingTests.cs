@@ -14,6 +14,7 @@ public sealed class RouteSchedulingTests
         public int Id { get; init; }
         public bool IsClosed { get; set; }
         public bool IsDraining { get; set; }
+        public bool SendsData { get; set; } = true;
         public int QueuedBytes => 0;
         public long LastReceiveTimestamp => 0;
         public int DataPackets;
@@ -103,6 +104,40 @@ public sealed class RouteSchedulingTests
         Assert.Same(other.Probe, carrier);
         Assert.True(StreamRouteScheduler.TrySend([stalled], Packet, out carrier));
         Assert.Same(stalled.Probe, carrier);
+    }
+
+    [Fact]
+    public void Data_borrows_the_other_direction_once_its_own_connections_went_silent()
+    {
+        FakeRoute up = Route(1, 80), down = Route(2, 5);
+        down.SendsData = false;
+        up.Probe.OnDataQueued(1400);
+        up.Probe.OnPingSent(Stopwatch.GetTimestamp() - Ticks(1000)); // a stall, not an end
+        Assert.True(StreamRouteScheduler.TrySend([up, down], Packet, out _));
+        Assert.Equal((1, 0), (up.DataPackets, down.DataPackets));
+
+        FakeRoute dead = Route(3, 80);
+        dead.Probe.OnDataQueued(1400);
+        dead.Probe.OnPingSent(Stopwatch.GetTimestamp() - Ticks(2500));
+        Assert.True(StreamRouteScheduler.HasRoom<IStreamRoute>([dead, down]));
+        Assert.True(StreamRouteScheduler.TrySend([dead, down], Packet, out _));
+        Assert.Equal((0, 1), (dead.DataPackets, down.DataPackets));
+    }
+
+    [Fact]
+    public void Data_stays_on_the_connections_of_its_direction_while_one_is_open()
+    {
+        FakeRoute up = Route(1, 80), down = Route(2, 5);
+        down.SendsData = false;
+        FakeRoute[] routes = [up, down];
+        for (int i = 0; i < 100; i++)
+            Assert.True(StreamRouteScheduler.TrySend(routes, Packet, out _)); // also past the window
+        Assert.Equal((100, 0), (up.DataPackets, down.DataPackets));
+        Assert.False(StreamRouteScheduler.HasRoom(routes));
+        up.IsClosed = true; // nothing else left: better there than nowhere
+        Assert.True(StreamRouteScheduler.HasRoom(routes));
+        Assert.True(StreamRouteScheduler.TrySend(routes, Packet, out _));
+        Assert.Equal(1, down.DataPackets);
     }
 
     [Fact]

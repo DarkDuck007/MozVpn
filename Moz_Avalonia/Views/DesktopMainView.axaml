@@ -182,7 +182,7 @@
                       <StackPanel>
                         <TextBlock Text="MPRoam route types, in rotation order" Classes="muted" />
                         <TextBox Text="{Binding StreamRoutes}" PlaceholderText="default (wss, TCP 993 123 554 4381 5004 7070 8554)"
-                                 ToolTip.Tip="Each new stream connection takes the next type, whether the last one failed or connected. Empty or 'default' = the built-in list. Otherwise names (wss, tcp993, ...) or specs (tcp=8443, ws=wss://host/path) separated by spaces or commas." />
+                                 ToolTip.Tip="Each new stream connection takes the next type, whether the last one failed or connected. Empty or 'default' = the built-in list. Otherwise names (wss, tcp993, ...) or specs (tcp=8443, ws=wss://host/path) separated by spaces or commas. For a server with two addresses, up=ADDRESS and down=ADDRESS open the upstream and downstream connections there." />
                       </StackPanel>
                       <TextBlock Text="TCP/WebSocket connection rotation (s, random in range; max 0 = off)" Classes="muted" TextWrapping="Wrap" />
                       <Grid ColumnDefinitions="*,Auto,*" ColumnSpacing="8">

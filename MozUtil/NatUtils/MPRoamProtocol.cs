@@ -1,7 +1,9 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using MozUtil.Types;
 
 namespace MozUtil.NatUtils
 {
@@ -23,7 +25,26 @@ namespace MozUtil.NatUtils
         Mode = 1,
         Ping = 2,
         Pong = 3,
-        Drain = 4
+        Drain = 4,
+        /// <summary>
+        /// Server to client, first frame after the HelloAck: the server keeps to the <see cref="MPRoamDirection"/> that the
+        /// Hello asked for. Older servers never send it and use every connection both ways.
+        /// </summary>
+        Direction = 5,
+        /// <summary>
+        /// Server to client, once a second while it applies: the share of that second (percent) in which downstream data
+        /// waited because every downstream connection was busy. The client opens the connections, so it decides.
+        /// </summary>
+        Limited = 6
+    }
+
+    /// <summary>Which way a stream connection carries data, as seen by the client. Control frames go both ways on every one.</summary>
+    public enum MPRoamDirection : byte
+    {
+        /// <summary>Older client or server, or a pool of one connection.</summary>
+        Both = 0,
+        Up = 1,
+        Down = 2
     }
 
     /// <summary>
@@ -45,6 +66,48 @@ namespace MozUtil.NatUtils
         public string Path { get; init; } = "/mproam";
         /// <summary>TLS only: accept any certificate (self-signed test servers, IP-only edges).</summary>
         public bool AllowInsecureTls { get; init; }
+        /// <summary>
+        /// Up or Down: only connections of that direction are opened here (a server with two addresses, one for each way).
+        /// </summary>
+        public MPRoamDirection Direction { get; init; }
+
+        public bool Serves(MPRoamDirection direction) =>
+            Direction == MPRoamDirection.Both || direction == MPRoamDirection.Both || Direction == direction;
+
+        /// <summary>
+        /// Splits every endpoint that serves both directions into one for upstream and one for downstream connections, dialled
+        /// at <paramref name="upHost"/> and <paramref name="downHost"/>. An empty host keeps the endpoint's own. Port, path, Host
+        /// header and SNI stay, so a certificate for the original name still matches.
+        /// </summary>
+        public static List<MPRoamEndpoint> SplitByDirection(IEnumerable<MPRoamEndpoint> endpoints, string? upHost, string? downHost)
+        {
+            var result = new List<MPRoamEndpoint>();
+            bool split = !string.IsNullOrWhiteSpace(upHost) || !string.IsNullOrWhiteSpace(downHost);
+            foreach (MPRoamEndpoint endpoint in endpoints)
+            {
+                if (!split || endpoint.Direction != MPRoamDirection.Both)
+                {
+                    result.Add(endpoint);
+                    continue;
+                }
+                result.Add(endpoint.For(MPRoamDirection.Up, upHost));
+                result.Add(endpoint.For(MPRoamDirection.Down, downHost));
+            }
+            return result;
+        }
+
+        private MPRoamEndpoint For(MPRoamDirection direction, string? host) => new MPRoamEndpoint
+        {
+            Kind = Kind,
+            Tls = Tls,
+            ConnectHost = string.IsNullOrWhiteSpace(host) ? ConnectHost : host!.Trim().Trim('[', ']'),
+            Port = Port,
+            HostHeader = HostHeader,
+            Sni = Sni,
+            Path = Path,
+            AllowInsecureTls = AllowInsecureTls,
+            Direction = direction
+        };
 
         public override string ToString()
         {
@@ -63,6 +126,7 @@ namespace MozUtil.NatUtils
         /// <item><c>ws=ws://host[:port]/path</c> or <c>ws=wss://...</c>, optionally followed by
         /// <c>@host=&lt;Host header&gt;</c>, <c>@sni=&lt;SNI&gt;</c> and <c>@insecure</c></item>
         /// <item><c>ws=/path</c>: WebSocket on the server's own host and HTTP port</item>
+        /// <item>either kind followed by <c>@dir=up</c> or <c>@dir=down</c>: only for connections of that direction</item>
         /// </list>
         /// </summary>
         public static bool TryParse(string spec, string defaultHost, int defaultHttpPort, bool defaultTls, out MPRoamEndpoint endpoint)
@@ -77,6 +141,22 @@ namespace MozUtil.NatUtils
             string key = spec[..eq].Trim().ToLowerInvariant();
             string value = spec[(eq + 1)..].Trim();
 
+            if (key is not ("tcp" or "ws"))
+                return false;
+
+            string[] parts = value.Split('@');
+            value = parts[0];
+            MPRoamDirection direction = MPRoamDirection.Both;
+            for (int i = 1; i < parts.Length; i++)
+            {
+                if (!parts[i].StartsWith("dir=", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string way = parts[i][4..].Trim();
+                if (way.Equals("up", StringComparison.OrdinalIgnoreCase)) direction = MPRoamDirection.Up;
+                else if (way.Equals("down", StringComparison.OrdinalIgnoreCase)) direction = MPRoamDirection.Down;
+                else return false;
+            }
+
             if (key == "tcp")
             {
                 string host = defaultHost;
@@ -89,17 +169,13 @@ namespace MozUtil.NatUtils
                 }
                 if (!int.TryParse(portText, out int port) || port is <= 0 or > 65535 || string.IsNullOrWhiteSpace(host))
                     return false;
-                endpoint = new MPRoamEndpoint { Kind = MPRoamRouteKind.Tcp, ConnectHost = host, Port = port };
+                endpoint = new MPRoamEndpoint { Kind = MPRoamRouteKind.Tcp, ConnectHost = host, Port = port, Direction = direction };
                 return true;
             }
 
-            if (key != "ws")
-                return false;
-
             string? hostOverride = null, sniOverride = null;
             bool insecure = false;
-            string[] parts = value.Split('@');
-            string url = parts[0];
+            string url = value;
             for (int i = 1; i < parts.Length; i++)
             {
                 string opt = parts[i];
@@ -121,7 +197,8 @@ namespace MozUtil.NatUtils
                     HostHeader = hostOverride ?? defaultHost,
                     Sni = sniOverride ?? hostOverride ?? defaultHost,
                     Path = url,
-                    AllowInsecureTls = insecure
+                    AllowInsecureTls = insecure,
+                    Direction = direction
                 };
                 return true;
             }
@@ -140,7 +217,8 @@ namespace MozUtil.NatUtils
                 HostHeader = hostHeader,
                 Sni = sniOverride ?? StripPort(hostOverride) ?? dialHost,
                 Path = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery,
-                AllowInsecureTls = insecure
+                AllowInsecureTls = insecure,
+                Direction = direction
             };
             return true;
         }
@@ -177,8 +255,14 @@ namespace MozUtil.NatUtils
         /// <summary>Stream connections kept up, spread over the route types in rotation (MPRoamRouteTypes).</summary>
         public const int DefaultConnectionCount = 8;
         /// <summary>
+        /// Every other connection carries upstream data only, the rest downstream data only (<see cref="MPRoamDirection"/>).
+        /// A direction limited by the speed of its connections gets more of them, up to this many per interface
+        /// (StreamRouteGrowth).
+        /// </summary>
+        public const int MaxConnectionsPerDirection = 16;
+        /// <summary>
         /// Too-slow check: a connection whose data rate (both directions) over the last <see cref="SlowWindowSeconds"/>
-        /// is below <see cref="SlowFraction"/> of the fair share (total of the judged connections / their count) is
+        /// is below <see cref="SlowFraction"/> of the fair share (total of the judged connections / their count) of its direction is
         /// drained and replaced by the next route type. Judged only once it is that old, with at least two judged
         /// connections and a fair share of at least <see cref="SlowMinShareBytesPerSecond"/> (idle sessions say nothing).
         /// </summary>
@@ -210,6 +294,22 @@ namespace MozUtil.NatUtils
         public const int DeadAfterMs = 5000;
         public const int HelloTimeoutMs = 10000;
 
+        /// <summary>How a stream connection's Hello asks for its direction.</summary>
+        public static MozProtocolCapabilities DirectionCapability(MPRoamDirection direction) => direction switch
+        {
+            MPRoamDirection.Up => MozProtocolCapabilities.StreamRouteUpOnly,
+            MPRoamDirection.Down => MozProtocolCapabilities.StreamRouteDownOnly,
+            _ => MozProtocolCapabilities.None
+        };
+
+        public static MPRoamDirection ReadDirection(MozProtocolCapabilities helloCapabilities) =>
+            (helloCapabilities & (MozProtocolCapabilities.StreamRouteUpOnly | MozProtocolCapabilities.StreamRouteDownOnly)) switch
+            {
+                MozProtocolCapabilities.StreamRouteUpOnly => MPRoamDirection.Up,
+                MozProtocolCapabilities.StreamRouteDownOnly => MPRoamDirection.Down,
+                _ => MPRoamDirection.Both
+            };
+
         public static void WriteDataHeader(Span<byte> destination, byte typeMask)
         {
             destination[0] = (byte)(RawTypeStreamData ^ typeMask);
@@ -225,6 +325,8 @@ namespace MozUtil.NatUtils
             switch (kind)
             {
                 case MPRoamControlKind.Mode:
+                case MPRoamControlKind.Direction:
+                case MPRoamControlKind.Limited:
                     destination[2] = (byte)value;
                     return 3;
                 case MPRoamControlKind.Ping:
@@ -246,6 +348,8 @@ namespace MozUtil.NatUtils
             switch (kind)
             {
                 case MPRoamControlKind.Mode:
+                case MPRoamControlKind.Direction:
+                case MPRoamControlKind.Limited:
                     if (frame.Length < 3) return false;
                     value = frame[2];
                     return true;

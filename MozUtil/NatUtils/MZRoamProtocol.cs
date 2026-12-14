@@ -18,6 +18,9 @@ namespace MozUtil.NatUtils
         public string? Alias { get; init; }
         /// <summary>MPRoam stream route specs (<c>tcp=</c> / <c>ws=</c> parameters), resolved by <see cref="MPRoamEndpoint.TryParse"/>.</summary>
         public IReadOnlyList<string> StreamRouteSpecs { get; init; } = Array.Empty<string>();
+        /// <summary>Addresses for the upstream / downstream stream connections (<c>up=</c> / <c>down=</c>); see <see cref="MPRoamEndpoint.SplitByDirection"/>.</summary>
+        public string? StreamUpHost { get; init; }
+        public string? StreamDownHost { get; init; }
         /// <summary>MPRoam stream connections in total (0 = default).</summary>
         public int StreamConnectionCount { get; init; }
         /// <summary>MPRoam stream connection lifetime in seconds (0 = never rotate).</summary>
@@ -387,6 +390,7 @@ namespace MozUtil.NatUtils
             int intervalSeconds = DefaultIntervalSeconds;
             string? alias = null;
             var streamRoutes = new List<string>();
+            string? upHost = null, downHost = null;
             int streamConnections = 0;
             int rotateMin = -1, rotateMax = -1;
 
@@ -427,6 +431,10 @@ namespace MozUtil.NatUtils
                     else if ((key.Equals("tcp", StringComparison.OrdinalIgnoreCase) || key.Equals("ws", StringComparison.OrdinalIgnoreCase)) &&
                              !string.IsNullOrWhiteSpace(val))
                         streamRoutes.Add(key.ToLowerInvariant() + "=" + val);
+                    else if (key.Equals("up", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(val))
+                        upHost = val;
+                    else if (key.Equals("down", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(val))
+                        downHost = val;
                     else if (key.Equals("conns", StringComparison.OrdinalIgnoreCase) && int.TryParse(val, out int sc) && sc > 0)
                         streamConnections = sc;
                     else if (key.Equals("rotate", StringComparison.OrdinalIgnoreCase))
@@ -463,6 +471,8 @@ namespace MozUtil.NatUtils
                 RoamIntervalSeconds = intervalSeconds,
                 Alias = alias,
                 StreamRouteSpecs = streamRoutes,
+                StreamUpHost = upHost,
+                StreamDownHost = downHost,
                 StreamConnectionCount = streamConnections,
                 StreamRotateMinSeconds = rotateMin,
                 StreamRotateMaxSeconds = rotateMax

@@ -86,6 +86,27 @@ namespace MozUtil.Clients
         private long _returnedToPreferredTicks;
         private readonly InterfaceCombiner _combiner = new(); // route control thread only
         private long _lastSeveralInterfacesTicks;
+        private IDisposable? _secondaryDemand;
+
+        private void UpdateSecondaryNetworkDemand()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+            NetworkPathPolicy policy = _paths.Policy;
+            bool want = policy.Mode == NetworkPathMode.All && policy.AllowMeteredWithUnmetered;
+            lock (_linksLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                    want = false;
+                if (want && _secondaryDemand == null)
+                    _secondaryDemand = NetworkPathDemand.Acquire();
+                else if (!want && _secondaryDemand != null)
+                {
+                    _secondaryDemand.Dispose();
+                    _secondaryDemand = null;
+                }
+            }
+        }
 
         /// <summary>Interfaces UDP may use that can reach the server's address family, preferred first.</summary>
         private List<NetworkPath> UdpPaths() =>
@@ -139,6 +160,7 @@ namespace MozUtil.Clients
         /// <summary>Route control thread, every 50 ms: keeps UDP on an allowed, answering interface, the preferred one if possible.</summary>
         private void ManageLinks(long now)
         {
+            UpdateSecondaryNetworkDemand();
             lock (_linksLock)
             {
                 for (int i = _retiredLinks.Count - 1; i >= 0; i--)
@@ -275,6 +297,8 @@ namespace MozUtil.Clients
             EndTrial();
             lock (_linksLock)
             {
+                _secondaryDemand?.Dispose();
+                _secondaryDemand = null;
                 foreach (UdpLink link in _retiredLinks)
                     link.Close();
                 _retiredLinks.Clear();

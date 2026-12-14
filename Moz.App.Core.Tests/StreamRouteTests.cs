@@ -49,6 +49,10 @@ public sealed class StreamRouteTests
     [InlineData("wss tcp993,tcp=8443 ws=wss://e.example/p@sni=s", null)]
     [InlineData("wss nope", "nope")]
     [InlineData("tcp=99999", "tcp=99999")]
+    [InlineData("default up=1.2.3.4 down=h.example", null)]
+    [InlineData("tcp=993@dir=down ws={ws}@dir=up", null)]
+    [InlineData("tcp=993@dir=left", "tcp=993@dir=left")]
+    [InlineData("wss down=", "down=")]
     public void Invalid_route_entries_are_reported(string? selection, string? expected) =>
         Assert.Equal(expected, ConnectionViewModel.FindInvalidStreamRoute(selection));
 
@@ -80,10 +84,30 @@ public sealed class StreamRouteTests
     }
 
     [Fact]
+    public void A_server_line_can_give_each_direction_its_own_address()
+    {
+        // Addresses alone keep the default routes.
+        Assert.Equal(["ws=/mproam", .. DefaultTcp, "down=5.6.7.8"], MPRoamRouteTypes.ExpandSpecs("down=5.6.7.8", "/mproam"));
+
+        var line = MZRoamProtocol.ParseServerLine("http://1.2.3.4:6889/#seed=s&ws=wss%3A%2F%2Fh.example%2Fmproam&tcp=993&tcp=9.9.9.9:7%40dir%3Dup&down=5.6.7.8")!;
+        var endpoints = line.StreamRouteSpecs.Select(s =>
+        {
+            Assert.True(MPRoamEndpoint.TryParse(s, "1.2.3.4", 6889, false, out MPRoamEndpoint e));
+            return e;
+        }).ToList();
+        var split = MPRoamEndpoint.SplitByDirection(endpoints, line.StreamUpHost, line.StreamDownHost);
+        Assert.Equal([(MPRoamDirection.Up, "h.example", 443), (MPRoamDirection.Down, "5.6.7.8", 443), (MPRoamDirection.Up, "1.2.3.4", 993),
+            (MPRoamDirection.Down, "5.6.7.8", 993), (MPRoamDirection.Up, "9.9.9.9", 7)], split.Select(e => (e.Direction, e.ConnectHost, e.Port)));
+        Assert.Equal(("h.example", "h.example", "/mproam", true), (split[1].Sni, split[1].HostHeader, split[1].Path, split[1].Tls));
+        Assert.Equal(endpoints, MPRoamEndpoint.SplitByDirection(endpoints, null, " "));
+    }
+
+    [Fact]
     public void Catalogue_VoM_MPRoam_entries_use_wss_only()
     {
         var servers = EasyServerCatalog.Load();
-        Assert.All(servers.Where(s => s.Protocol == TransportNames.VoMOverMPRoam), s => Assert.Equal("wss", s.StreamRoutes));
+        Assert.All(servers.Where(s => s.Protocol == TransportNames.VoMOverMPRoam), s =>
+            Assert.All(MPRoamRouteTypes.ExpandSpecs(s.StreamRoutes, "wss://h/p").Where(r => !MPRoamRouteTypes.IsDirectionHost(r)), r => Assert.StartsWith("ws=wss://", r)));
         Assert.All(servers.Where(s => s.Protocol == "MPRoam"), s => Assert.Null(ConnectionViewModel.FindInvalidStreamRoute(s.StreamRoutes)));
     }
 

@@ -12,6 +12,7 @@ namespace DirtySocksASP
        private int _closed;
        private readonly UdpClient _udpClient;
        private readonly NetPeer _peer;
+       public NetPeer Peer => _peer;
        private readonly byte _channelId;
        private readonly ushort _connectionId;
        private readonly CancellationTokenSource _cts = new();

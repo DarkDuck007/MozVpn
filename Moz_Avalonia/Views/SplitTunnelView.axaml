@@ -326,6 +326,18 @@
                          Text="A connection stays on the interface it started with, and moves only if that interface disappears." />
             </StackPanel>
 
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8"
+                  IsVisible="{Binding Interfaces.ShowMeteredOption}">
+              <StackPanel Spacing="1" VerticalAlignment="Center">
+                <TextBlock Text="Use metered networks with Wi-Fi" Classes="switchLabel" />
+                <TextBlock Classes="hint"
+                           Text="Keep cellular active alongside Wi-Fi for combined speed and faster failover. When off, cellular is still used whenever Wi-Fi is unavailable." />
+              </StackPanel>
+              <ToggleSwitch Grid.Column="1" Classes="rowSwitch" IsChecked="{Binding Interfaces.AllowMeteredWithUnmetered}"
+                            IsEnabled="{Binding Interfaces.UseAll}"
+                            AutomationProperties.Name="Use metered networks with Wi-Fi" />
+            </Grid>
+
             <ItemsControl ItemsSource="{Binding Interfaces.Rows}">
               <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="vm:NetworkInterfaceRowViewModel">
@@ -349,7 +361,7 @@
             </ItemsControl>
             <TextBlock Classes="hint" Text="{Binding Interfaces.Notice}"
                        IsVisible="{Binding Interfaces.Notice, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
-            <TextBlock Classes="hint" Text="Applies to MZRoam and MPRoam, also under VoM. Reliable and plain VoM use the system's default interface." />
+            <TextBlock Classes="hint" Text="Applies to every transport. Reliable and plain VoM share out whole connections: parallel downloads add up, a single one uses one network." />
           </StackPanel>
         </controls:GridBorder>
 

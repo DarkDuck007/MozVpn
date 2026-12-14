@@ -23,6 +23,7 @@ public sealed class AppSettings
     /// <summary>
     /// MPRoam stream route types to rotate through (MozUtil MPRoamRouteTypes): empty or "default" = the built-in list
     /// (wss, then raw TCP 993/123/554/4381/5004/7070/8554); otherwise type names or raw specs, e.g. "wss tcp=8443".
+    /// "up=host" / "down=host" give the server's address for each direction, e.g. "default down=203.0.113.7".
     /// </summary>
     public string StreamRoutes { get; set; } = string.Empty;
     public string VlessUuid { get; set; } = VlessDefaults.DefaultUuid;
@@ -95,20 +96,27 @@ public sealed class ConnectionTuningSettings
     public string InterfaceMode { get; set; } = AllInterfaces;
     /// <summary>Names of network interfaces that are never used.</summary>
     public List<string> ExcludedInterfaces { get; set; } = [];
+    /// <summary>
+    /// Whether metered interfaces (e.g. Android cellular) may be used alongside an unmetered interface (Wi-Fi).
+    /// Off by default to avoid unexpected mobile data usage; metered interfaces still connect when no unmetered one exists.
+    /// </summary>
+    public bool AllowMeteredWithUnmetered { get; set; }
 
     public const string AllInterfaces = "All";
     public const string SingleInterface = "Single";
 
     public MozUtil.Net.NetworkPathPolicy BuildPathPolicy() => new(
         InterfaceMode == SingleInterface ? MozUtil.Net.NetworkPathMode.Single : MozUtil.Net.NetworkPathMode.All,
-        ExcludedInterfaces ?? []);
+        ExcludedInterfaces ?? [],
+        AllowMeteredWithUnmetered);
 
     public ConnectionTuningSettings Clone() => new()
     {
         HighJitterLink = HighJitterLink,
         HighJitterDefaultApplied = HighJitterDefaultApplied,
         InterfaceMode = InterfaceMode,
-        ExcludedInterfaces = [.. ExcludedInterfaces ?? []]
+        ExcludedInterfaces = [.. ExcludedInterfaces ?? []],
+        AllowMeteredWithUnmetered = AllowMeteredWithUnmetered
     };
 }
 

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -111,7 +112,7 @@ namespace MozUtil
                 else
                     Logger.Log($"[MPRoam] Ignoring invalid stream route '{spec}'.");
             }
-            return endpoints;
+            return MPRoamEndpoint.SplitByDirection(endpoints, _descriptor.StreamUpHost, _descriptor.StreamDownHost);
         }
 
         public NetStatistics? LiteNetStats
@@ -167,7 +168,7 @@ namespace MozUtil
         private volatile MozUtil.Net.NetworkPathSet? _paths;
 
         /// <summary>
-        /// Which network interfaces MZRoam / MPRoam connections use (the other transports follow the system's routing). Can
+        /// Which network interfaces connections use (the HTTP requests of Reliable always follow the system's routing). Can
         /// be changed while connected; the MOZ_PATHS / MOZ_PATHS_EXCLUDE environment variables set the initial value.
         /// </summary>
         public MozUtil.Net.NetworkPathPolicy PathPolicy
@@ -260,6 +261,7 @@ namespace MozUtil
             }
 
             ServerCommandOverHTTP = null;
+            Logger.OnNewLogArrived -= ForwardLog;
             NewLogArrived = null;
             LatencyUpdated = null;
         }
@@ -269,8 +271,37 @@ namespace MozUtil
         public event EventHandler<int>? LatencyUpdated;
         public event EventHandler<StatusResult>? StatusUpdated;
         public event EventHandler<SubTunInfo>? SubTunCreated;
-        private async Task<bool> UpdateStun(int StunStartTimeout = 400, int StunTimeoutIncrementor = 1000, int MaxTimeout = 6000)
+        private bool _subscribed;
+        private TaskCompletionSource<udpConnectionInfo?>? _sessionRequest;
+        private volatile bool _renewing;
+
+        private void ForwardLog(object? sender, string message) => NewLogArrived?.Invoke(sender, message);
+
+        /// <summary>
+        /// While a lost connection is being replaced the caller keeps seeing "reconnecting"; the steps in between (STUN, HTTP)
+        /// and their failures are repeated until it works and would only flicker.
+        /// </summary>
+        private void RaiseStatus(StatusResult status)
         {
+            if (!_renewing)
+                StatusUpdated?.Invoke(this, status);
+        }
+
+        /// <summary>Our side of a session request: the socket's public address, as STUN saw it, packed for /InitLN.</summary>
+        private sealed class PunchPreparation
+        {
+            public UdpClient? Socket;
+            public STUNQueryResult Stun = null!;
+            public byte[] Request = null!;
+            public MozUtil.Net.NetworkPath? Path;
+            /// <summary>Sockets are tied to <see cref="Path"/>.</summary>
+            public bool Bound;
+        }
+
+        /// <summary>Asks the STUN server, with longer and longer timeouts; null when it never answers.</summary>
+        private async Task<PunchPreparation?> QueryStunAsync(MozUtil.Net.NetworkPath? path, bool bind, bool quiet, int MaxTimeout = 6000)
+        {
+            const int StunStartTimeout = 400, StunTimeoutIncrementor = 1000;
             if (_SkipStun)
             {
                 Socket S = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
@@ -292,61 +323,81 @@ namespace MozUtil
                 {
                     stunNatType = _stunSpoofNatType.Value;
                 }
-                stunResult = new STUNQueryResult
+                return new PunchPreparation
                 {
-                    LocalEndPoint = new IPEndPoint(IPAddress.Parse(stunLIP), LPort),
-                    PublicEndPoint = new IPEndPoint(IPAddress.Parse(stunPIP), LPort),
-                    NATType= stunNatType,
+                    Stun = new STUNQueryResult
+                    {
+                        LocalEndPoint = new IPEndPoint(IPAddress.Parse(stunLIP), LPort),
+                        PublicEndPoint = new IPEndPoint(IPAddress.Parse(stunPIP), LPort),
+                        NATType = stunNatType,
+                    }
                 };
-                return true;
             }
             int StunTimeout = StunStartTimeout;
             while (true)
             {
-                if (CTS.IsCancellationRequested) return false;
-                stunClient = new UdpClient(AddressFamily.InterNetwork);
+                if (CTS.IsCancellationRequested) return null;
+                var socket = new UdpClient(AddressFamily.InterNetwork);
                 if (LocalMode)
                 {
-                    await stunClient.SendAsync(new byte[] { 0 }, 1, new IPEndPoint(IPAddress.Loopback, 65535));
-                    stunResult = new STUNQueryResult
+                    await socket.SendAsync(new byte[] { 0 }, 1, new IPEndPoint(IPAddress.Loopback, 65535));
+                    return new PunchPreparation
                     {
-                        LocalEndPoint = new IPEndPoint(IPAddress.Parse("127.0.0.1"), 0),
-                        PublicEndPoint = new IPEndPoint(IPAddress.Parse("127.0.0.1"), 0)
+                        Socket = socket,
+                        Stun = new STUNQueryResult
+                        {
+                            LocalEndPoint = new IPEndPoint(IPAddress.Parse("127.0.0.1"), 0),
+                            PublicEndPoint = new IPEndPoint(IPAddress.Parse("127.0.0.1"), 0)
+                        }
                     };
-                    break;
                 }
 
-                stunResult = MozStun.GetStunResult(stunClient.Client, _StunServerAddress, StunTimeout);
-                if (stunResult.QueryError == STUNQueryError.Success)
+                STUNQueryResult result;
+                try
                 {
-                    StatusUpdated?.Invoke(this, StatusResult.StunSuccess);
-                    break;
+                    if (bind && path != null)
+                        MozUtil.Net.NetworkPathBinder.Restrict(socket.Client, path);
+                    result = MozStun.GetStunResult(socket.Client, _StunServerAddress, StunTimeout);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+                if (result.QueryError == STUNQueryError.Success)
+                {
+                    if (!quiet) RaiseStatus(StatusResult.StunSuccess);
+                    return new PunchPreparation { Socket = socket, Stun = result };
                 }
 
-                if (stunResult.QueryError == STUNQueryError.Timedout)
+                socket.Dispose();
+                if (result.QueryError == STUNQueryError.Timedout)
                 {
-                    stunClient.Dispose();
-                    Logger.Log("Stun query timed out after :" + StunTimeout);
+                    Logger.Log("Stun query timed out after :" + StunTimeout + (bind && path != null ? " on " + path.Name : string.Empty));
                     StunTimeout += StunTimeoutIncrementor;
                     if (StunTimeout > MaxTimeout)
                     {
                         Logger.Log("Stun query failed due to timeouts");
-                        StatusUpdated?.Invoke(this, StatusResult.StunFailed);
-                        return false;
+                        if (!quiet) RaiseStatus(StatusResult.StunFailed);
+                        return null;
                     }
                 }
                 else
                 {
-                    StatusUpdated?.Invoke(this, StatusResult.StunFailed);
-                    throw new Exception("StunQueryError: " + stunResult.QueryError + stunResult.ServerErrorPhrase);
+                    if (!quiet) RaiseStatus(StatusResult.StunFailed);
+                    throw new Exception("StunQueryError: " + result.QueryError + result.ServerErrorPhrase);
                 }
             }
-            return true;
         }
         public async Task<bool> InitiateConnection()
         {
-            Logger.OnNewLogArrived += (Sender, e) => { NewLogArrived?.Invoke(Sender, e); };
-            ServerCommandOverHTTP += Program_ServerCommandOverHTTP;
+            // This runs again after a failed attempt; subscribing again handled every server answer twice.
+            if (!_subscribed)
+            {
+                _subscribed = true;
+                Logger.OnNewLogArrived += ForwardLog;
+                ServerCommandOverHTTP += Program_ServerCommandOverHTTP;
+            }
             try
             {
                 //
@@ -432,38 +483,13 @@ namespace MozUtil
                 else if (uMode == TransportMode.LiteNet || uMode == TransportMode.Normal)
                 {
                     StatusUpdated?.Invoke(this, StatusResult.SendingStun);
-                    if (await UpdateStun() == false)
+                    _paths = uMode == TransportMode.LiteNet ? new MozUtil.Net.NetworkPathSet(PathPolicy) { Server = await FindServerAsync() } : null;
+                    PunchPreparation? prepared = await PreparePunchAsync(null);
+                    if (prepared == null)
                         return false;
-                    if (LocalMode)
-                    {
-                        stunResult.PublicEndPoint.Address = IPAddress.Parse("127.0.0.1");
-                        stunResult.PublicEndPoint.Port = stunResult.LocalEndPoint.Port;
-                    }
-
-                    if (_ForceSymmetric) stunResult.NATType = STUNNATType.Symmetric;
-                    Logger.Log(
-                       $"Nat type: {stunResult.NATType} Local EP{stunResult.LocalEndPoint} Pub EP: {stunResult.PublicEndPoint}");
-                    if ((int)stunResult.NATType <= 4)
-                    {
-                        //it isn't symmetric.
-                        byte[] PunchInfoBytes = MozStatic.SerializePunchInfo(stunResult, HolePunchingTimeout);
-
-                        _ = PollHttpServer(PunchInfoBytes, uMode, false, CTS.Token);
-                        return true;
-                        //udpPuncher Puncher = new udpPuncher();
-                    }
-                    else
-                    {
-                        //it is symmetric.
-                        var PRange = await MozStun.GetPortRangeCachedAsync(
-                           stunResult, 10, _StunServerAddress, 2000);
-                        int multiplyer = 1;
-                        if (symmetricConnectionClientCount > 1000) multiplyer = symmetricConnectionClientCount / 1000;
-                        byte[] PunchInfoBytes = MozStatic.SerializePunchInfo(stunResult,
-                           PRange.PortStart - 500 * multiplyer, PRange.PortsCount + 1000 * multiplyer, HolePunchingTimeout);
-                        _ = PollHttpServer(PunchInfoBytes, uMode, false, CTS.Token);
-                        return true;
-                    }
+                    UsePreparation(prepared);
+                    _ = RequestFirstSessionAsync(prepared);
+                    return true;
                 }
                 else if (uMode == TransportMode.BaleTun)
                 {
@@ -517,7 +543,7 @@ namespace MozUtil
 
                         byte[] PunchInfoBytes = MozStatic.SerializePunchInfo(stunResult, HolePunchingTimeout);
 
-                        _ = PollHttpServer(PunchInfoBytes, TransportMode.LiteNet, false, CTS.Token);
+                        _ = RequestFirstSessionAsync(new PunchPreparation { Socket = stunClient, Stun = stunResult, Request = PunchInfoBytes });
                         return true;
                     }
                 }
@@ -530,7 +556,227 @@ namespace MozUtil
             return false;
         }
 
-        private async Task StartUdpTun(udpConnectionInfo udpInfo)
+        private async Task<IPAddress?> FindServerAsync()
+        {
+            if (LocalMode)
+                return IPAddress.Loopback;
+            try
+            {
+                string host = MZRoamProtocol.ExtractHost(ServerURL);
+                if (IPAddress.TryParse(host, out IPAddress? address))
+                    return address;
+                IPAddress[] found = await Dns.GetHostAddressesAsync(host);
+                return found.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? found.FirstOrDefault();
+            }
+            catch (Exception ex) when (ex is SocketException or ArgumentException)
+            {
+                return null; // for example only the HTTP proxy can resolve it
+            }
+        }
+
+        /// <summary>
+        /// STUN (and the port range of a symmetric NAT). Over <paramref name="only"/>, or over the first allowed interface where
+        /// STUN works; null when it failed.
+        /// </summary>
+        private async Task<PunchPreparation?> PreparePunchAsync(MozUtil.Net.NetworkPath? only)
+        {
+            if (only != null)
+            {
+                // The public address would have to be given by hand, and only one can be.
+                return _SkipStun || !only.CanReach4 ? null : await PreparePunchOverAsync(only, bind: true, quiet: true, 1400);
+            }
+            MozUtil.Net.NetworkPathSelection selection = _paths?.Current ?? MozUtil.Net.NetworkPathSelection.System;
+            if (selection.IsBlocked)
+            {
+                Logger.Log("Every network interface is turned off in the settings.");
+                return null;
+            }
+            MozUtil.Net.NetworkPath[] candidates = selection.Paths.Where(p => p.CanReach4).ToArray();
+            for (int i = 0; i < candidates.Length - 1 && selection.Bind; i++)
+            {
+                try
+                {
+                    if (await PreparePunchOverAsync(candidates[i], bind: true, quiet: true, 1400) is { } prepared)
+                        return prepared;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"STUN over {candidates[i].Name} failed: {ex.Message}");
+                }
+            }
+            return await PreparePunchOverAsync(selection.Bind ? candidates.LastOrDefault() : candidates.FirstOrDefault(),
+                selection.Bind, quiet: false, 6000);
+        }
+
+        private async Task<PunchPreparation?> PreparePunchOverAsync(MozUtil.Net.NetworkPath? path, bool bind, bool quiet, int maxTimeout)
+        {
+            PunchPreparation? prepared = await QueryStunAsync(path, bind, quiet, maxTimeout);
+            if (prepared == null)
+                return null;
+            prepared.Path = path;
+            prepared.Bound = bind && path != null;
+            STUNQueryResult stun = prepared.Stun;
+            if (LocalMode)
+            {
+                stun.PublicEndPoint.Address = IPAddress.Parse("127.0.0.1");
+                stun.PublicEndPoint.Port = stun.LocalEndPoint.Port;
+            }
+
+            if (_ForceSymmetric) stun.NATType = STUNNATType.Symmetric;
+            Logger.Log(
+               $"Nat type: {stun.NATType} Local EP{stun.LocalEndPoint} Pub EP: {stun.PublicEndPoint}{(prepared.Bound ? " on " + path!.Name : string.Empty)}");
+            if ((int)stun.NATType <= 4)
+            {
+                prepared.Request = MozStatic.SerializePunchInfo(stun, HolePunchingTimeout);
+                return prepared;
+            }
+
+            //it is symmetric.
+            PortRange PRange;
+            try
+            {
+                PRange = await MozStun.GetPortRangeCachedAsync(stun, 10, _StunServerAddress, 2000, prepared.Bound ? path : null);
+            }
+            catch
+            {
+                prepared.Socket?.Dispose();
+                throw;
+            }
+            int multiplyer = 1;
+            if (symmetricConnectionClientCount > 1000) multiplyer = symmetricConnectionClientCount / 1000;
+            prepared.Request = MozStatic.SerializePunchInfo(stun,
+               PRange.PortStart - 500 * multiplyer, PRange.PortsCount + 1000 * multiplyer, HolePunchingTimeout);
+            return prepared;
+        }
+
+        private void UsePreparation(PunchPreparation prepared)
+        {
+            stunClient = prepared.Socket;
+            stunResult = prepared.Stun;
+        }
+
+        /// <summary>Ends the HTTP requests kept open for the current session.</summary>
+        private CancellationTokenSource? _sessionHttp;
+
+        /// <summary>How long the server may take to answer /InitLN.</summary>
+        private static readonly TimeSpan SessionRequestTimeout = TimeSpan.FromSeconds(20);
+
+        /// <summary>Asks for a session and returns what the server offers; null when it refused, failed or did not answer in time.</summary>
+        /// <param name="additional">For one more interface; the current session and its HTTP requests stay.</param>
+        private async Task<udpConnectionInfo?> RequestSessionAsync(byte[] punchInfo, bool additional, CancellationToken token)
+        {
+            await _sessionRequests.WaitAsync(token); // answers carry nothing that tells which request they belong to
+            try
+            {
+                return await RequestSessionCoreAsync(punchInfo, additional, token);
+            }
+            finally
+            {
+                _sessionRequests.Release();
+            }
+        }
+
+        private readonly SemaphoreSlim _sessionRequests = new SemaphoreSlim(1, 1);
+
+        private async Task<udpConnectionInfo?> RequestSessionCoreAsync(byte[] punchInfo, bool additional, CancellationToken token)
+        {
+            var answer = new TaskCompletionSource<udpConnectionInfo?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Interlocked.Exchange(ref _sessionRequest, answer)?.TrySetResult(null);
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var http = CancellationTokenSource.CreateLinkedTokenSource(CTS.Token);
+            Task poll = Task.Run(() => PollHttpServer(punchInfo, uMode == TransportMode.BaleTun ? TransportMode.LiteNet : uMode, false, http.Token,
+                abortUnanswered: request.Token, additional: additional));
+            // The request stays open after the answer, and ends early when it failed.
+            _ = poll.ContinueWith(_ => answer.TrySetResult(null), TaskScheduler.Default);
+            Task first = await Task.WhenAny(answer.Task, Task.Delay(SessionRequestTimeout, token));
+            if (first != answer.Task)
+            {
+                Logger.Log("The server did not answer the session request.");
+                answer.TrySetResult(null);
+                request.Cancel();
+            }
+            Interlocked.CompareExchange(ref _sessionRequest, null, answer);
+            udpConnectionInfo? session = await answer.Task;
+            if (additional && session != null)
+                return session; // the server ends that request by itself
+            // The request that brought the new session replaces the old session's; a failed one ends here.
+            (session != null ? Interlocked.Exchange(ref _sessionHttp, http) : http)?.Cancel();
+            return session;
+        }
+
+        private async Task RequestFirstSessionAsync(PunchPreparation prepared)
+        {
+            udpConnectionInfo? session = await RequestSessionAsync(prepared.Request, additional: false, CTS.Token);
+            if (CTS.IsCancellationRequested)
+                return;
+            if (session != null)
+            {
+                await StartUdpTun(session, prepared);
+                return;
+            }
+            StatusUpdated?.Invoke(this, StatusResult.UDPError);
+            StatusUpdated?.Invoke(this, StatusResult.UDPDisconnected);
+            await RestartLaterAsync();
+        }
+
+        /// <summary>A replacement for a session that can no longer be resumed (see LiteNetMozClient.RenewSession).</summary>
+        private async Task<ReliableSessionInfo?> RenewSessionAsync(MozUtil.Net.NetworkPath? additional, CancellationToken token)
+        {
+            PunchPreparation? prepared = null;
+            if (additional == null)
+                _renewing = true;
+            try
+            {
+                prepared = await PreparePunchAsync(additional);
+                if (prepared == null)
+                    return null;
+                if (additional == null)
+                    UsePreparation(prepared);
+                udpConnectionInfo? session = await RequestSessionAsync(prepared.Request, additional != null, token);
+                if (session?.ConnectionKey == null)
+                    return null;
+                if (additional == null)
+                    UseServerAddress(session.ipAddress);
+                return new ReliableSessionInfo(prepared.Stun.LocalEndPoint, new IPEndPoint(session.ipAddress, session.Port),
+                    session.ConnectionKey, prepared.Stun.NATType, prepared.Path, prepared.Bound);
+            }
+            finally
+            {
+                prepared?.Socket?.Dispose(); // LiteNet takes over its port
+                if (additional == null)
+                    _renewing = false;
+            }
+        }
+
+        private void UseServerAddress(IPAddress? address)
+        {
+            if (address == null || IPAddress.IsLoopback(address))
+                return;
+            ConnectedRemoteIp = address;
+            if (uMode == TransportMode.LiteNet && _paths is { } paths)
+                paths.Server = address; // the HTTP host may be another machine
+        }
+
+        private static readonly TimeSpan RestartDelay = TimeSpan.FromSeconds(5);
+
+        /// <summary>For callers that leave the manager running after it reported a failure (the CLI does; the app disposes it).</summary>
+        private async Task RestartLaterAsync()
+        {
+            try
+            {
+                while (!CTS.IsCancellationRequested)
+                {
+                    await Task.Delay(RestartDelay, CTS.Token);
+                    if (await InitiateConnection())
+                        return;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        private async Task StartUdpTun(udpConnectionInfo udpInfo, PunchPreparation? prepared = null)
         {
             try
             {
@@ -538,10 +784,7 @@ namespace MozUtil
                 Logger.WriteLineWithColor("Disposed old udp client.", ConsoleColor.Yellow);
                 IPEndPoint LocalEP = stunResult.LocalEndPoint;
                 IPEndPoint ServerEP = new IPEndPoint(udpInfo.ipAddress, udpInfo.Port);
-                if (udpInfo.ipAddress != null && !IPAddress.IsLoopback(udpInfo.ipAddress))
-                {
-                    ConnectedRemoteIp = udpInfo.ipAddress;
-                }
+                UseServerAddress(udpInfo.ipAddress);
                 if (!ReferenceEquals(stunClient, null)) stunClient.Dispose();
                 if (udpInfo.udpMode == TransportMode.Normal)
                 {
@@ -599,6 +842,11 @@ namespace MozUtil
                     {
                         MClient.HttpKeepAliveRequested += MClient_HttpKeepAliveRequested;
                     }
+                    if (uMode == TransportMode.LiteNet)
+                    {
+                        MClient.RenewSession = RenewSessionAsync;
+                        MClient.Paths = _paths;
+                    }
                     MClient.symmetricConnectionClientCount = symmetricConnectionClientCount;
                     ApplyJitterMode();
                     MClient.HighJitterSuggested += (sender, e) => HighJitterSuggested?.Invoke(this, e);
@@ -620,7 +868,7 @@ namespace MozUtil
                             ApplyJitterMode();
                         };
                     }
-                    await MClient.Start(udpInfo, stunResult.NATType);
+                    await MClient.Start(udpInfo, stunResult.NATType, prepared?.Path, prepared?.Bound == true);
                     //StatusUpdated?.Invoke(this, StatusResult.Disconnected);
                 }
                 else if (uMode == TransportMode.BaleTun)
@@ -646,7 +894,7 @@ namespace MozUtil
             }
             finally
             {
-                if (!CTS.IsCancellationRequested) InitiateConnection();
+                if (!CTS.IsCancellationRequested) _ = RestartLaterAsync();
             }
         }
 
@@ -654,7 +902,7 @@ namespace MozUtil
         {
             try
             {
-                _ = PollHttpServer(new byte[] { 0, 0, 0, 0 }, uMode, true, CTS.Token);
+                _ = PollHttpServer(new byte[] { 0, 0, 0, 0 }, uMode, true, _sessionHttp?.Token ?? CTS.Token);
             }
             catch (Exception)
             {
@@ -670,7 +918,7 @@ namespace MozUtil
             this._MtProtoPort = e.Item3;
         }
 
-        private async void Program_ServerCommandOverHTTP(object? sender, byte[] e)
+        private void Program_ServerCommandOverHTTP(object? sender, byte[] e)
         {
             if (e[0] == 255)
                 //Http connection Closed.
@@ -678,7 +926,7 @@ namespace MozUtil
                 {
                     if (!ReferenceEquals(MClient, null))
                         if (!CTS.IsCancellationRequested && MClient.isRunning)
-                            _ = PollHttpServer(e, uMode, true, CTS.Token);
+                            _ = PollHttpServer(e, uMode, true, _sessionHttp?.Token ?? CTS.Token);
                 }
                 catch (Exception ex)
                 {
@@ -726,19 +974,10 @@ namespace MozUtil
                     case ServerCommands.BeginUdpClient:
                         Logger.WriteLineWithColor("Starting udp client...", ConsoleColor.Magenta);
                         udpConnectionInfo udpInfo = MozStatic.DeserializeUdpConnectionInfo(e, 1);
-                        _ = StartUdpTun(udpInfo);
-                        break;
-                    case ServerCommands.AttemptReconnectLiteNet:
-                        udpConnectionInfo udpReconInfo = MozStatic.DeserializeUdpConnectionInfo(e, 1);
-                        await UpdateStun(500, 1000, 1000);
-                        if (MClient is not null)
-                        {
-                            MClient.AttemptReconnect(udpReconInfo, stunResult.NATType);
-                        }
+                        if (Interlocked.Exchange(ref _sessionRequest, null) is { } request)
+                            request.TrySetResult(udpInfo);
                         else
-                        {
-                            Logger.Log("We're fucked.");
-                        }
+                            Logger.Log("Ignored a session offer that nobody waits for any more.");
                         break;
                     case ServerCommands.KeepAlive:
                         //Do nothing
@@ -748,8 +987,13 @@ namespace MozUtil
         }
 
         public async Task PollHttpServer(byte[] SendData, TransportMode Mode, bool isConnected = false,
-           CancellationToken CT = default, bool IsReconnect = false, string ReconConnectionKey = "")
+           CancellationToken CT = default, bool IsReconnect = false, string ReconConnectionKey = "",
+           CancellationToken abortUnanswered = default, bool additional = false)
         {
+            void Report(StatusResult status)
+            {
+                if (!additional) RaiseStatus(status);
+            }
             try
             {
                 string url = ServerURL;
@@ -770,8 +1014,10 @@ namespace MozUtil
                     url += "ReconLN";
                 }
 
-                StatusUpdated?.Invoke(this, StatusResult.HTTPConnecting);
-                WebReq = WebRequest.CreateHttp(url + "?" + RandomGen.Next().ToString());
+                Report(StatusResult.HTTPConnecting);
+                HttpWebRequest WebReq = WebRequest.CreateHttp(url + "?" + RandomGen.Next().ToString());
+                if (!additional) this.WebReq = WebReq;
+                using CancellationTokenRegistration abort = abortUnanswered.Register(WebReq.Abort);
                 ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
                 //WebReq.Timeout = 5000;
                 if (_UseProxy)
@@ -796,15 +1042,16 @@ namespace MozUtil
                     WebReq.Headers.Add("ConKey", ReconConnectionKey);
                 }
 
-                DataPadding = RandomGen.Next(20, 1000);
-                WebReq.Headers.Add("PD", DataPadding.ToString());
+                int padding = RandomGen.Next(20, 1000); // several requests can be open at once
+                DataPadding = padding;
+                WebReq.Headers.Add("PD", padding.ToString());
                 //WebReq.KeepAlive = false;
                 WebReq.Method = "POST";
                 using (Stream S = WebReq.GetRequestStream())
                 {
-                    byte[] PaddBytes = new byte[DataPadding];
+                    byte[] PaddBytes = new byte[padding];
                     RandomGen.NextBytes(PaddBytes);
-                    S.Write(PaddBytes, 0, DataPadding);
+                    S.Write(PaddBytes, 0, padding);
                     S.Write(SendData);
                     S.Flush();
                 }
@@ -819,7 +1066,7 @@ namespace MozUtil
                     {
                         try
                         {
-                            StatusUpdated?.Invoke(this, StatusResult.HTTPConnected);
+                            Report(StatusResult.HTTPConnected);
                             byte[] ReadBuffer = new byte[4096];
                             int BytesRead;
                             while ((BytesRead = await stream.ReadAsync(ReadBuffer, 0, ReadBuffer.Length, CT)) > 0 &&
@@ -832,9 +1079,9 @@ namespace MozUtil
 
                                 string ServerMessage = Encoding.UTF8.GetString(ReadBuffer, 0, BytesRead);
                                 if (ServerMessage.Trim() != "KAP") Logger.Log(ServerMessage);
-                                if (BytesRead > DataPadding)
+                                if (BytesRead > padding)
                                 {
-                                    ServerCommandOverHTTP?.Invoke(this, ReadBuffer[DataPadding..BytesRead]);
+                                    ServerCommandOverHTTP?.Invoke(this, ReadBuffer[padding..BytesRead]);
                                 }
                                 else
                                 {
@@ -842,10 +1089,14 @@ namespace MozUtil
                                 }
                             }
                         }
+                        catch (Exception) when (CT.IsCancellationRequested && !CTS.IsCancellationRequested)
+                        {
+                            // Replaced by a newer session's request.
+                        }
                         catch (Exception ex)
                         {
                             Logger.Log(ex.Message + ex.StackTrace);
-                            StatusUpdated?.Invoke(this, StatusResult.HTTPDisconnected);
+                            Report(StatusResult.HTTPDisconnected);
                         }
                         //throw new Exception("Http connection closed.");
 
@@ -854,14 +1105,17 @@ namespace MozUtil
                     }
                 }
 
-                StatusUpdated?.Invoke(this, StatusResult.HTTPDisconnected);
+                // Another session's request has taken over, or this one brought none: nothing to report or to continue.
+                if (additional || (!CTS.IsCancellationRequested && _sessionHttp is { } current && CT != current.Token))
+                    return;
+                Report(StatusResult.HTTPDisconnected);
                 if (CTS.IsCancellationRequested) StatusUpdated = null;
                 ServerCommandOverHTTP?.Invoke(this, new byte[] { 255, 255, 0, 0 });
                 Logger.Log("HttpConnection Closed.");
             }
             catch (Exception ex)
             {
-                StatusUpdated?.Invoke(this, StatusResult.HTTPError);
+                Report(StatusResult.HTTPError);
                 Logger.Log(ex.Message + ex.StackTrace);
             }
         }

@@ -3,12 +3,18 @@
              xmlns:vm="using:Moz.App.Core.ViewModels"
              xmlns:controls="using:Moz_Avalonia.Controls"
              xmlns:models="using:Moz.App.Core.Models"
+             xmlns:views="using:Moz_Avalonia.Views"
              x:Class="Moz_Avalonia.Views.EasyModeView"
              x:DataType="vm:MainViewModel">
   <UserControl.Resources>
     <!-- One row of the live link table: label, state, down/s, up/s, total. Tiny font, no padding: ~9 rows per box. -->
     <DataTemplate x:Key="LinkRowTemplate" x:DataType="models:LinkStatRow">
-      <Grid ColumnDefinitions="*,46,26,26,28" Classes="linkRow" Opacity="{Binding RowOpacity}">
+      <!-- Transparent, so the gaps between the texts count as the row too. -->
+      <Grid ColumnDefinitions="*,46,26,26,28" Classes="linkRow" Opacity="{Binding RowOpacity}" Background="Transparent"
+            ToolTip.ShowDelay="250">
+        <ToolTip.Tip>
+          <views:LinkDetailsView />
+        </ToolTip.Tip>
         <TextBlock Grid.Column="0" Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
         <TextBlock Grid.Column="1" Text="{Binding State}" Classes="linkState" />
         <TextBlock Grid.Column="2" Text="{Binding Down}" Classes="linkNum" Foreground="{DynamicResource MozInboundBrush}" />
@@ -201,7 +207,7 @@
       <StackPanel Classes="easyConnectColumn" Spacing="6" VerticalAlignment="Center">
         <StackPanel Classes="easyTitle" Spacing="3" HorizontalAlignment="Stretch" Margin="0,0,0,4">
           <TextBlock Text="{Binding Easy.StatusTitle, Converter={x:Static controls:BreakAtSpaces.Converter}}" Classes="title status"
-                     Classes.connected="{Binding Easy.IsConnected}" Classes.connecting="{Binding Easy.IsConnecting}"
+                     Classes.connected="{Binding Easy.IsTitleGood}" Classes.connecting="{Binding Easy.IsTitlePending}"
                      HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="WrapWithOverflow" />
           <TextBlock Text="{Binding Easy.StatusDetail}" Classes="muted" FontSize="12" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MinHeight="18" />
         </StackPanel>
@@ -329,7 +335,7 @@
             <!-- Mini Bandwidth Graph with 1-decimal Y-axis numbering -->
             <!-- Tap/click to switch to the live per-link table: UDP on the left; LiteNet channels (Reliable/MZRoam) or
                  TCP stream connections (MPRoam) on the right. -->
-            <Border Height="118" Background="Transparent" Cursor="Hand" Tapped="OnLinkAreaTapped"
+            <Border Height="118" Background="Transparent" Cursor="Hand" Tapped="OnLinkAreaTapped" Holding="OnLinkAreaHolding"
                     ToolTip.Tip="Tap to switch between the graph and the per-connection table">
               <Panel>
                 <controls:BandwidthGraph Connection="{Binding Easy.ActiveConnection}" IsVisible="{Binding !Easy.ShowLinkStats}" />

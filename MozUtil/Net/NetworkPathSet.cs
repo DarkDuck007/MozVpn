@@ -19,15 +19,21 @@ namespace MozUtil.Net
     {
         public static readonly NetworkPathPolicy Default = new(NetworkPathMode.All, Array.Empty<string>());
 
-        public NetworkPathPolicy(NetworkPathMode mode, IEnumerable<string> excluded)
+        public NetworkPathPolicy(NetworkPathMode mode, IEnumerable<string> excluded, bool allowMeteredWithUnmetered = false)
         {
             Mode = mode;
             Excluded = new HashSet<string>(excluded.Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n.Trim()), StringComparer.Ordinal);
+            AllowMeteredWithUnmetered = allowMeteredWithUnmetered;
         }
 
         public NetworkPathMode Mode { get; }
         /// <summary>Names of interfaces that are never used, whatever the mode.</summary>
         public HashSet<string> Excluded { get; }
+        /// <summary>
+        /// When false, metered interfaces (e.g. Android cellular) are not used alongside an unmetered interface (Wi-Fi),
+        /// though they remain usable when no unmetered interface is available.
+        /// </summary>
+        public bool AllowMeteredWithUnmetered { get; }
 
         /// <summary><c>MOZ_PATHS=all|single</c> and <c>MOZ_PATHS_EXCLUDE=wlan1,...</c> (CLI and tests); null when neither is set.</summary>
         public static NetworkPathPolicy? FromEnvironment()
@@ -115,6 +121,9 @@ namespace MozUtil.Net
         /// <summary>The interface still exists with the same address (it may be turned off by the policy).</summary>
         public bool IsPresent(NetworkPath path) => _monitor.Current.Usable.Any(p => p.Key == path.Key);
 
+        /// <summary>There is some interface to use, even if the selection leaves the choice to the system.</summary>
+        public bool HasInterfaces => _monitor.Current.Usable.Count > 0;
+
         public NetworkPathSelection Current
         {
             get
@@ -144,6 +153,9 @@ namespace MozUtil.Net
             if (_server != null && IPAddress.IsLoopback(_server))
                 return NetworkPathSelection.System;
 
+            if (NetworkPathPlatform.Current?.IsThirdPartyVpnActive == true)
+                return NetworkPathSelection.System;
+
             IReadOnlyList<NetworkPath> usable = snapshot.Usable;
             if (usable.Count == 0)
                 return NetworkPathSelection.System;
@@ -160,6 +172,9 @@ namespace MozUtil.Net
             if (allowed.Length == 0)
                 return NetworkPathSelection.None;
 
+            if (!_policy.AllowMeteredWithUnmetered && allowed.Any(p => !p.IsMetered))
+                allowed = allowed.Where(p => !p.IsMetered).ToArray();
+
             if (_policy.Mode == NetworkPathMode.Single)
             {
                 NetworkPath chosen = allowed.FirstOrDefault(p => p.Name == _startedOn) ?? allowed[0];
@@ -173,6 +188,9 @@ namespace MozUtil.Net
         /// <summary>The local address the system would use towards <paramref name="server"/> (a route lookup, nothing is sent).</summary>
         private static IPAddress? FindSourceAddress(IPAddress server)
         {
+            if (NetworkPathPlatform.Current is { } platform)
+                return platform.FindSourceAddress(server);
+
             try
             {
                 using var socket = new Socket(server.AddressFamily, SocketType.Dgram, ProtocolType.Udp);

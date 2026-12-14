@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
-using LiteNetLib;
 using MozUtil;
 
 namespace Moz.App.Core.Tests;
@@ -22,8 +21,7 @@ public sealed class LocalRelayTests
 
     private static MozLiteNetReliableConnection Connection(TcpClient client)
     {
-        NetManager manager = null!;
-        return new MozLiteNetReliableConnection(1, 0, client, 0, ref manager, 100);
+        return new MozLiteNetReliableConnection(1, 0, client, null, 100);
     }
 
     [Fact]

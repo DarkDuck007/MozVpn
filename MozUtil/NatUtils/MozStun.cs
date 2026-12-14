@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Linq;
 using System.Threading.Tasks;
+using MozUtil.Net;
 using STUN;
 using STUN.Attributes;
 
@@ -79,10 +80,10 @@ namespace MozUtil.NatUtils
       /// are then released to detect their own ranges concurrently.
       /// </summary>
       public static async Task<PortRange> GetPortRangeCachedAsync(STUNQueryResult validationResult,
-         int stunCount, string stunAddress, int stunTimeout = 5000)
+         int stunCount, string stunAddress, int stunTimeout = 5000, NetworkPath? path = null)
       {
          if (validationResult.PublicEndPoint == null)
-            return await Task.Run(() => GetPortRange(stunCount, stunAddress, stunTimeout)).ConfigureAwait(false);
+            return await Task.Run(() => GetPortRange(stunCount, stunAddress, stunTimeout, path)).ConfigureAwait(false);
 
          string endpointKey = validationResult.PublicEndPoint.ToString();
          while (true)
@@ -109,7 +110,7 @@ namespace MozUtil.NatUtils
                {
                   waitFor = existing.Task;
                }
-               else if (PortRangeCache.Count == 0 && FirstPortRangeDetection != null)
+               else if (path == null && PortRangeCache.Count == 0 && FirstPortRangeDetection != null)
                {
                   // Cold-start barrier: let one profile finish first. Once it has populated the
                   // cache, matching profiles reuse it and all remaining profiles continue together.
@@ -119,7 +120,7 @@ namespace MozUtil.NatUtils
                {
                   leader = new TaskCompletionSource<PortRange>(TaskCreationOptions.RunContinuationsAsynchronously);
                   PortRangeDetections[endpointKey] = leader;
-                  if (PortRangeCache.Count == 0) FirstPortRangeDetection = leader.Task;
+                  if (path == null && PortRangeCache.Count == 0) FirstPortRangeDetection = leader.Task;
                }
             }
 
@@ -134,7 +135,7 @@ namespace MozUtil.NatUtils
 
             try
             {
-               PortRange range = await Task.Run(() => GetPortRange(stunCount, stunAddress, stunTimeout))
+               PortRange range = await Task.Run(() => GetPortRange(stunCount, stunAddress, stunTimeout, path))
                   .ConfigureAwait(false);
                lock (PortRangeCacheLock)
                {
@@ -162,7 +163,7 @@ namespace MozUtil.NatUtils
          }
       }
 
-      public static PortRange GetPortRange(int StunCount, string StunAddress, int StunTimeout = 5000)
+      public static PortRange GetPortRange(int StunCount, string StunAddress, int StunTimeout = 5000, NetworkPath? path = null)
       {
          List<int> PublicPortsList = new List<int>();
          List<STUNQueryResult> StunResults = new List<STUNQueryResult>();
@@ -176,6 +177,7 @@ namespace MozUtil.NatUtils
             {
                try
                {
+                  if (path != null) NetworkPathBinder.Restrict(item.Client, path);
                   var StunRes = GetStunResult(item.Client, StunAddress, StunTimeout);
                   if (StunRes.QueryError == STUNQueryError.Success && StunRes.PublicEndPoint != null)
                   {

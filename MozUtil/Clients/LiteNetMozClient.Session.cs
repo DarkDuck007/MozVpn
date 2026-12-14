@@ -1,0 +1,599 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+using LiteNetLib;
+using MihaZupan;
+using MozUtil.NatUtils;
+using MozUtil.Net;
+using MozUtil.Types;
+using STUN;
+
+namespace MozUtil.Clients
+{
+    // The connection's life: one loop (RunSessionAsync) connects, notices a lost server, reconnects and gives up. The local
+    // SOCKS/HTTP listeners belong to the client, not to a peer, and stay open meanwhile.
+    public partial class LiteNetMozClient
+    {
+        private static readonly TimeSpan FirstConnectTimeout = TimeSpan.FromSeconds(15);
+        private static readonly TimeSpan ConnectAttemptTimeout = TimeSpan.FromSeconds(3);
+        private static readonly TimeSpan NewSessionConnectTimeout = TimeSpan.FromSeconds(10);
+        /// <summary>How long a new local connection waits for a lost server to come back before it is refused.</summary>
+        internal static TimeSpan NewStreamPatience = TimeSpan.FromSeconds(10);
+
+        /// <summary>Shortened by tests.</summary>
+        internal TimeSpan SameSessionWindow { get; set; } = ReconnectPolicy.SameSessionWindow;
+
+        private readonly CancellationTokenSource _stop = new CancellationTokenSource();
+        private readonly SemaphoreSlim _peerLost = new SemaphoreSlim(0);
+        private int _ended;
+        private int _serverStatsInterval;
+
+        /// <summary>
+        /// Asks for a new server session when the old one is gone; null means that it failed and may be tried again. Without
+        /// it (MZRoam, MPRoam) the client gives up when the old session can no longer be resumed. With a path the session is
+        /// an additional one over that interface.
+        /// </summary>
+        public Func<NetworkPath?, CancellationToken, Task<ReliableSessionInfo?>>? RenewSession { get; set; }
+
+        /// <summary>A peer for a new stream, or the next one if it arrives within <see cref="NewStreamPatience"/>; null otherwise.</summary>
+        internal async Task<NetPeer?> WaitForPeerAsync()
+        {
+            long deadline = Environment.TickCount64 + (long)NewStreamPatience.TotalMilliseconds;
+            while (true)
+            {
+                if (ChoosePeer() is { } peer)
+                    return peer;
+                if (_stop.IsCancellationRequested || Environment.TickCount64 >= deadline)
+                    return null;
+                await Task.Delay(50).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>Connects and keeps the connection until it is disposed or cannot be recovered.</summary>
+        public async Task Start(udpConnectionInfo udpInfo, STUNNATType NatType, NetworkPath? path = null, bool bound = false)
+        {
+            try
+            {
+                StatusUpdate?.Invoke(this, StatusResult.UDPConnecting);
+                if (udpInfo.ConnectionKey == null) throw new ArgumentException("No connection key was supplied.");
+                ReliableLink? link = await OpenSessionAsync(new ReliableSessionInfo(LocalEndPoint, ServerEndPoint,
+                    udpInfo.ConnectionKey, NatType, path, bound), FirstConnectTimeout);
+                if (_stop.IsCancellationRequested)
+                    return;
+                if (link == null)
+                {
+                    Logger.Log("The server did not answer over UDP.");
+                    StatusUpdate?.Invoke(this, StatusResult.UDPError);
+                    return;
+                }
+                Logger.Log("Connection Established");
+                StartCongestionDebugLog();
+                StartListeners();
+                if (_stop.IsCancellationRequested)
+                {
+                    // Disposed meanwhile: End may have run before the listeners existed.
+                    StopListeners();
+                    return;
+                }
+                AddLink(link);
+                _stop.Token.ThrowIfCancellationRequested();
+                StatusUpdate?.Invoke(this, StatusResult.UDPConnected);
+                StatusUpdate?.Invoke(this, StatusResult.InternalServerStarted);
+                _ = AcceptLoopAsync();
+                if (Paths != null)
+                    _ = LinkLoopAsync();
+                await RunSessionAsync();
+            }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Log(ex.Message + Environment.NewLine + ex.StackTrace);
+                if (!_stop.IsCancellationRequested)
+                    StatusUpdate?.Invoke(this, StatusResult.UDPError);
+            }
+            finally
+            {
+                End();
+            }
+        }
+
+        private async Task RunSessionAsync()
+        {
+            while (true)
+            {
+                await _peerLost.WaitAsync(_stop.Token);
+                if (Volatile.Read(ref _protocolIncompatible) != 0 || Volatile.Read(ref _orphanFloodStopped) != 0)
+                    return;
+                if (ActivePeer != null)
+                    continue;
+                StatusUpdate?.Invoke(this, StatusResult.UDPReconnecting);
+                if (!await ReconnectAsync())
+                    return;
+                StatusUpdate?.Invoke(this, StatusResult.UDPConnected);
+            }
+        }
+
+        private async Task<bool> ReconnectAsync()
+        {
+            var lost = Stopwatch.StartNew();
+            var policy = new ReconnectPolicy(RenewSession != null, sameSessionWindow: SameSessionWindow);
+            int networks = NetworkPathMonitor.Shared.Current.Version;
+            while (true)
+            {
+                (ReconnectAction action, TimeSpan delay) = policy.Next(lost.Elapsed);
+                if (action == ReconnectAction.GiveUp)
+                {
+                    Logger.Log($"The server could not be reached again for {lost.Elapsed.TotalSeconds:0} s; giving up.");
+                    return false;
+                }
+
+                // A changed network ends the wait: the old attempts failed for a reason that may be gone now.
+                var waited = Stopwatch.StartNew();
+                bool changed = false;
+                while (waited.Elapsed < delay && !changed && ActivePeer == null) // a join under way may get through
+                {
+                    TimeSpan left = delay - waited.Elapsed;
+                    await Task.Delay(left < TimeSpan.FromMilliseconds(250) ? left : TimeSpan.FromMilliseconds(250), _stop.Token);
+                    int now = NetworkPathMonitor.Shared.Current.Version;
+                    changed = now != networks;
+                    networks = now;
+                }
+                if (changed)
+                {
+                    Logger.Log("The network interfaces changed; reconnecting now.");
+                    policy.NetworkChanged(lost.Elapsed);
+                    (action, _) = policy.Next(lost.Elapsed);
+                    if (action == ReconnectAction.GiveUp)
+                        return false;
+                }
+
+                try
+                {
+                    if (ActivePeer == null)
+                    {
+                        if (action == ReconnectAction.SameSession)
+                            await ResumeAsync();
+                        else
+                            await ReplaceSessionAsync();
+                    }
+                    _stop.Token.ThrowIfCancellationRequested();
+                    if (ActivePeer != null)
+                    {
+                        Logger.Log($"Reconnected after {lost.Elapsed.TotalSeconds:0.0} s ({action}).");
+                        return true;
+                    }
+                }
+                catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Reconnect attempt failed: {ex.Message}");
+                }
+            }
+        }
+
+        /// <summary>Tries the known session over every allowed interface at once; returns when one works or all have failed.</summary>
+        private async Task ResumeAsync()
+        {
+            ReliableSessionInfo session = _session!;
+            NetworkPathSelection? selection = Paths?.Current;
+            var attempts = new List<Task<bool>>();
+            foreach (NetworkPath? path in WantedPaths(selection, session.Server))
+                attempts.Add(ResumeOverAsync(session, path, selection?.Bind == true));
+            while (attempts.Count > 0)
+            {
+                Task<bool> done = await Task.WhenAny(attempts);
+                if (await done)
+                    return; // the others still join when they get through
+                attempts.Remove(done);
+            }
+        }
+
+        private async Task<bool> ResumeOverAsync(ReliableSessionInfo session, NetworkPath? path, bool bind)
+        {
+            // The old socket keeps the port that a NAT or firewall already knows.
+            if (_idle is { } idle && idle.Socket.Manager.IsRunning &&
+                (idle.Socket.Bound ? bind && idle.Path!.Key == path?.Key : !bind))
+            {
+                if (!idle.Socket.Bound)
+                    idle.Socket.Path = path; // it follows the system's routing, which may have changed
+                NetPeer? peer = await ConnectAsync(idle.Socket.Manager, session.Server, session.Key, ConnectAttemptTimeout);
+                return peer != null && AddLink(new ReliableLink(session, idle.Socket, peer, ChannelsCount));
+            }
+            ReliableLink? link = await ConnectLinkAsync(session, path, bind, ConnectAttemptTimeout);
+            return link != null && AddLink(link);
+        }
+
+        private async Task ReplaceSessionAsync()
+        {
+            // The server has dropped that session by now.
+            if (Interlocked.Exchange(ref _idle, null) is { } idle)
+                Retire(idle.Socket.Manager);
+            if (LiteNetManager is { } old)
+                Retire(old);
+            ReliableSessionInfo? session = await RenewSession!(null, _stop.Token);
+            _stop.Token.ThrowIfCancellationRequested();
+            ReliableLink? link = session == null ? null : await OpenSessionAsync(session, NewSessionConnectTimeout);
+            if (link != null)
+                AddLink(link);
+        }
+
+        /// <summary>
+        /// Servers built before 2026-12-14 keep a lost peer's streams and go on sending them to the next peer. Everything that
+        /// was closed since shortly before the loss (its close may have been lost too) is closed again here.
+        /// </summary>
+        private void CloseForgottenStreams(NetPeer peer)
+        {
+            ushort[] closed;
+            lock (_orphanTrafficLock)
+            {
+                closed = _recentlyClosedStreams.Keys.ToArray();
+                // What is still on its way for them now is expected and is not a flood.
+                long now = DateTime.UtcNow.Ticks;
+                foreach (ushort id in closed)
+                    _recentlyClosedStreams[id] = now;
+            }
+            foreach (ushort id in closed)
+                SendStreamClose(peer, id);
+        }
+
+        /// <summary>Connects to a session made for this client; null when the server does not answer.</summary>
+        private async Task<ReliableLink?> OpenSessionAsync(ReliableSessionInfo session, TimeSpan timeout)
+        {
+            if (_links.Length == 0)
+            {
+                LocalEndPoint = session.Local;
+                ServerEndPoint = session.Server;
+            }
+            if (session.NatType == STUNNATType.Symmetric)
+                return await OpenSymmetricAsync(session, timeout);
+
+            ReliableSocket? socket = OpenSocket(session.Path, session.Bound, session.Local.Port);
+            if (socket == null)
+                return null;
+            // Before connecting: MPRoam hands the server's answer to this manager.
+            if (_links.Length == 0)
+                LiteNetManager = socket.Manager;
+            NetPeer? peer = null;
+            try
+            {
+                peer = await ConnectAsync(socket.Manager, session.Server, session.Key, timeout);
+            }
+            finally
+            {
+                if (peer == null)
+                    Retire(socket.Manager);
+            }
+            return peer == null ? null : new ReliableLink(session, socket, peer, ChannelsCount);
+        }
+
+        private ReliableSocket? OpenSocket(NetworkPath? path, bool bind, int port)
+        {
+            NetManager manager = CreateManager();
+            manager.UpdateTime = 1;
+            manager.PingInterval = _links.Length > 0 ? SeveralLinksPingMs : SingleLinkPingMs;
+            manager.OutboundPath = OutboundPath;
+            var socket = new ReliableSocket(manager, path, bind);
+            if (!manager.Start(port))
+            {
+                Logger.Log($"Could not open UDP port {port}{(socket.Bound ? " on " + path!.Name : string.Empty)}.");
+                return null;
+            }
+            Track(manager);
+            return socket;
+        }
+
+        private NetManager CreateManager() => new NetManager(this)
+        {
+            ChannelsCount = ChannelsCount,
+            UnsyncedEvents = true,
+            AutoRecycle = true,
+            EnableStatistics = true,
+            SenderCongestionControl = MozStatic.SenderCongestionControl,
+            DisconnectTimeout = DisconnectTimeout,
+            MaxConnectAttempts = MaxConnectionRetries
+        };
+
+        /// <summary>Sends connection requests until the server answers; null after <paramref name="timeout"/>.</summary>
+        private async Task<NetPeer?> ConnectAsync(NetManager manager, IPEndPoint server, string key, TimeSpan timeout)
+        {
+            var clock = Stopwatch.StartNew();
+            NetPeer? peer = null;
+            while (manager.IsRunning)
+            {
+                _stop.Token.ThrowIfCancellationRequested();
+                // Null while LiteNet still handles a request from that address.
+                if (peer == null || peer.ConnectionState == ConnectionState.Disconnected)
+                    peer = manager.Connect(server, key);
+                if (peer is { ConnectionState: ConnectionState.Connected })
+                    return peer;
+                if (clock.Elapsed >= timeout)
+                    break;
+                await Task.Delay(20, _stop.Token);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Symmetric NAT: every socket gets another public port, and the server punches a range of them, so many sockets try
+        /// at once and the first that gets through stays.
+        /// </summary>
+        private async Task<ReliableLink?> OpenSymmetricAsync(ReliableSessionInfo session, TimeSpan timeout)
+        {
+            var pool = new List<ReliableSocket>();
+            ReliableSocket? found = null;
+            try
+            {
+                for (int i = 0; i < symmetricConnectionClientCount; i++)
+                {
+                    NetManager manager = CreateManager();
+                    manager.UpdateTime = 50;
+                    manager.PingInterval = 3000;
+                    manager.MaxConnectAttempts = (int)(timeout.TotalMilliseconds / manager.ReconnectDelay) + 1;
+                    var socket = new ReliableSocket(manager, session.Path, session.Bound);
+                    if (!manager.StartInManualMode(0))
+                        break; // out of sockets: use what there is
+                    pool.Add(socket);
+                    manager.Connect(session.Server, session.Key);
+                }
+
+                var clock = Stopwatch.StartNew();
+                long last = 0;
+                while (found == null && clock.Elapsed < timeout && pool.Count > 0)
+                {
+                    long now = clock.ElapsedMilliseconds;
+                    foreach (ReliableSocket socket in pool)
+                    {
+                        NetManager manager = socket.Manager;
+                        manager.PollEvents();
+                        manager.ManualUpdate((int)(now - last));
+                        if (manager.ConnectedPeersCount > 0)
+                        {
+                            found = socket;
+                            break;
+                        }
+                    }
+                    last = now;
+                    if (found == null)
+                        await Task.Delay(16, _stop.Token);
+                }
+            }
+            finally
+            {
+                _ = Task.Run(() =>
+                {
+                    foreach (ReliableSocket socket in pool)
+                    {
+                        if (ReferenceEquals(socket, found))
+                            continue;
+                        try { socket.Manager.Stop(); }
+                        catch (Exception ex) { Logger.LogException(ex); }
+                    }
+                });
+            }
+            if (found == null)
+                return null;
+
+            NetManager winner = found.Manager;
+            winner.MaxConnectAttempts = MaxConnectionRetries;
+            Track(winner);
+            _ = Task.Run(async () =>
+            {
+                var clock = Stopwatch.StartNew();
+                while (winner.IsRunning)
+                {
+                    int elapsed = (int)clock.ElapsedMilliseconds;
+                    clock.Restart();
+                    try
+                    {
+                        winner.PollEvents();
+                        winner.ManualUpdate(elapsed);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogException(ex);
+                    }
+                    await Task.Delay(10);
+                }
+            });
+            var peers = new List<NetPeer>(1);
+            winner.GetPeersNonAlloc(peers, ConnectionState.Connected);
+            if (peers.Count > 0)
+                return new ReliableLink(session, found, peers[0], ChannelsCount);
+            Retire(winner);
+            return null;
+        }
+
+        private void StartListeners()
+        {
+            const int portsToTry = 50;
+            for (int i = 0; ; i++)
+            {
+                var listener = new TcpListener(IPAddress.Any, TcpListenPort);
+                try
+                {
+                    listener.Server.NoDelay = true;
+                    listener.Start();
+                    TcpServer = listener;
+                    break;
+                }
+                catch (SocketException ex)
+                {
+                    listener.Stop();
+                    Logger.Log($"Socks5 port {TcpListenPort}: {ex.Message}");
+                    if (i == portsToTry)
+                        throw new Exception("Couldn't bind the socks server", ex);
+                    _TcpListenPort++;
+                }
+            }
+            Logger.WriteLineWithColor($"Socks5 server started on {IPAddress.Any}:{TcpListenPort}", ConsoleColor.Green);
+            Logger.WriteLineWithColor($"socks5://127.0.0.1:{TcpListenPort}", ConsoleColor.Green);
+
+            if (HttpListenPort == 0)
+            {
+                Logger.Log("Skipping http listen");
+            }
+            else
+            {
+                for (int i = 0; ; i++)
+                {
+                    try
+                    {
+                        HttpProxy = new HttpToSocks5Proxy("127.0.0.1", TcpListenPort, HttpListenPort);
+                        break;
+                    }
+                    catch (SocketException ex)
+                    {
+                        if (i == portsToTry)
+                            throw new Exception("Couldn't bind the HTTP server", ex);
+                        _HttpListenPort++;
+                    }
+                }
+                Logger.WriteLineWithColor($"HTTP server started on {IPAddress.Any}:{HttpListenPort}", ConsoleColor.Green);
+                Logger.WriteLineWithColor($"Http://127.0.0.1:{HttpProxy.InternalServerPort}", ConsoleColor.Green);
+            }
+            PortsChanged?.Invoke(this, new Tuple<int, int, int>(TcpListenPort, HttpListenPort, MtServerPort));
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            TcpListener listener = TcpServer;
+            while (!_stop.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync();
+                }
+                catch (Exception ex)
+                {
+                    if (_stop.IsCancellationRequested)
+                        return;
+                    // For example out of file descriptors, or the program left before it was accepted.
+                    Logger.Log($"Accepting a local connection failed: {ex.Message}");
+                    await Task.Delay(100);
+                    continue;
+                }
+                _ = Task.Run(() => HandleClientAsync(client));
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client)
+        {
+            try
+            {
+                NetPeer? peer = await WaitForPeerAsync();
+                if (peer == null)
+                {
+                    client.Dispose();
+                    return;
+                }
+                await RunStreamAsync(AllocateConnectionId(), AcquireChannel(peer), client, peer);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log(ex.Message + Environment.NewLine + ex.StackTrace);
+                client.Dispose();
+            }
+        }
+
+        /// <summary>Carries one local TCP connection over <paramref name="peer"/> until either side ends it.</summary>
+        internal async Task RunStreamAsync(ushort id, byte channel, TcpClient client, NetPeer peer)
+        {
+            MozLiteNetReliableConnection stream;
+            try
+            {
+                stream = new MozLiteNetReliableConnection(id, channel, client, peer, MaxOutboundPackets);
+            }
+            catch
+            {
+                ReleaseChannel(peer, channel); // the program has already left
+                throw;
+            }
+            stream.DataAvailable += Con_DataAvailable;
+            stream.ConnectionClosed += Con_ConnectionClosed;
+            lock (Connections)
+                Connections[id] = stream;
+            LinkOf(peer)?.PickArrived();
+            // A peer lost before this line did not know the stream yet.
+            if (peer.ConnectionState != ConnectionState.Connected)
+                stream.Abort();
+            else
+                await stream.StartConnectionAsync();
+        }
+
+        /// <summary>The peer's LiteNet channel with the fewest streams.</summary>
+        internal byte AcquireChannel(NetPeer peer)
+        {
+            short[] channels = LinkOf(peer)!.Channels;
+            lock (channels)
+            {
+                int channel = Array.IndexOf(channels, channels.Min());
+                channels[channel]++;
+                return (byte)channel;
+            }
+        }
+
+        internal void ReleaseChannel(NetPeer peer, byte channel)
+        {
+            short[] channels = LinkOf(peer)!.Channels;
+            lock (channels)
+                channels[channel]--;
+        }
+
+        /// <summary>The end, from whichever side: stops everything once and reports it once.</summary>
+        private void End()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) != 0)
+                return;
+            _stop.Cancel();
+            ReliableLink[] links;
+            lock (_linkLock)
+            {
+                links = _links;
+                _links = Array.Empty<ReliableLink>();
+                foreach (NetManager manager in _managers.ToArray())
+                    RetireLocked(manager);
+            }
+            foreach (ReliableLink link in links)
+            {
+                link.MarkClosed();
+                link.Traffic?.SocketClosed();
+            }
+            MozLiteNetReliableConnection[] open;
+            lock (Connections) open = Connections.Values.ToArray();
+            foreach (MozLiteNetReliableConnection stream in open) stream.Close();
+            foreach (SubTunInfo relay in udpRelaysDictionary.Values)
+            {
+                try { relay.RelayManager?.Dispose(); }
+                catch (Exception ex) { Logger.LogException(ex); }
+            }
+            StopListeners();
+            if (TcpServer != null)
+            {
+                StatusUpdate?.Invoke(this, StatusResult.InternalServerStopped);
+                Logger.Log("Internal server stopped.");
+            }
+            StatusUpdate?.Invoke(this, StatusResult.UDPDisconnected);
+        }
+
+        private void StopListeners()
+        {
+            try { HttpProxy?.StopInternalServer(); }
+            catch (Exception ex) { Logger.LogException(ex); }
+            try { TcpServer?.Stop(); }
+            catch (Exception ex) { Logger.LogException(ex); }
+        }
+
+        public void Dispose() => End();
+    }
+}

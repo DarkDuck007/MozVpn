@@ -15,6 +15,11 @@ namespace MozUtil.Clients.MPRoam
         bool IsClosed { get; }
         /// <summary>Draining routes take no new data (rotation: the client is about to close it).</summary>
         bool IsDraining { get; }
+        /// <summary>
+        /// Whether this end may send data on it (see <see cref="MPRoamDirection"/>). Control frames are always fine, and so
+        /// is data while no connection of the right direction is open (StreamRouteScheduler).
+        /// </summary>
+        bool SendsData { get; }
         int QueuedBytes { get; }
         /// <summary><see cref="Stopwatch"/> timestamp of the last frame received (the client pings every route each second).</summary>
         long LastReceiveTimestamp { get; }
@@ -45,6 +50,7 @@ namespace MozUtil.Clients.MPRoam
         private int _queuedBytes;
         private int _closed;
         private volatile bool _draining;
+        private volatile bool _sendsData = true;
 
         public StreamRouteConnection(int id, string description, StreamRouteChannel channel, byte typeMask,
             StreamRoutePool.DataHandler onData, Action<StreamRouteConnection, string> onClosed, ControlHandler? onControl = null)
@@ -63,6 +69,7 @@ namespace MozUtil.Clients.MPRoam
 
         public int Id { get; }
         public string Description { get; }
+        public System.Net.IPEndPoint? RemoteEndPoint => _channel.RemoteEndPoint;
         public long OpenedTimestamp { get; }
         public long LastReceiveTimestamp;
         /// <summary>Last data frame received (pings excluded): when a draining connection has gone quiet.</summary>
@@ -73,6 +80,14 @@ namespace MozUtil.Clients.MPRoam
         /// <summary>Smoothed ping RTT in milliseconds (0 until the first pong).</summary>
         public double RttMs;
         public bool IsDraining => _draining;
+        public bool SendsData { get => _sendsData; set => _sendsData = value; }
+        /// <summary>What it was opened for.</summary>
+        public MPRoamDirection Direction { get; init; }
+        /// <summary>Client pool: the server keeps to <see cref="Direction"/> too; until it says so, both ways are used.</summary>
+        public bool DirectionConfirmed { get => _directionConfirmed; set => _directionConfirmed = value; }
+        private volatile bool _directionConfirmed;
+        /// <summary>The direction in force.</summary>
+        public MPRoamDirection ActiveDirection => _directionConfirmed ? Direction : MPRoamDirection.Both;
         public long DrainStartedTimestamp { get; private set; }
         /// <summary>When this connection should be replaced (rotation); 0 = never.</summary>
         public long ReplaceAtTimestamp { get; set; }

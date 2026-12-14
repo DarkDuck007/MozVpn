@@ -163,6 +163,53 @@ A UDP path smaller than 1500 bytes that only becomes usable after a session star
   connections rotating every 30–120 s that is about 4–16 sockets at a time. The old 8 s test setting would have
   been ~30.
 
+## One-way connections (2026-12-14)
+
+Every other stream connection carries data only up, the others only down. With the default of 8 that is 4 + 4 per interface.
+
+- The client asks per connection with a Hello bit (`StreamRouteUpOnly` / `StreamRouteDownOnly`). The server confirms with a
+  `Direction` frame right after the HelloAck. Only then is the connection one-way, so an older server or client keeps
+  two-way connections and nothing else changes.
+- Pings, Mode, Drain and the other control frames go both ways on every connection.
+- While no connection of a direction is open and answering (the very first one, or after losing them; silent for 2 s counts as
+  lost), data borrows the others. The session could not start otherwise.
+- A replacement keeps its predecessor's direction. Which type and port a dial takes is unchanged: the next one, whether or
+  not the last succeeded.
+- "Too slow" compares connections of the same direction only, and only while that direction is busy.
+
+**More connections where they help** (`StreamRouteGrowth`, per direction). LiteNet asks for room only when a packet is waiting, so
+"no room" means data waits because every connection is full. The client sees that itself for uploads; for downloads the
+server reports it once a second (`Limited` frame).
+
+- Limited for 3 s: double that direction's connections, up to 16 per interface.
+- Judge the new ones after 3 s of settling and 3 s of measuring. At least 10% faster: keep them, and maybe double again.
+  Otherwise go back and wait 60 s before the next try, doubling up to 15 min.
+- 60 s without the limit: back to the base number.
+
+Results (emulated, 40 ms RTT, 8 transfers, `bench-2026-12-14/`; Mbit/s at the end of 20-32 s, small requests p50):
+
+| Network | Old down / up | New down / up | Connections |
+| --- | --- | --- | --- |
+| 20 Mbit/s per connection | 145 / 145 | **294-303 / 288-300** | 4 -> 8 -> 16, each direction by itself |
+| 100 Mbit/s for everything | 93-95 / 93-98 | 93-94 / 93-95 | 8 tried, back to 4 |
+| Two networks: 20 per connection + 30 in total | 179 / 176 | **343 / 323** | 16 per interface |
+
+The old column of the last row is the new client with the old server. The price: on a network that limits each connection, the first seconds are
+slower (first 5 s: 84 instead of 144 down), until connections were added. `conns=` raises the starting number. Small
+requests during uploads took 373-641 ms instead of 323 (one valid old run) when the link was full.
+
+## One server address per direction (2026-12-14)
+
+For a server with two public IPs: all upstream connections go to one, all downstream connections to the other. The client dials
+everything, so this is a client setting; the wire format is unchanged. Plan, results and rollout: [2026-12-14-split-ip.md](2026-12-14-split-ip.md).
+
+- `up=HOST` and `down=HOST` (server line, or among a profile's or catalogue entry's `streamRoutes`) split every route. Only the
+  dialled address changes; Host and SNI stay, so a wss certificate still matches. `@dir=up|down` after a single `tcp=`/`ws=` spec
+  restricts just that one.
+- Each direction rotates through its own endpoints. If one direction's address is blocked, the other is not held up, and the data
+  uses it (the rule above).
+- An older server ignores directions. What the client sends still keeps to the upstream address; the server answers on both.
+
 ## Congestion control on stream routes
 
 Striped over several TCP connections, LiteNet packets are reordered but not lost in transit: when one
@@ -196,7 +243,9 @@ Server line parameters (in the URI fragment next to `seed=`):
 | `tcp` | `tcp=6890` or `tcp=1.2.3.4:6890` | Raw TCP route endpoint (host defaults to the server host) |
 | `ws` | `ws=ws://de.example.com/mproam`, `ws=wss://cdn.example.com/mproam` | WebSocket route endpoint; repeatable |
 | `ws` with overrides | `ws=ws://104.16.1.2:80/mproam@host=a.example.com` , `...@sni=b.example.com` | Dial the URL's host, send another `Host`/SNI |
-| `conns` | `conns=8` | Stream connections in total (default 8; dials rotate over the endpoints in order) |
+| either with a direction | `tcp=1.2.3.4:993@dir=down`, `ws=/mproam@dir=up` | Only for connections of that direction |
+| `up`, `down` | `up=168.110.52.213&down=129.203.176.236` | Where to dial the upstream / downstream connections of every route without `@dir` |
+| `conns` | `conns=8` | Stream connections per interface at rest, half up and half down (default 8; more are added when needed; dials rotate over the endpoints in order) |
 | `rotate` | `rotate=30-120`, `rotate=180` | Connection lifetime range in seconds; one number N means N·3/4..N·5/4; 0 = never rotate. Overrides the profile setting |
 
 Server environment (in `moz.env`, only used when `MOZ_ROAM_ENABLED=true`):

@@ -117,8 +117,9 @@ namespace MozUtil.Clients
             {
                 _helloCapabilities |= MozProtocolCapabilities.MPRoamStreamRoutes;
                 _pool = new StreamRoutePool(streamEndpoints, streamOptions ?? new StreamRoutePoolOptions(), _typeMask,
-                    () => MZRoamProtocol.BuildHelloPacket(_seed, _clientNonce,
-                        MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds), capabilities: _helloCapabilities),
+                    direction => MZRoamProtocol.BuildHelloPacket(_seed, _clientNonce,
+                        MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds),
+                        capabilities: _helloCapabilities | MPRoamProtocol.DirectionCapability(direction)),
                     VerifyStreamHelloAck,
                     StreamPacketToLiteNet);
                 _pool.InboundBacklog = () => LiteNetBacklog?.Invoke() ?? 0;
@@ -127,7 +128,7 @@ namespace MozUtil.Clients
                     // Dropped when oversized (MTU guard) or past the hard cap: LiteNet's problem, never the UDP path's.
                     _pool.TrySendData(packet, out carrier);
                     return true;
-                });
+                }, _pool.UpstreamDemand);
             }
         }
 
@@ -207,6 +208,7 @@ namespace MozUtil.Clients
             IPAddress serverIp = _serverIp!;
             AddressFamily remoteFamily = serverIp.AddressFamily;
             _paths.Server = serverIp;
+            UpdateSecondaryNetworkDemand();
 
             _localSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             MZRoamProtocol.ConfigureRelaySocket(_localSocket, internetFacing: false);
@@ -1027,7 +1029,26 @@ namespace MozUtil.Clients
                         active = recent;
                     }
                     rows.Add((order, last, new LinkStat("u" + c.Label + c.Port, c.Label + ":" + c.Port, state,
-                        Interlocked.Read(ref c.Tx), Interlocked.Read(ref c.Rx), active)));
+                        Interlocked.Read(ref c.Tx), Interlocked.Read(ref c.Rx), active, new[]
+                        {
+                            ("Status", state switch
+                            {
+                                "blocked" => "UDP is blocked",
+                                "dead" => "Standing by, but the server does not answer over UDP",
+                                "standby" => "Standing by; data goes over TCP",
+                                "no ans" => "No answer at the moment",
+                                "data" => "Carrying data",
+                                "ready" => "Tested, about to be used",
+                                "opening" => "Being opened",
+                                "drain" => "Replaced, receiving the rest",
+                                _ => "No longer used"
+                            }),
+                            ("Server IP", LinkStat.DescribeEndPoint(new IPEndPoint(_serverIp!, c.Port))),
+                            ("Protocol", "UDP"),
+                            // Counters outlive their link; of an earlier one only the interface name is left.
+                            ("Network", c.Label == link.Label ? LinkStat.DescribeNetwork(link.Path, _serverIp!.AddressFamily)
+                                : c.Label.Length > 0 ? c.Label.TrimEnd() : LinkStat.DescribeNetwork(null))
+                        })));
                 }
                 if (stale != null)
                     foreach (var key in stale)

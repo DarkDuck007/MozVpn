@@ -177,11 +177,32 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
 
     /// <summary>
     /// Set while Moz re-establishes a dropped connection: the connect button shows the yellow-on-red ring.
-    /// Nothing sets it yet; automatic reconnection will.
     /// </summary>
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ConnectRingActivity))]
+    [NotifyPropertyChangedFor(nameof(ConnectRingActivity), nameof(IsTitleGood), nameof(IsTitlePending))]
     private bool _isReconnecting;
+
+    /// <summary>The status title's colour: it must not look connected while the server is away.</summary>
+    public bool IsTitleGood => IsConnected && !IsReconnecting;
+    public bool IsTitlePending => IsConnecting || IsReconnecting;
+
+    private (string Title, string Detail) _beforeReconnect;
+
+    private void ShowReconnecting(bool reconnecting)
+    {
+        if (IsReconnecting == reconnecting) return;
+        IsReconnecting = reconnecting;
+        if (reconnecting)
+        {
+            _beforeReconnect = (StatusTitle, StatusDetail);
+            StatusTitle = "Reconnecting…";
+            StatusDetail = $"{ActiveServerName} stopped responding. Trying again…";
+        }
+        else if (State == EasyState.Connected)
+        {
+            (StatusTitle, StatusDetail) = _beforeReconnect;
+        }
+    }
 
     /// <summary>What the ring around the connect button shows. Priority: reconnecting, connecting, then background work.</summary>
     public RingActivity ConnectRingActivity =>
@@ -190,7 +211,12 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
         : State == EasyState.Connected && ConnectedWork.IsActive ? RingActivity.Working
         : RingActivity.None;
 
-    partial void OnStateChanged(EasyState value) => OnPropertyChanged(nameof(ConnectRingActivity));
+    partial void OnStateChanged(EasyState value)
+    {
+        OnPropertyChanged(nameof(ConnectRingActivity));
+        OnPropertyChanged(nameof(IsTitleGood));
+        OnPropertyChanged(nameof(IsTitlePending));
+    }
 
     /// <summary>Restores the persisted pick and TUN preference. Call after settings are loaded.</summary>
     public void Load()
@@ -443,6 +469,7 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
             _userDisconnecting = false;
         }
 
+        IsReconnecting = false;
         ActiveConnection = null;
         ActiveServer = null;
         ActiveServerName = string.Empty;
@@ -459,12 +486,19 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
             OnPropertyChanged(nameof(SystemProxyButtonText));
             return;
         }
+        if (e.PropertyName == nameof(ConnectionViewModel.IsReconnecting))
+        {
+            if (ReferenceEquals(sender, ActiveConnection) && ActiveConnection is { IsConnected: true } active)
+                ShowReconnecting(active.IsReconnecting);
+            return;
+        }
         if (e.PropertyName != nameof(ConnectionViewModel.IsConnected) || sender is not ConnectionViewModel connection)
             return;
         if (connection.IsConnected || _userDisconnecting || !ReferenceEquals(connection, ActiveConnection))
             return;
 
         // The tunnel dropped and MozManager gave up reconnecting.
+        IsReconnecting = false;
         connection.PropertyChanged -= OnActiveConnectionChanged;
         var vpn = AppServices.VpnManager;
         var ownsRunningTun = vpn is { IsVpnRunning: true } && string.Equals(vpn.ActiveProfileName, connection.Name, StringComparison.Ordinal);

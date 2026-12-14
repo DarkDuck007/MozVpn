@@ -106,6 +106,15 @@ The server enables it by default (`MOZ_SENDER_CC=false` in `moz.env` restores st
 need the client. `MOZ_CC_DEBUG=1` on the server logs each peer's controller state every 500 ms while data flows.
 With it, channel count (32/64) no longer affects overhead, because the window is per peer rather than per channel.
 
+Two sender-side fixes from 2026-12-14 (also wire compatible; downloads need the server, uploads the client):
+
+- **Channels take turns.** The first busy channel used to fill the window on every update, so of eight parallel
+  downloads one got all the bandwidth and the others almost none. Channels now send 16 packets each in rotation.
+- **Pacing makes up for a stalled process**, up to `CcPacingCatchUpMs` (100 ms). On a shared host the process is frozen for
+  25-77 ms at a time. Pacing threw that time away, the lower delivery rate became the next bandwidth estimate, and the speed
+  sank to about 1 Mbit/s on la, whose path carries 170 with TCP. Idle time earns no credit, because the update loop refills on
+  every tick.
+
 ### High-jitter link mode (`HighJitterPath`, bit 6)
 
 Hundreds of ms of delay jitter (unstable mobile, satellite and heavily congested paths) broke the controller. In a
@@ -142,12 +151,33 @@ Result (netem, no rate limit, 20 s transfers; MiB/s down / up, stock LiteNet in 
 1.15-1.39 (stock 1.12-1.47). The policer loss bound counts only RACK losses, so it is effectively off while
 the mode is engaged; on paths that keep packets in order the mode stays idle and the bound works. `MOZ_CLI_HIGH_JITTER=1` enables it in `MozVPN_CLI`.
 
+## Streams of a lost peer (2026-12-14, no wire change)
+
+LiteNet forgets unacknowledged packets when a peer times out, so a stream that goes on over the next peer has a hole in its
+data. Both ends now tie each stream to the peer that opened it and reset it when that peer is lost.
+
+- New server, older client: the server sends normal close frames for those streams to the next peer of the session.
+- New client, older server (which keeps such streams and goes on sending them): the client sends close frames for them after
+  reconnecting, and ignores what still arrives.
+
 ## Stream route scheduling (`StreamRouteScheduling`, bit 7)
 
 The server advertises that it sends each packet on the stream route where it should arrive first, instead of in turn. The
 client then uses all network interfaces at once all the time; with older servers only during large transfers. There is no
 new packet: each end measures routes with the existing Ping/Pong frames, so either end gains from it alone. Design and
 numbers: `Planning/MultiInterface/2026-12-12/02-phase2-results.md`.
+
+## One-way stream routes (`StreamRouteUpOnly` bit 8, `StreamRouteDownOnly` bit 9)
+
+These two bits describe one stream connection, not the client: they appear only in that connection's MPRoam Hello, and the
+server removes them before it stores the session's capabilities. A server that knows them answers with a `Direction` control
+frame (kind 5) right after the HelloAck and then sends data only on connections that are not up-only. The client stops
+sending data on down-only connections when it has that frame. A `Limited` frame (kind 6, server to client, once a second)
+carries the percentage of time in which downstream data waited because all connections were full. Both frames are 3 bytes,
+like `Mode`.
+
+Compatible both ways: older servers ignore the bits and never send the frames, so connections stay two-way and the client
+adds none; older clients never set the bits. Design: `Planning/MPRoam/DESIGN.md`.
 
 ## MZRoam route confirmation (`MZRoamRouteConfirmation`, bit 4)
 

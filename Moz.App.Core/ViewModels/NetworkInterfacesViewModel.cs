@@ -37,7 +37,9 @@ public partial class NetworkInterfacesViewModel : ViewModelBase
     private readonly ConnectionTuningSettings _saved;
     private readonly Func<NetworkPathSnapshot> _snapshot;
     private Timer? _timer;
+    private IDisposable? _secondaryDemand;
     private long _lastRefresh;
+    private bool _hasMeteredInterface;
 
     public NetworkInterfacesViewModel(ConnectionTuningSettings saved, Func<NetworkPathSnapshot>? snapshot = null)
     {
@@ -45,14 +47,19 @@ public partial class NetworkInterfacesViewModel : ViewModelBase
         _snapshot = snapshot ?? (() => NetworkPathMonitor.Shared.Current);
         _useOne = saved.InterfaceMode == ConnectionTuningSettings.SingleInterface;
         _useAll = !_useOne;
+        _allowMeteredWithUnmetered = saved.AllowMeteredWithUnmetered;
         if (IsSupported) Refresh();
     }
 
-    /// <summary>False where sockets cannot be bound to an interface (Android for now): the section is hidden.</summary>
+    /// <summary>False where sockets cannot be bound to an interface: the section is hidden.</summary>
     public bool IsSupported => NetworkPathBinder.IsSupported;
+
+    /// <summary>Shown on Android or whenever a metered interface is present.</summary>
+    public bool ShowMeteredOption => OperatingSystem.IsAndroid() || _hasMeteredInterface;
 
     [ObservableProperty] private bool _useAll;
     [ObservableProperty] private bool _useOne;
+    [ObservableProperty] private bool _allowMeteredWithUnmetered;
     [ObservableProperty] private string _notice = string.Empty;
 
     public ObservableCollection<NetworkInterfaceRowViewModel> Rows { get; } = [];
@@ -62,11 +69,13 @@ public partial class NetworkInterfacesViewModel : ViewModelBase
 
     public bool HasChanges =>
         UseOne != (_saved.InterfaceMode == ConnectionTuningSettings.SingleInterface) ||
+        AllowMeteredWithUnmetered != _saved.AllowMeteredWithUnmetered ||
         !Excluded().ToHashSet(StringComparer.Ordinal).SetEquals(_saved.ExcludedInterfaces);
 
     public void ApplyTo(ConnectionTuningSettings target)
     {
         target.InterfaceMode = UseOne ? ConnectionTuningSettings.SingleInterface : ConnectionTuningSettings.AllInterfaces;
+        target.AllowMeteredWithUnmetered = AllowMeteredWithUnmetered;
         target.ExcludedInterfaces = Excluded().ToList();
     }
 
@@ -78,6 +87,7 @@ public partial class NetworkInterfacesViewModel : ViewModelBase
     public void Start()
     {
         if (!IsSupported || _timer is not null) return;
+        _secondaryDemand ??= NetworkPathDemand.Acquire();
         _timer = new Timer(_ =>
         {
             _snapshot(); // scans here, so the UI thread finds it fresh
@@ -92,6 +102,8 @@ public partial class NetworkInterfacesViewModel : ViewModelBase
     {
         _timer?.Dispose();
         _timer = null;
+        _secondaryDemand?.Dispose();
+        _secondaryDemand = null;
     }
 
     public void Refresh()
@@ -105,13 +117,20 @@ public partial class NetworkInterfacesViewModel : ViewModelBase
         // (bridges, container links) and tunnels would only be noise.
         var shown = snapshot.Interfaces.Where(p => p.IsUsable || p.Kind is NetworkPathKind.WiFi or NetworkPathKind.Ethernet
             or NetworkPathKind.Cellular or NetworkPathKind.UsbTethering).ToList();
+        bool anyMetered = shown.Any(p => p.IsMetered);
+        if (anyMetered != _hasMeteredInterface)
+        {
+            _hasMeteredInterface = anyMetered;
+            OnPropertyChanged(nameof(ShowMeteredOption));
+        }
+        bool hasUnmetered = shown.Any(p => p.IsUsable && !p.IsMetered);
         var present = shown.Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
 
         for (int i = Rows.Count - 1; i >= 0; i--)
             if (!present.Contains(Rows[i].Name) && Rows[i].IsUsed)
                 Rows.RemoveAt(i);
         foreach (var path in shown)
-            UpdateRow(GetRow(path.Name), path, seconds);
+            UpdateRow(GetRow(path.Name), path, seconds, hasUnmetered);
         foreach (string name in _saved.ExcludedInterfaces)
             GetRow(name);
         foreach (var row in Rows.Where(r => !present.Contains(r.Name)))
@@ -131,7 +150,7 @@ public partial class NetworkInterfacesViewModel : ViewModelBase
         return row;
     }
 
-    private static void UpdateRow(NetworkInterfaceRowViewModel row, NetworkPath path, double seconds)
+    private void UpdateRow(NetworkInterfaceRowViewModel row, NetworkPath path, double seconds, bool hasUnmetered)
     {
         var traffic = NetworkPathTraffic.For(path.Name);
         long rx = traffic.Rx, tx = traffic.Tx;
@@ -140,8 +159,13 @@ public partial class NetworkInterfacesViewModel : ViewModelBase
             ? $"↓ {Rate(rx - row.LastRx, seconds)}  ↑ {Rate(tx - row.LastTx, seconds)}"
             : string.Empty;
         (row.LastRx, row.LastTx) = (rx, tx);
-        row.Details = $"{KindName(path.Kind)} · {path.Address4 ?? path.Address6 as object ?? "no address"}";
-        row.State = !row.IsUsed ? "Off" : !path.IsUsable ? "No internet route" : active ? "In use" : "Available";
+        string metered = path.IsMetered ? " · metered" : string.Empty;
+        row.Details = $"{KindName(path.Kind)}{metered} · {path.Address4 ?? path.Address6 as object ?? "no address"}";
+        row.State = !row.IsUsed ? "Off"
+            : !path.IsUsable ? "No internet route"
+            : active ? "In use"
+            : (path.IsMetered && hasUnmetered && !AllowMeteredWithUnmetered) ? "Standby (metered)"
+            : "Available";
     }
 
     private static string KindName(NetworkPathKind kind) => kind switch

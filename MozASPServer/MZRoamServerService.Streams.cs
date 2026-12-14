@@ -119,7 +119,7 @@ namespace DirtySocksASP
                 channel.SetHandshakeTimeout(MPRoamProtocol.HelloTimeoutMs);
                 byte[] frame = new byte[MPRoamProtocol.MaxFrameLength];
                 int length = channel.ReadFrame(frame);
-                if (length < 0 || !TryAcceptStreamHello(frame.AsSpan(0, length), out MZRoamSession? session, out byte[]? ack))
+                if (length < 0 || !TryAcceptStreamHello(frame.AsSpan(0, length), out MZRoamSession? session, out byte[]? ack, out MPRoamDirection direction))
                 {
                     channel.Dispose();
                     return;
@@ -132,7 +132,13 @@ namespace DirtySocksASP
                 connection = new StreamRouteConnection(id, $"tcp {remote}", channel, _typeMask,
                     packet => session.OnStreamData(packet),
                     (c, reason) => session.DetachStream(c, reason),
-                    (c, kind, value) => session.OnStreamControl(c, kind, value));
+                    (c, kind, value) => session.OnStreamControl(c, kind, value))
+                {
+                    Direction = direction,
+                    SendsData = direction != MPRoamDirection.Up
+                };
+                if (direction != MPRoamDirection.Both)
+                    connection.TrySendControl(MPRoamControlKind.Direction, (long)direction);
                 session.AttachStream(connection);
                 connection.Start();
             }
@@ -164,13 +170,15 @@ namespace DirtySocksASP
 
             int position = 0;
             if (messageLength < 0 || StreamRouteChannel.ParseFrame(message.AsSpan(0, messageLength), ref position, out ReadOnlySpan<byte> helloFrame) < 0 ||
-                !TryAcceptStreamHello(helloFrame, out MZRoamSession? session, out byte[]? ack))
+                !TryAcceptStreamHello(helloFrame, out MZRoamSession? session, out byte[]? ack, out MPRoamDirection direction))
             {
                 return;
             }
 
-            var route = new WebSocketStreamRoute(Interlocked.Increment(ref _nextStreamRouteId), $"ws {remote}", webSocket, _typeMask);
+            var route = new WebSocketStreamRoute(Interlocked.Increment(ref _nextStreamRouteId), $"ws {remote}", webSocket, _typeMask) { Direction = direction };
             await route.SendFrameNowAsync(ack, cancellationToken).ConfigureAwait(false);
+            if (direction != MPRoamDirection.Both)
+                route.TrySendControl(MPRoamControlKind.Direction, (long)direction);
             session.AttachStream(route);
             Task writer = route.RunWriterAsync();
             try
@@ -223,10 +231,11 @@ namespace DirtySocksASP
         private static readonly bool DebugStreams = Environment.GetEnvironmentVariable("MOZ_ROAM_DEBUG") == "1";
 
         /// <summary>Verifies a stream route's Hello and returns its session (created if the nonce is new) and the HelloAck.</summary>
-        private bool TryAcceptStreamHello(ReadOnlySpan<byte> frame, out MZRoamSession session, out byte[] ack)
+        private bool TryAcceptStreamHello(ReadOnlySpan<byte> frame, out MZRoamSession session, out byte[] ack, out MPRoamDirection direction)
         {
             session = null!;
             ack = null!;
+            direction = MPRoamDirection.Both;
             long currentBucket = MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds);
             int maxSkew = Math.Max(2, (_windowSize + 1) / 2);
             if (!MZRoamProtocol.TryParseAndVerifyHello(frame, _typeMask, _hmacKey, currentBucket, maxSkew,
@@ -242,6 +251,9 @@ namespace DirtySocksASP
                 return false;
             }
 
+            // The direction belongs to this connection, not to the session.
+            direction = MPRoamProtocol.ReadDirection(caps);
+            caps &= ~(MozProtocolCapabilities.StreamRouteUpOnly | MozProtocolCapabilities.StreamRouteDownOnly);
             MZRoamSession? found = GetOrCreateSession(clientNonce, protoVer, minVer, caps, null, null);
             if (found == null)
                 return false;
@@ -388,6 +400,28 @@ namespace DirtySocksASP
 
             private const int SilentRouteSeconds = 10;
 
+            /// <summary>Downstream data that had to wait for a stream route with room.</summary>
+            public StreamRouteDemand DownstreamDemand { get; } = new();
+
+            /// <summary>
+            /// Called once a second: tells a client with one-way connections that downstream is limited by them, so that it
+            /// can try more (StreamRouteGrowth). Nothing is sent while there is nothing to say.
+            /// </summary>
+            public void ReportDemand()
+            {
+                int percent = DownstreamDemand.TakePercent();
+                if (percent == 0)
+                    return;
+                foreach (IStreamRoute route in Volatile.Read(ref _streams))
+                {
+                    if (!route.SendsData && !route.IsClosed && !route.IsDraining)
+                    {
+                        route.TrySendControl(MPRoamControlKind.Limited, percent);
+                        return;
+                    }
+                }
+            }
+
             /// <summary>MOZ_CC_DEBUG=1 also logs each stream route's model every second.</summary>
             private static readonly bool LogStreamModels = Environment.GetEnvironmentVariable("MOZ_CC_DEBUG") == "1";
 
@@ -395,7 +429,7 @@ namespace DirtySocksASP
             {
                 long now = Stopwatch.GetTimestamp();
                 return string.Join(" ", Volatile.Read(ref _streams).Select(r =>
-                    $"[{r.Id} rtt={r.Probe.RttMs:0}/{r.Probe.MinRttMs:0}ms hol={r.Probe.UnansweredMs(now):0}ms q={r.QueuedBytes / 1024} win={r.Probe.InFlightBytes / 1024}/{r.Probe.WindowBytes / 1024}KiB bw={r.Probe.BytesPerSecond * 8 / 1e6:0}Mbit]"));
+                    $"[{r.Id}{(r.SendsData ? "" : " up-only")} rtt={r.Probe.RttMs:0}/{r.Probe.MinRttMs:0}ms hol={r.Probe.UnansweredMs(now):0}ms q={r.QueuedBytes / 1024} win={r.Probe.InFlightBytes / 1024}/{r.Probe.WindowBytes / 1024}KiB bw={r.Probe.BytesPerSecond * 8 / 1e6:0}Mbit]"));
             }
 
             private void CloseStreams()
@@ -441,6 +475,8 @@ namespace DirtySocksASP
             public string Description { get; }
             public bool IsClosed => Volatile.Read(ref _closed) != 0;
             public bool IsDraining => _draining;
+            public MPRoamDirection Direction { get; init; }
+            public bool SendsData => Direction != MPRoamDirection.Up;
             public int QueuedBytes => Volatile.Read(ref _queuedBytes);
             public string CloseReason { get; private set; } = "closed";
             private long _lastReceiveTimestamp = Stopwatch.GetTimestamp();

@@ -32,7 +32,12 @@ namespace MozUtil.Clients.MPRoam
         {
             _socket = socket;
             Stream = stream;
+            try { RemoteEndPoint = socket.RemoteEndPoint as IPEndPoint; }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
+
+        /// <summary>The address it is connected to, also after it closed.</summary>
+        public IPEndPoint? RemoteEndPoint { get; }
 
         protected Stream Stream { get; }
 
@@ -112,7 +117,9 @@ namespace MozUtil.Clients.MPRoam
         {
             IPAddress[] addresses = IPAddress.TryParse(endpoint.ConnectHost, out IPAddress? literal)
                 ? new[] { literal }
-                : Dns.GetHostAddresses(endpoint.ConnectHost);
+                : (bindTo != null && NetworkPathPlatform.Current is { } platform
+                    ? platform.ResolveHost(endpoint.ConnectHost, bindTo)
+                    : Dns.GetHostAddresses(endpoint.ConnectHost));
             if (bindTo != null)
                 addresses = addresses.Where(a => IPAddress.IsLoopback(a) || bindTo.CanReach(a.AddressFamily)).ToArray();
             IPAddress? address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses.FirstOrDefault();
