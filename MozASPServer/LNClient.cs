@@ -156,7 +156,123 @@ namespace DirtySocksASP
          HttpClientCapabilities = capabilities;
       }
 
-      public (int LocalPort, byte[] ConnectionKeyBytes) StartRoamSession()
+      public (int LocalPort, byte[] ConnectionKeyBytes) StartRoamSession() => StartSession(direct: false);
+
+      /// <summary>
+      /// A UDP session that a client asked for over its roam session (ClientCommands.OpenDirectSession): reached on a public
+      /// port of its own, as after /InitLN, but without HTTP or STUN. Independent of the roam session from here on.
+      /// </summary>
+      private static (int LocalPort, byte[] ConnectionKeyBytes) StartDirectSession(LNClient roamSession, HolePunchPeerInfo client)
+      {
+         var session = new LNClient(roamSession.HttpClientProtocolVersion, roamSession.HttpClientMinimumProtocolVersion,
+            roamSession.HttpClientCapabilities);
+         var started = session.StartSession(direct: true);
+         roamSession._directSessions[started.LocalPort] = session;
+         session.Disposed += (_, _) => roamSession._directSessions.TryRemove(started.LocalPort, out LNClient? _);
+         // As after /InitLN the server sends first. A client that does not know its public address is punched at every address
+         // its routes come from, at its local port, which most NATs keep.
+         IPAddress[] targets = client.ipAddress.Equals(IPAddress.Any) || client.ipAddress.Equals(IPAddress.IPv6Any)
+            ? roamSession.KnownClientAddresses?.Invoke().Take(MaxPunchedAddresses).ToArray() ?? Array.Empty<IPAddress>()
+            : new[] { client.ipAddress };
+         Logger.Log($"Direct session on port {started.LocalPort}: punching {string.Join(", ", targets.Select(t => t.ToString()))} " +
+                    $"port {client.Port}{(client.PortsCount > 1 ? "-" + (client.Port + client.PortsCount - 1) : string.Empty)}.");
+         foreach (IPAddress target in targets)
+         {
+            var at = new HolePunchPeerInfo
+            {
+               NatType = client.NatType, addressFamily = target.AddressFamily, ipAddress = target,
+               HolePunchTimeout = client.HolePunchTimeout, Port = client.Port, PortsCount = client.PortsCount
+            };
+            _ = Task.Run(async () =>
+            {
+               try { await session.AttemptHolePunchingAsync(at); }
+               catch (Exception ex) { Logger.LogException(ex); }
+            });
+         }
+         return started;
+      }
+
+      /// <summary>Addresses the client of a roam session is seen at now (UDP route, TCP and WebSocket connections).</summary>
+      public Func<IReadOnlyList<IPAddress>>? KnownClientAddresses { get; set; }
+      private const int MaxPunchedAddresses = 4;
+
+      // Every session costs a socket, two threads and up to 10 s of punching. A client asks for one per network interface.
+      private const int DirectSessionBurst = 6;
+      private static readonly long DirectSessionWindowTicks = TimeSpan.FromSeconds(3).Ticks;
+      private readonly Queue<long> _directSessionTimes = new();
+
+      private bool MayOpenDirectSession()
+      {
+         long now = DateTime.UtcNow.Ticks;
+         lock (_directSessionTimes)
+         {
+            while (_directSessionTimes.TryPeek(out long at) && now - at >= DirectSessionWindowTicks)
+               _directSessionTimes.Dequeue();
+            if (_directSessionTimes.Count >= DirectSessionBurst)
+               return false;
+            _directSessionTimes.Enqueue(now);
+            return true;
+         }
+      }
+
+      private void OpenDirectSession(NetPeer peer, byte[] packet)
+      {
+         if (packet.Length < 8)
+            return;
+         ushort requestId = BitConverter.ToUInt16(packet, 6);
+         int port = 0;
+         byte[]? key = null;
+         if (_isRoamSession && MayOpenDirectSession())
+         {
+            try
+            {
+               HolePunchPeerInfo client = MozStatic.DeserializePunchInfo(packet, 8);
+               client.PortsCount = Math.Clamp(client.PortsCount, 1, MaxPunchedPorts);
+               (port, key) = StartDirectSession(this, client);
+            }
+            catch (Exception ex)
+            {
+               Logger.Log($"Could not open a direct session: {ex.Message}");
+            }
+         }
+         peer.Send(ServerCommandUtils.BuildDirectSessionCommand(requestId, port, key, PublicAddresses.Server), DeliveryMethod.ReliableUnordered);
+      }
+
+      // The direct sessions opened over this roam session, by port.
+      private readonly ConcurrentDictionary<int, LNClient> _directSessions = new();
+      /// <summary>Sent for direct sessions whose own way has failed; not this session's traffic.</summary>
+      private long _relayedBytes;
+      // Of a direct session: the roam session's peer its packets go over, once the client has asked for that.
+      private DirectRelay? _relay;
+      private volatile NetPeer? _relayCarrier;
+
+      private void ReceiveRelayed(LNClient roamSession, NetPeer carrier, byte[] message)
+      {
+         NetManager? server = _Server;
+         NetPeer? own;
+         lock (_Peers)
+            own = _Peers.FirstOrDefault(p => p.ConnectionState == ConnectionState.Connected);
+         if (server == null || own == null)
+            return;
+         _relayCarrier = carrier; // the roam session may have got another peer
+         if (_relay == null)
+         {
+            System.Net.IPEndPoint address = own.EndPoint;
+            _relay = new DirectRelay(SrvLocalPort, () => _relayCarrier, (data, start, length) => server.InjectReceived(data, start, length, address))
+            {
+               Sent = bytes => Interlocked.Add(ref roamSession._relayedBytes, bytes)
+            };
+            server.SendOverride = _relay.Send;
+            own.NotePathChange();
+            Logger.Log($"Direct session on port {SrvLocalPort}: its packets go over the roam session now.");
+         }
+         _relay.Receive(message);
+      }
+
+      /// <summary>A symmetric client asks for the 1000 ports around those it was given, plus 1000.</summary>
+      private const int MaxPunchedPorts = 4000;
+
+      private (int LocalPort, byte[] ConnectionKeyBytes) StartSession(bool direct)
       {
          if (!HttpProtocolCompatible)
             throw new InvalidOperationException("Incompatible Moz protocol version for MZRoam session.");
@@ -178,7 +294,8 @@ namespace DirtySocksASP
             PingInterval = 5000,
             SenderCongestionControl = StaticServers.SenderCongestionControl,
          };
-         _Server.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, 0);
+         if (!(direct ? _Server.Start(0) : _Server.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, 0)))
+            throw new InvalidOperationException("No UDP port could be opened.");
          StartCongestionDebugLog();
          _lastTransportBytesSent = _Server.Statistics.BytesSent;
          IdleTransportGuardTimer.Start();
@@ -238,7 +355,7 @@ namespace DirtySocksASP
             if (server == null || !server.IsRunning)
                return;
 
-            long bytesSent = server.Statistics.BytesSent;
+            long bytesSent = server.Statistics.BytesSent - Interlocked.Read(ref _relayedBytes);
             long delta = Math.Max(0, bytesSent - Interlocked.Exchange(ref _lastTransportBytesSent, bytesSent));
             bool draining = DateTime.UtcNow.Ticks - Interlocked.Read(ref _lastStreamClosedTicks) <
                             IdleGuardDrainGrace.Ticks;
@@ -301,17 +418,12 @@ namespace DirtySocksASP
       private async Task<DisconnectionReason?> AttemptHolePunchingAsync(HolePunchPeerInfo PeerInfo)
       {
          byte[] PunchPacket = new byte[2] { 255, 255 };
-         IPEndPoint ClientEndpoint = new IPEndPoint(PeerInfo.ipAddress, PeerInfo.Port);
          if (PeerInfo.ipAddress.ToString() == "0.0.0.0")
          {
-            if (_context.Connection.RemoteIpAddress is not null)
-               PeerInfo.ipAddress = _context.Connection.RemoteIpAddress;
-            if (_context.Connection.RemoteIpAddress is null)
-            {
-               throw new NullReferenceException("Remote IP Address was null.");
-            }
+            PeerInfo.ipAddress = PublicAddresses.OfClient(_context) ?? throw new NullReferenceException("Remote IP Address was null.");
          }
-         if (_StunResult.NATType == STUNNATType.Symmetric && PeerInfo.NatType == STUNNATType.Symmetric)
+         IPEndPoint ClientEndpoint = new IPEndPoint(PeerInfo.ipAddress, PeerInfo.Port);
+         if (_StunResult?.NATType == STUNNATType.Symmetric && PeerInfo.NatType == STUNNATType.Symmetric)
          {
             return DisconnectionReason.ServerException;
          }
@@ -741,6 +853,13 @@ namespace DirtySocksASP
             if (RecDataUnrel.Length >= 2)
             {
                ushort conID = BitConverter.ToUInt16(RecDataUnrel, 0);
+               if (conID == 0)
+               {
+                  if (DirectRelay.TryReadPort(RecDataUnrel, out int directPort) &&
+                      _directSessions.TryGetValue(directPort, out LNClient? direct))
+                     direct.ReceiveRelayed(this, peer, RecDataUnrel);
+                  return;
+               }
                LNUdpConnection? udpCon;
                lock (udpConnections)
                {
@@ -918,6 +1037,9 @@ namespace DirtySocksASP
                         Con.DataAvailable += Con_DataAvailable;
                         AddStream(Con);
                         SendMtProtoResult(peer, true);
+                        break;
+                     case ClientCommands.OpenDirectSession:
+                        OpenDirectSession(peer, RecData);
                         break;
                      case ClientCommands.CustomUdpRelay:
                         _ = CreateNewUdpRelayAsync(RecData, peer.Id);

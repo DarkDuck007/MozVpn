@@ -39,6 +39,7 @@ namespace DirtySocksASP
          if (roamService != null)
          {
             app.Lifetime.ApplicationStopping.Register(() => roamService.Dispose());
+            _ = PublicAddresses.Server; // known by the time a client asks for a direct session
             // MPRoam WebSocket stream routes (see Planning/MPRoam/DESIGN.md). Works behind nginx / CDN proxies.
             if (roamService.StreamWebSocketPath is { } mpRoamPath)
             {
@@ -52,7 +53,7 @@ namespace DirtySocksASP
                   }
                   using WebSocket webSocket = await context.WebSockets.AcceptWebSocketAsync();
                   string remote = $"{context.Connection.RemoteIpAddress}:{context.Connection.RemotePort}";
-                  await roamService.RunWebSocketRouteAsync(webSocket, remote, context.RequestAborted);
+                  await roamService.RunWebSocketRouteAsync(webSocket, remote, PublicAddresses.OfClient(context), context.RequestAborted);
                });
             }
          }

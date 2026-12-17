@@ -19,6 +19,8 @@ public sealed partial class LinkStatRow : ObservableObject
 
     public string Key { get; }
 
+    /// <summary>A line between two groups of rows instead of a link.</summary>
+    [ObservableProperty] private bool _isSeparator;
     [ObservableProperty] private string _label = string.Empty;
     [ObservableProperty] private string _state = string.Empty;
     [ObservableProperty] private string _down = "0";
@@ -32,6 +34,9 @@ public sealed partial class LinkStatRow : ObservableObject
 
     public void Update(in LinkStat stat, double seconds)
     {
+        IsSeparator = stat.IsSeparator;
+        if (stat.IsSeparator)
+            return;
         Label = stat.Label;
         State = stat.State;
         double up = 0, down = 0;

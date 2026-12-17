@@ -168,7 +168,10 @@ namespace MozVPN_CLI
             if (int.TryParse(Environment.GetEnvironmentVariable("MOZ_CLI_HTTP"), out int http)) config.HPort = http;
             if (int.TryParse(Environment.GetEnvironmentVariable("MOZ_CLI_CHANNELS"), out int channels)) config.MaxChannels = channels;
             string? stun = Environment.GetEnvironmentVariable("MOZ_CLI_STUN");
-            if (!string.IsNullOrWhiteSpace(stun)) config.StunServer = stun;
+            // A list (comma separated, or a file after '@') for MPRoam; Reliable uses the first.
+            string[] stunList = string.IsNullOrWhiteSpace(stun) ? Array.Empty<string>()
+                : (stun.StartsWith('@') ? File.ReadAllLines(stun[1..]) : stun.Split(',')).Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
+            if (stunList.Length > 0) config.StunServer = stunList[0];
             // Skip STUN and announce this address as the public endpoint (networks without NAT or a STUN server).
             string? publicIp = Environment.GetEnvironmentVariable("MOZ_CLI_PUBLIC_IP");
             if (!string.IsNullOrWhiteSpace(publicIp))
@@ -184,6 +187,7 @@ namespace MozVPN_CLI
             Console.WriteLine($"Starting {transport} to {config.ServerAddress} (SOCKS5 :{config.Port}, HTTP :{config.HPort})...");
             var manager = new MozManager(config.ServerAddress, (byte)config.MaxChannels, config.StunServer, config.Port, config.HPort, 10000,
                 false, transport, false, null, false, config.SkipStun, config.StunSpoofLocalEP, config.StunSpoofPublicEP, config.StunSpoofNatType);
+            manager.StunServers = stunList;
             manager.HighJitterLink = Environment.GetEnvironmentVariable("MOZ_CLI_HIGH_JITTER") == "1";
             if (manager.HighJitterLink) Console.WriteLine("High-jitter link mode on.");
             Task.Run(async () =>

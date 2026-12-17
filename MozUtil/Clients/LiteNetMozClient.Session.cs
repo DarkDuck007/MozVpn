@@ -87,6 +87,8 @@ namespace MozUtil.Clients
                 _ = AcceptLoopAsync();
                 if (Paths != null)
                     _ = LinkLoopAsync();
+                if (DirectSessions != null)
+                    _ = DirectLoopAsync();
                 await RunSessionAsync();
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested)
@@ -113,11 +115,30 @@ namespace MozUtil.Clients
                     return;
                 if (ActivePeer != null)
                     continue;
-                StatusUpdate?.Invoke(this, StatusResult.UDPReconnecting);
+                // Programs can still work over MPRoam's direct connection, so there is nothing to report while it lasts.
+                if (!IsDirectUp)
+                    ReportReconnecting();
                 if (!await ReconnectAsync())
-                    return;
-                StatusUpdate?.Invoke(this, StatusResult.UDPConnected);
+                {
+                    if (!IsDirectUp)
+                        return;
+                    Logger.Log("[MPRoam] Going on with the direct UDP connection alone.");
+                    while (IsDirectUp && ActivePeer == null)
+                        await Task.Delay(250, _stop.Token);
+                    if (ActivePeer == null)
+                        return;
+                }
+                if (Interlocked.Exchange(ref _reconnectingReported, 0) != 0)
+                    StatusUpdate?.Invoke(this, StatusResult.UDPConnected);
             }
+        }
+
+        private int _reconnectingReported;
+
+        private void ReportReconnecting()
+        {
+            if (Interlocked.Exchange(ref _reconnectingReported, 1) == 0)
+                StatusUpdate?.Invoke(this, StatusResult.UDPReconnecting);
         }
 
         private async Task<bool> ReconnectAsync()
@@ -247,21 +268,21 @@ namespace MozUtil.Clients
         }
 
         /// <summary>Connects to a session made for this client; null when the server does not answer.</summary>
-        private async Task<ReliableLink?> OpenSessionAsync(ReliableSessionInfo session, TimeSpan timeout)
+        private async Task<ReliableLink?> OpenSessionAsync(ReliableSessionInfo session, TimeSpan timeout, bool direct = false)
         {
-            if (_links.Length == 0)
+            if (_links.Length == 0 && !direct)
             {
                 LocalEndPoint = session.Local;
                 ServerEndPoint = session.Server;
             }
             if (session.NatType == STUNNATType.Symmetric)
-                return await OpenSymmetricAsync(session, timeout);
+                return await OpenSymmetricAsync(session, timeout, direct);
 
-            ReliableSocket? socket = OpenSocket(session.Path, session.Bound, session.Local.Port);
+            ReliableSocket? socket = OpenSocket(session.Path, session.Bound, session.Local.Port, direct);
             if (socket == null)
                 return null;
             // Before connecting: MPRoam hands the server's answer to this manager.
-            if (_links.Length == 0)
+            if (_links.Length == 0 && !direct)
                 LiteNetManager = socket.Manager;
             NetPeer? peer = null;
             try
@@ -273,15 +294,16 @@ namespace MozUtil.Clients
                 if (peer == null)
                     Retire(socket.Manager);
             }
-            return peer == null ? null : new ReliableLink(session, socket, peer, ChannelsCount);
+            return peer == null ? null : new ReliableLink(session, socket, peer, ChannelsCount) { IsDirect = direct };
         }
 
-        private ReliableSocket? OpenSocket(NetworkPath? path, bool bind, int port)
+        private ReliableSocket? OpenSocket(NetworkPath? path, bool bind, int port, bool direct = false)
         {
-            NetManager manager = CreateManager();
+            NetManager manager = CreateManager(direct);
             manager.UpdateTime = 1;
-            manager.PingInterval = _links.Length > 0 ? SeveralLinksPingMs : SingleLinkPingMs;
-            manager.OutboundPath = OutboundPath;
+            manager.PingInterval = direct || _links.Length > 0 ? SeveralLinksPingMs : SingleLinkPingMs;
+            if (!direct)
+                manager.OutboundPath = OutboundPath;
             var socket = new ReliableSocket(manager, path, bind);
             if (!manager.Start(port))
             {
@@ -292,14 +314,14 @@ namespace MozUtil.Clients
             return socket;
         }
 
-        private NetManager CreateManager() => new NetManager(this)
+        private NetManager CreateManager(bool direct) => new NetManager(direct ? new DirectListener(this) : this)
         {
             ChannelsCount = ChannelsCount,
             UnsyncedEvents = true,
             AutoRecycle = true,
             EnableStatistics = true,
             SenderCongestionControl = MozStatic.SenderCongestionControl,
-            DisconnectTimeout = DisconnectTimeout,
+            DisconnectTimeout = DisconnectTimeout, // direct connections are usually given up before, see DirectDropReason
             MaxConnectAttempts = MaxConnectionRetries
         };
 
@@ -327,7 +349,7 @@ namespace MozUtil.Clients
         /// Symmetric NAT: every socket gets another public port, and the server punches a range of them, so many sockets try
         /// at once and the first that gets through stays.
         /// </summary>
-        private async Task<ReliableLink?> OpenSymmetricAsync(ReliableSessionInfo session, TimeSpan timeout)
+        private async Task<ReliableLink?> OpenSymmetricAsync(ReliableSessionInfo session, TimeSpan timeout, bool direct)
         {
             var pool = new List<ReliableSocket>();
             ReliableSocket? found = null;
@@ -335,7 +357,7 @@ namespace MozUtil.Clients
             {
                 for (int i = 0; i < symmetricConnectionClientCount; i++)
                 {
-                    NetManager manager = CreateManager();
+                    NetManager manager = CreateManager(direct);
                     manager.UpdateTime = 50;
                     manager.PingInterval = 3000;
                     manager.MaxConnectAttempts = (int)(timeout.TotalMilliseconds / manager.ReconnectDelay) + 1;
@@ -385,6 +407,8 @@ namespace MozUtil.Clients
 
             NetManager winner = found.Manager;
             winner.MaxConnectAttempts = MaxConnectionRetries;
+            if (direct)
+                winner.PingInterval = SeveralLinksPingMs;
             Track(winner);
             _ = Task.Run(async () =>
             {
@@ -408,7 +432,7 @@ namespace MozUtil.Clients
             var peers = new List<NetPeer>(1);
             winner.GetPeersNonAlloc(peers, ConnectionState.Connected);
             if (peers.Count > 0)
-                return new ReliableLink(session, found, peers[0], ChannelsCount);
+                return new ReliableLink(session, found, peers[0], ChannelsCount) { IsDirect = direct };
             Retire(winner);
             return null;
         }
@@ -559,8 +583,10 @@ namespace MozUtil.Clients
             ReliableLink[] links;
             lock (_linkLock)
             {
-                links = _links;
+                links = _links.Concat(DirectLinks).ToArray();
                 _links = Array.Empty<ReliableLink>();
+                _directSlots = Array.Empty<DirectSlot>();
+                _relayedLinks = Array.Empty<ReliableLink>();
                 foreach (NetManager manager in _managers.ToArray())
                     RetireLocked(manager);
             }

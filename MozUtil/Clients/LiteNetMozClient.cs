@@ -60,27 +60,7 @@ namespace MozUtil.Clients
         {
             ReliableLink[] links = _links;
             foreach (ReliableLink link in links)
-            {
-                NetPeer peer = link.Peer;
-                string label = (links.Length > 1 || link.Socket.Bound ? link.Path?.Name : null) + ":" + peer.EndPoint.Port;
-                string text = link.Draining ? "closing" : !link.IsResponding && links.Length > 1 ? "silent"
-                    : peer.RoundTripTime > 0 ? peer.RoundTripTime + "ms" : "<1ms";
-                int streams = 0;
-                lock (link.Channels)
-                    foreach (short count in link.Channels)
-                        streams += count;
-                string status = link.Draining ? "Closing once its open connections end"
-                    : !link.IsResponding && links.Length > 1 ? "No answer at the moment" : $"Connected, {text} round trip";
-                into.Add(new LinkStat("p" + link.Id, label, text, peer.Statistics.BytesSent, peer.Statistics.BytesReceived,
-                    link.IsUp && !link.Draining, new[]
-                    {
-                        ("Status", status),
-                        ("Server IP", LinkStat.DescribeEndPoint(peer.EndPoint)),
-                        ("Protocol", "UDP"),
-                        ("Network", LinkStat.DescribeNetwork(link.Path, peer.EndPoint.AddressFamily)),
-                        ("Carries", streams == 1 ? "1 open connection" : streams + " open connections")
-                    }));
-            }
+                into.Add(DescribeLink(link, (links.Length > 1 || link.Socket.Bound ? link.Path?.Name : null) + ":" + link.Peer.EndPoint.Port, links.Length > 1));
             if (links.Length > 0 || LiteNetManager is not { } manager)
                 return;
             var peers = new List<NetPeer>(2);
@@ -98,6 +78,41 @@ namespace MozUtil.Clients
             }
         }
 
+        /// <param name="several">There are other links, so that silence means something (see ReliableLink.IsResponding).</param>
+        private static LinkStat DescribeLink(ReliableLink link, string label, bool several = true)
+        {
+            NetPeer peer = link.Peer;
+            bool silent = several && !link.IsResponding;
+            string text = link.Relay != null ? "relayed" : link.Draining ? "closing" : silent ? "silent"
+                : peer.RoundTripTime > 0 ? peer.RoundTripTime + "ms" : "<1ms";
+            int streams = 0;
+            lock (link.Channels)
+                foreach (short count in link.Channels)
+                    streams += count;
+            string status = link.Relay != null ? "Lost. Its open connections go on over the MPRoam session" : link.Draining ? "Closing once its open connections end"
+                : silent ? "No answer at the moment" : $"Connected, {text} round trip";
+            return new LinkStat("p" + link.Id, label, text, peer.Statistics.BytesSent, peer.Statistics.BytesReceived,
+                link.IsUp && !link.Draining && link.Relay == null, new[]
+                {
+                    ("Status", status),
+                    ("Server IP", LinkStat.DescribeEndPoint(peer.EndPoint)),
+                    ("Protocol", link.IsDirect ? "UDP, straight to one server port" : "UDP"),
+                    ("Network", LinkStat.DescribeNetwork(link.Path, peer.EndPoint.AddressFamily)),
+                    ("Carries", streams == 1 ? "1 open connection" : streams + " open connections")
+                });
+        }
+
+        private static LinkStat DescribeChannel(string keyPrefix, int channel, int streams, int queued, long tx, long rx, string? belongsTo)
+        {
+            var details = new List<(string, string)>(3);
+            if (belongsTo != null)
+                details.Add(("Part of", belongsTo));
+            details.Add(("Carries", streams == 1 ? "1 open connection" : streams + " open connections"));
+            details.Add(("Waiting", queued == 1 ? "1 packet to send" : queued + " packets to send"));
+            return new LinkStat(keyPrefix + channel, "ch" + channel, queued > 0 ? $"{streams}c q{queued}" : $"{streams}c", tx, rx,
+                streams > 0 || queued > 0, details.ToArray());
+        }
+
         /// <summary>Right column for Reliable/MZRoam: one row per LiteNet channel (open streams, send queue, payload bytes).</summary>
         public void CollectChannelStats(List<LinkStat> into)
         {
@@ -112,18 +127,11 @@ namespace MozUtil.Clients
                     queued[ch] += link.Peer.GetPacketsCountInReliableQueue((byte)ch, true);
             }
             for (int ch = 0; ch < ChannelsCount; ch++)
-            {
-                string state = queued[ch] > 0 ? $"{streams[ch]}c q{queued[ch]}" : $"{streams[ch]}c";
-                into.Add(new LinkStat("c" + ch, "ch" + ch, state, Interlocked.Read(ref _channelTx[ch]),
-                    Interlocked.Read(ref _channelRx[ch]), streams[ch] > 0 || queued[ch] > 0, new[]
-                    {
-                        ("Carries", streams[ch] == 1 ? "1 open connection" : streams[ch] + " open connections"),
-                        ("Waiting", queued[ch] == 1 ? "1 packet to send" : queued[ch] + " packets to send")
-                    }));
-            }
+                into.Add(DescribeChannel("c", ch, streams[ch], queued[ch], Interlocked.Read(ref _channelTx[ch]),
+                    Interlocked.Read(ref _channelRx[ch]), belongsTo: null));
         }
 
-        /// <summary>Application bytes moved over all channels in both directions, without resends.</summary>
+        /// <summary>Application bytes moved over the main session's channels in both directions, without resends.</summary>
         public long DeliveredBytes
         {
             get
@@ -178,7 +186,7 @@ namespace MozUtil.Clients
         {
             // Safe for legacy servers: command switches use a default branch for unknown values.
             peer.Send(ClientCommandUtils.BuildProtocolHelloCommand(
-                _highJitterPath ? MozProtocolCapabilities.HighJitterPath : MozProtocolCapabilities.None),
+                (IsDirect(peer) ? _directHighJitter : _highJitterPath) ? MozProtocolCapabilities.HighJitterPath : MozProtocolCapabilities.None),
                 DeliveryMethod.ReliableUnordered);
         }
         private System.Threading.Timer? _ccDebugTimer;
@@ -379,8 +387,17 @@ namespace MozUtil.Clients
         private void HandleReceived(NetPeer peer, NetPacketReader reader, byte channelNumber, DeliveryMethod deliveryMethod)
         {
             byte[] RecData = reader.RawData[reader.UserDataOffset..(reader.UserDataSize + reader.UserDataOffset)];
-            Interlocked.Add(ref _channelRx[channelNumber], RecData.Length);
-            LinkOf(peer)?.AddRx(RecData.Length);
+            ReliableLink? from = LinkOf(peer);
+            if (deliveryMethod == DeliveryMethod.Unreliable && DirectRelay.TryReadPort(RecData, out int directPort))
+            {
+                from?.AddRx(RecData.Length);
+                foreach (ReliableLink relayed in _relayedLinks)
+                    if (relayed.Session.Server.Port == directPort)
+                        relayed.Relay?.Receive(RecData);
+                return;
+            }
+            Interlocked.Add(ref (from is { IsDirect: true } ? from.ChannelRx : _channelRx)[channelNumber], RecData.Length);
+            from?.AddRx(RecData.Length);
             if (RecData.Length < 2)
             {
                 Logger.Log($"Discarded malformed LiteNet packet ({RecData.Length} byte(s)).");
@@ -454,6 +471,9 @@ namespace MozUtil.Clients
                             }
 
                             break;
+                        case ServerCommands.DirectSession:
+                            HandleDirectSession(RecData);
+                            break;
                         case ServerCommands.ProtocolHello:
                             if (MozProtocol.TryReadHello(RecData, 6, out var version, out var minimumVersion,
                                 out var capabilities))
@@ -467,6 +487,9 @@ namespace MozUtil.Clients
                                     peer.Disconnect();
                                     break;
                                 }
+
+                                if (IsDirect(peer))
+                                    break; // the same server, and its routes are the roam session's business
 
                                 ServerProtocolVersion = version;
                                 ServerMinimumProtocolVersion = minimumVersion;
@@ -678,8 +701,9 @@ namespace MozUtil.Clients
                                BitConverter.ToUInt16(rawData, e.StartIndex + 2) != 0;
                 peer.Send(rawData, e.StartIndex, e.Length, e.ChannelID,
                     isClose ? DeliveryMethod.ReliableUnordered : DeliveryMethod.ReliableOrdered);
-                Interlocked.Add(ref _channelTx[e.ChannelID], e.Length);
-                LinkOf(peer)?.AddTx(e.Length);
+                ReliableLink? link = LinkOf(peer);
+                Interlocked.Add(ref (link is { IsDirect: true } ? link.ChannelTx : _channelTx)[e.ChannelID], e.Length);
+                link?.AddTx(e.Length);
                 stream.NoteTraffic(e.Length);
             }
             catch (Exception ex)

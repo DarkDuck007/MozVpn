@@ -9,18 +9,22 @@
   <UserControl.Resources>
     <!-- One row of the live link table: label, state, down/s, up/s, total. Tiny font, no padding: ~9 rows per box. -->
     <DataTemplate x:Key="LinkRowTemplate" x:DataType="models:LinkStatRow">
-      <!-- Transparent, so the gaps between the texts count as the row too. -->
-      <Grid ColumnDefinitions="*,46,26,26,28" Classes="linkRow" Opacity="{Binding RowOpacity}" Background="Transparent"
-            ToolTip.ShowDelay="250">
-        <ToolTip.Tip>
-          <views:LinkDetailsView />
-        </ToolTip.Tip>
-        <TextBlock Grid.Column="0" Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
-        <TextBlock Grid.Column="1" Text="{Binding State}" Classes="linkState" />
-        <TextBlock Grid.Column="2" Text="{Binding Down}" Classes="linkNum" Foreground="{DynamicResource MozInboundBrush}" />
-        <TextBlock Grid.Column="3" Text="{Binding Up}" Classes="linkNum" Foreground="{DynamicResource MozOutboundBrush}" />
-        <TextBlock Grid.Column="4" Text="{Binding Total}" Classes="linkNum" />
-      </Grid>
+      <Panel>
+        <!-- Transparent, so the gaps between the texts count as the row too. -->
+        <Grid ColumnDefinitions="*,46,26,26,28" Classes="linkRow" Opacity="{Binding RowOpacity}" Background="Transparent"
+              IsVisible="{Binding !IsSeparator}" ToolTip.ShowDelay="250">
+          <ToolTip.Tip>
+            <views:LinkDetailsView />
+          </ToolTip.Tip>
+          <TextBlock Grid.Column="0" Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
+          <TextBlock Grid.Column="1" Text="{Binding State}" Classes="linkState" />
+          <TextBlock Grid.Column="2" Text="{Binding Down}" Classes="linkNum" Foreground="{DynamicResource MozInboundBrush}" />
+          <TextBlock Grid.Column="3" Text="{Binding Up}" Classes="linkNum" Foreground="{DynamicResource MozOutboundBrush}" />
+          <TextBlock Grid.Column="4" Text="{Binding Total}" Classes="linkNum" />
+        </Grid>
+        <!-- MPRoam: between the TCP connections and the direct UDP connection's channels. -->
+        <Border IsVisible="{Binding IsSeparator}" Height="1" Margin="0,3" Background="{DynamicResource MozDividerBrush}" />
+      </Panel>
     </DataTemplate>
   </UserControl.Resources>
 

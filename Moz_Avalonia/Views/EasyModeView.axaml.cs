@@ -41,7 +41,7 @@ public partial class EasyModeView : UserControl
     private void OnLinkAreaHolding(object? sender, HoldingRoutedEventArgs e)
     {
         if (e.HoldingState != HoldingState.Started || sender is not Control area ||
-            e.Source is not StyledElement { DataContext: LinkStatRow row }) return;
+            e.Source is not StyledElement { DataContext: LinkStatRow { IsSeparator: false } row }) return;
         e.Handled = true;
         // Anchored to the table, because the row itself can disappear while the details are open.
         new Flyout { Content = new LinkDetailsView { DataContext = row }, Placement = PlacementMode.Top }.ShowAt(area);

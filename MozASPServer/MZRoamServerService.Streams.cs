@@ -139,7 +139,7 @@ namespace DirtySocksASP
                 };
                 if (direction != MPRoamDirection.Both)
                     connection.TrySendControl(MPRoamControlKind.Direction, (long)direction);
-                session.AttachStream(connection);
+                session.AttachStream(connection, (socket.RemoteEndPoint as IPEndPoint)?.Address);
                 connection.Start();
             }
             catch (Exception ex)
@@ -151,7 +151,7 @@ namespace DirtySocksASP
         }
 
         /// <summary>Runs one WebSocket stream route until it closes (Kestrel endpoint).</summary>
-        public async Task RunWebSocketRouteAsync(WebSocket webSocket, string remote, CancellationToken cancellationToken)
+        public async Task RunWebSocketRouteAsync(WebSocket webSocket, string remote, IPAddress? clientAddress, CancellationToken cancellationToken)
         {
             byte[] message = new byte[StreamRouteChannel.MaxBatchBytes + 1024];
             int messageLength;
@@ -179,7 +179,7 @@ namespace DirtySocksASP
             await route.SendFrameNowAsync(ack, cancellationToken).ConfigureAwait(false);
             if (direction != MPRoamDirection.Both)
                 route.TrySendControl(MPRoamControlKind.Direction, (long)direction);
-            session.AttachStream(route);
+            session.AttachStream(route, clientAddress);
             Task writer = route.RunWriterAsync();
             try
             {
@@ -286,7 +286,21 @@ namespace DirtySocksASP
             /// </summary>
             public volatile bool CapLiteNetMtu;
 
-            public void AttachStream(IStreamRoute route)
+            /// <summary>Where the stream routes come from, by route id; locked on <see cref="_streamLock"/>.</summary>
+            private readonly Dictionary<int, IPAddress> _streamAddresses = new();
+
+            /// <summary>The client's public addresses as far as its routes show them.</summary>
+            public IReadOnlyList<IPAddress> KnownClientAddresses()
+            {
+                var found = new List<IPAddress>();
+                if (_route is { } route)
+                    found.Add(((IPEndPoint)ToEndPoint(route.Address)).Address);
+                lock (_streamLock)
+                    found.AddRange(_streamAddresses.Values);
+                return found.Select(a => a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a).Where(a => !IPAddress.IsLoopback(a)).Distinct().ToArray();
+            }
+
+            public void AttachStream(IStreamRoute route, IPAddress? clientAddress)
             {
                 if (Volatile.Read(ref _disposed) != 0)
                 {
@@ -294,7 +308,11 @@ namespace DirtySocksASP
                     return;
                 }
                 lock (_streamLock)
+                {
                     _streams = _streams.Append(route).ToArray();
+                    if (clientAddress != null)
+                        _streamAddresses[route.Id] = clientAddress;
+                }
                 Volatile.Write(ref LastActivityTicks, DateTime.UtcNow.Ticks);
                 if (DebugLog)
                     Logger.Log($"[MPRoam] Session 0x{SessionId:X8}: stream route {route.Id} attached ({StreamCount} total).");
@@ -308,6 +326,7 @@ namespace DirtySocksASP
                     int before = _streams.Length;
                     _streams = _streams.Where(r => !ReferenceEquals(r, route)).ToArray();
                     removed = _streams.Length != before;
+                    _streamAddresses.Remove(route.Id);
                 }
                 if (removed && DebugLog)
                     Logger.Log($"[MPRoam] Session 0x{SessionId:X8}: stream route {route.Id} detached ({reason}; {StreamCount} left).");

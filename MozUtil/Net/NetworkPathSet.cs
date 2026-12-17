@@ -83,6 +83,7 @@ namespace MozUtil.Net
     {
         /// <summary>Our own TUN devices: traffic the system would send there is ours to route around it.</summary>
         private static readonly string[] OwnTunnels = { "moz-tun", "MozTun" };
+        internal static bool IsOwnTunnel(string name) => OwnTunnels.Contains(name, StringComparer.Ordinal);
 
         private readonly NetworkPathMonitor _monitor;
         private readonly Func<IPAddress, IPAddress?> _sourceLookup;
@@ -164,7 +165,7 @@ namespace MozUtil.Net
             NetworkPath? system = source == null ? null
                 : snapshot.Interfaces.FirstOrDefault(p => source.Equals(p.Address4) || source.Equals(p.Address6));
             // Another VPN owns the way to the server: binding to a physical interface would silently leave that VPN.
-            if (system is { Kind: NetworkPathKind.Tunnel } && !OwnTunnels.Contains(system.Name, StringComparer.Ordinal))
+            if (system is { Kind: NetworkPathKind.Tunnel } && !IsOwnTunnel(system.Name))
                 return NetworkPathSelection.System;
 
             NetworkPath[] allowed = usable.Where(p => !_policy.Excluded.Contains(p.Name))

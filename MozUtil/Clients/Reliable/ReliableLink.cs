@@ -32,6 +32,8 @@ namespace MozUtil.Clients
         public NetworkPath? Path { get; }
         /// <summary>Sockets must be tied to <see cref="Path"/>; otherwise it is only a label.</summary>
         public bool Bound { get; }
+        /// <summary>Asked for over the roam session: the server can carry it over that as well (<see cref="NatUtils.DirectRelay"/>).</summary>
+        public bool OpenedInBand { get; init; }
     }
 
     /// <summary>
@@ -64,6 +66,11 @@ namespace MozUtil.Clients
         public string Name => Path?.Name ?? "the system's route";
         /// <summary>Streams per LiteNet channel; locked on itself.</summary>
         public short[] Channels { get; }
+        /// <summary>MPRoam's connection beside the roam session (see LiteNetMozClient.Direct.cs).</summary>
+        public bool IsDirect { get; init; }
+        /// <summary>Payload bytes per channel; only counted here for a direct link.</summary>
+        public long[] ChannelTx { get; } = new long[256];
+        public long[] ChannelRx { get; } = new long[256];
         public JitterDetector Jitter { get; } = new JitterDetector();
         public LinkRateMeter Rate { get; } = new LinkRateMeter();
         public NetworkPathTraffic.Counter? Traffic { get; }
@@ -99,6 +106,10 @@ namespace MozUtil.Clients
 
         /// <summary>Set by the first answered ping, about a second after connecting.</summary>
         public volatile bool RttKnown;
+        /// <summary>When the peer last answered a ping (direct connections only; they are pinged every second).</summary>
+        public long LastPongMs;
+        /// <summary>Set once a direct connection goes over the roam session, for the streams it still has.</summary>
+        public volatile NatUtils.DirectRelay? Relay;
         private const int UnknownRttMs = 500;
         /// <summary>A new link counts as far away until it is measured: LiteNet reports 0 before that, and a distant network
         /// then looked like the nearest one and got the small requests and UDP relays.</summary>

@@ -304,14 +304,17 @@ namespace MozUtil.Clients.MPRoam
             }
         }
 
-        public void Close(string reason)
+        public void Close(string reason) => Close(reason, abort: false);
+
+        /// <param name="abort">It has stopped working: nothing it still holds may arrive later.</param>
+        public void Close(string reason, bool abort)
         {
             if (Interlocked.Exchange(ref _closed, 1) != 0)
                 return;
             Probe.IsClosed = true;
             CloseReason = reason;
             _traffic?.SocketClosed();
-            try { _channel.Dispose(); } catch { }
+            try { if (abort) _channel.Abort(); else _channel.Dispose(); } catch { }
             try { _signal.Release(); } catch { }
             _onClosed(this, reason);
         }

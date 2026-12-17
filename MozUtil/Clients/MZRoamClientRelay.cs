@@ -76,6 +76,26 @@ namespace MozUtil.Clients
         private static readonly long FlapWindowTicks = TimeSpan.FromSeconds(30).Ticks;
         /// <summary>While on stream routes, how often a route Open tests the UDP port.</summary>
         private static readonly long StreamUdpOpenIntervalTicks = TimeSpan.FromMilliseconds(250).Ticks;
+        /// <summary>The same once UDP is known to be blocked on this network (see <see cref="UdpNetworkState.IsBlocked"/>).</summary>
+        private static readonly long BlockedUdpOpenIntervalTicks = TimeSpan.FromSeconds(10).Ticks;
+        private const int BlockedHelloIntervalMs = 2000;
+        private long _lastUdpAnswerTicks;
+        private long _notedUdpAnswerTicks; // route control thread only
+
+        /// <summary>When the server last answered over UDP (UTC ticks; 0 = never).</summary>
+        public long LastUdpAnswerTicks => Volatile.Read(ref _lastUdpAnswerTicks);
+        private long _udpFailingSinceTicks;
+        private int _udpReturns;
+        /// <summary>Longer than it takes to leave a single dead port.</summary>
+        private static readonly long UdpOutageTicks = TimeSpan.FromSeconds(2).Ticks;
+        /// <summary>How often UDP has come back after an outage.</summary>
+        internal int UdpReturns => Volatile.Read(ref _udpReturns);
+        internal string Seed => _seed;
+        /// <summary>The server's roam ports at this moment.</summary>
+        internal int[] CurrentPorts() => MZRoamProtocol.GetPortsForBucket(_seed,
+            MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds), _portCount, _minPort, _maxPort);
+        /// <summary>UDP is blocked here and streams carry the session, so UDP is only tried now and then.</summary>
+        private bool UdpGivenUp => _pool != null && UdpNetworkState.For(_link?.Path).IsBlocked;
 
         public MZRoamClientRelay(
             string serverHost,
@@ -236,6 +256,7 @@ namespace MozUtil.Clients
             byte[] receiveBuffer = new byte[2048];
             int probeCursor = 0;
             long linkOpenedMs = 0;
+            long lastHelloMs = -1;
 
             while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
             {
@@ -258,7 +279,10 @@ namespace MozUtil.Clients
                 byte[] helloPacket = MZRoamProtocol.BuildHelloPacket(_seed, clientNonce, bucketIndex, capabilities: _helloCapabilities);
 
                 // Probe up to 4 ports per tick (or all if fewer) so we quickly cover the bucket without flooding
-                int batch = _udpBlackhole.IsActive ? 0 : Math.Min(ports.Length, 4);
+                bool rest = UdpGivenUp && lastHelloMs >= 0 && sw.ElapsedMilliseconds - lastHelloMs < BlockedHelloIntervalMs;
+                int batch = _udpBlackhole.IsActive || rest ? 0 : Math.Min(ports.Length, 4);
+                if (batch > 0)
+                    lastHelloMs = sw.ElapsedMilliseconds;
                 for (int i = 0; i < batch; i++)
                 {
                     int port = ports[(probeCursor + i) % ports.Length];
@@ -306,6 +330,8 @@ namespace MozUtil.Clients
                         out uint sessionId,
                         out string connKey))
                     {
+                        Volatile.Write(ref _lastUdpAnswerTicks, DateTime.UtcNow.Ticks);
+                        UdpNetworkState.For(link.Path).NoteAnswer();
                         SessionId = sessionId;
                         ConnectionKey = connKey;
                         _pool?.SetSession(sessionId, connKey);
@@ -376,6 +402,12 @@ namespace MozUtil.Clients
                 long now = DateTime.UtcNow.Ticks;
                 try { ManageLinks(now); }
                 catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { Logger.Log($"[MZRoam] Switching interfaces failed: {ex.Message}"); }
+                long answered = LastUdpAnswerTicks;
+                if (answered - _notedUdpAnswerTicks > TimeSpan.TicksPerSecond)
+                {
+                    _notedUdpAnswerTicks = answered;
+                    UdpNetworkState.For(_link?.Path).NoteAnswer();
+                }
                 if (_pool == null)
                     continue;
 
@@ -406,7 +438,10 @@ namespace MozUtil.Clients
                 long firstUnanswered = Volatile.Read(ref _firstUnansweredSendTicks);
                 bool udpFailing = firstUnanswered != 0 && now - firstUnanswered > FailoverTicks;
                 if (udpFailing)
+                {
                     Volatile.Write(ref _udpAnsweredSinceTicks, 0);
+                    Interlocked.CompareExchange(ref _udpFailingSinceTicks, now, 0);
+                }
 
                 MPRoamRouteClass current = RouteClass;
                 if (_forcedClass is { } forced)
@@ -433,7 +468,8 @@ namespace MozUtil.Clients
                 }
 
                 // On streams no data goes to UDP, so route Opens keep testing the port (and drive port rotation).
-                if (RouteClass == MPRoamRouteClass.Stream && now - _lastStreamUdpOpenTicks >= StreamUdpOpenIntervalTicks)
+                if (RouteClass == MPRoamRouteClass.Stream && now - _lastStreamUdpOpenTicks >= StreamUdpOpenIntervalTicks &&
+                    (now - _lastStreamUdpOpenTicks >= BlockedUdpOpenIntervalTicks || !UdpGivenUp))
                 {
                     _lastStreamUdpOpenTicks = now;
                     int port = Volatile.Read(ref _currentPort);
@@ -652,7 +688,10 @@ namespace MozUtil.Clients
             {
                 _currentBucket = bucketIndex;
                 int[] ports = GetOrUpdateBucketPorts(bucketIndex);
-                BeginPending(ports[(int)((uint)_portIndex % (uint)ports.Length)], nowTicks);
+                if (RouteClass == MPRoamRouteClass.Stream && UdpGivenUp)
+                    UsePort(ports[(int)((uint)_portIndex % (uint)ports.Length)]); // nothing to move over, and no Opens for it
+                else
+                    BeginPending(ports[(int)((uint)_portIndex % (uint)ports.Length)], nowTicks);
                 pending = Volatile.Read(ref _pendingPort);
             }
 
@@ -842,6 +881,7 @@ namespace MozUtil.Clients
                     if (sessionId != SessionId)
                         continue;
 
+                    Volatile.Write(ref _lastUdpAnswerTicks, DateTime.UtcNow.Ticks);
                     if (ReferenceEquals(link, _link) && sourcePort == Volatile.Read(ref _currentPort))
                         MarkUdpAnswered();
 
@@ -873,6 +913,7 @@ namespace MozUtil.Clients
                     kind == RouteControlKind.Probe && probeSessionId == SessionId)
                 {
                     Volatile.Write(ref _serverConfirmsRoutes, 1);
+                    Volatile.Write(ref _lastUdpAnswerTicks, DateTime.UtcNow.Ticks);
                     if (!ReferenceEquals(link, _link))
                     {
                         // Only the interface being tried for a return may answer; a retired one must not win the route back.
@@ -913,6 +954,9 @@ namespace MozUtil.Clients
                 Volatile.Write(ref _unansweredRotations, 0);
             if (_deadLinkSwitches != 0)
                 _deadLinkSwitches = 0;
+            if (Volatile.Read(ref _udpFailingSinceTicks) != 0 && Interlocked.Exchange(ref _udpFailingSinceTicks, 0) is var failed &&
+                failed != 0 && DateTime.UtcNow.Ticks - failed >= UdpOutageTicks)
+                Interlocked.Increment(ref _udpReturns);
             if (Volatile.Read(ref _udpAnsweredSinceTicks) == 0)
                 Volatile.Write(ref _udpAnsweredSinceTicks, DateTime.UtcNow.Ticks);
         }

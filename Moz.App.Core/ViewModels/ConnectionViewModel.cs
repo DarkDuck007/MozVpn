@@ -315,6 +315,13 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
             _manager.symmetricConnectionClientCount = Profile.AggressivePortScan ? 3000 : 100;
             _manager.HighJitterLink = Profile.HighJitterLink || ConnectionTuning.HighJitterLink;
             _manager.PathPolicy = ConnectionTuning.PathPolicy;
+            if (IsMPRoam)
+            {
+                // For its direct UDP connection, and only asked when the Moz server cannot say how we look from outside.
+                var own = Profile.StunServer.Trim();
+                _manager.StunServers = (own.Length == 0 || own.Equals("Auto", StringComparison.OrdinalIgnoreCase) ? [] : new[] { own })
+                    .Concat(ResourceCatalog.Load("StunList.txt")).ToArray();
+            }
             _manager.HighJitterSuggested += OnHighJitterSuggested;
             _manager.NewLogArrived += OnLog;
             _manager.LatencyUpdated += OnLatency;

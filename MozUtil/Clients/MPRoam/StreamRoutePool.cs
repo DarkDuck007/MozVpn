@@ -261,7 +261,7 @@ namespace MozUtil.Clients.MPRoam
                     {
                         if (now - Volatile.Read(ref current.LastReceiveTimestamp) > deadTicks)
                         {
-                            current.Close($"nothing received for {MPRoamProtocol.DeadAfterMs} ms");
+                            current.Close($"nothing received for {MPRoamProtocol.DeadAfterMs} ms", abort: true);
                             slot.Current = current = null;
                             readyChanged = true;
                         }
@@ -279,7 +279,7 @@ namespace MozUtil.Clients.MPRoam
                     {
                         if (now - unanswered.OpenedTimestamp > deadTicks)
                         {
-                            unanswered.Close($"replacement never answered a ping in {MPRoamProtocol.DeadAfterMs} ms");
+                            unanswered.Close($"replacement never answered a ping in {MPRoamProtocol.DeadAfterMs} ms", abort: true);
                             slot.Pending = null;
                             slot.PendingReady = false;
                             // The next try takes the next route type, so there is no need to wait long.
@@ -404,7 +404,7 @@ namespace MozUtil.Clients.MPRoam
                 }
                 if (connection.Path != null && !paths.IsPresent(connection.Path))
                 {
-                    connection.Close("interface gone");
+                    connection.Close("interface gone", abort: true);
                     return true;
                 }
                 if (connection.MisplacedSinceTimestamp == 0)

@@ -22,6 +22,7 @@ public sealed class ReliableReconnectTests
         public NetManager Manager { get; }
         public List<(ushort Stream, NetPeer Peer)> Data { get; } = new();
         public List<ushort> Closes { get; } = new();
+        public Action<NetPeer, byte[]>? Unreliable;
 
         public FakeServer(int port = 0, int maxPeers = int.MaxValue)
         {
@@ -33,6 +34,11 @@ public sealed class ReliableReconnectTests
             _listener.NetworkReceiveEvent += (peer, reader, channel, method) =>
             {
                 byte[] data = reader.GetRemainingBytes();
+                if (method == DeliveryMethod.Unreliable)
+                {
+                    Unreliable?.Invoke(peer, data);
+                    return;
+                }
                 ushort id = BitConverter.ToUInt16(data, 0);
                 if (id == 0)
                 {
@@ -56,13 +62,14 @@ public sealed class ReliableReconnectTests
         public List<StatusResult> Statuses { get; } = new();
 
         public Session(FakeServer server, Func<NetworkPath?, CancellationToken, Task<ReliableSessionInfo?>>? renew = null,
-            NetworkPathSet? paths = null)
+            NetworkPathSet? paths = null, IDirectSessionSource? direct = null, int disconnectTimeout = 1500)
         {
             Client = new LiteNetMozClient(new IPEndPoint(IPAddress.Any, 0), server.EndPoint, 4, FreePort(), 0)
             {
-                DisconnectTimeout = 1500,
+                DisconnectTimeout = disconnectTimeout,
                 RenewSession = renew,
                 Paths = paths,
+                DirectSessions = direct,
                 SameSessionWindow = renew == null ? ReconnectPolicy.SameSessionWindow : TimeSpan.FromSeconds(1)
             };
             Client.StatusUpdate += (_, status) => { lock (Statuses) Statuses.Add(status); };

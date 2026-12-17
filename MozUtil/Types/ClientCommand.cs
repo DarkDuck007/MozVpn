@@ -38,6 +38,15 @@ namespace MozUtil.Types
 
          return ReturnBuffer;
       }
+      public static byte[] BuildOpenDirectSessionCommand(ushort requestId, byte[] punchInfo)
+      {
+         byte[] packet = new byte[8 + punchInfo.Length];
+         BitConverter.GetBytes((ushort)ClientCommands.OpenDirectSession).CopyTo(packet, 4);
+         BitConverter.GetBytes(requestId).CopyTo(packet, 6);
+         punchInfo.CopyTo(packet, 8);
+         return packet;
+      }
+
       public static int ReadServerStatsRequestCommand(byte[] command, int Offset)
       {
          return BitConverter.ToInt32(command, Offset);
@@ -166,6 +175,9 @@ namespace MozUtil.Types
       NewMtProtoPipe = 2,
       CustomUdpRelay = 3,
       // Optional, append-only negotiation command. Legacy servers ignore unknown commands.
-      ProtocolHello = 4
+      ProtocolHello = 4,
+      // MPRoam: a direct UDP session of its own beside this roam session (capability DirectUdpSession).
+      // Request id (2 bytes), then the same punch information as the body of /InitLN.
+      OpenDirectSession = 5
    }
 }

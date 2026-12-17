@@ -71,6 +71,9 @@ namespace MozUtil.Clients
         internal NetPeer? ChoosePeer()
         {
             ReliableLink[] links = _links;
+            // Not before its distance is known, about a second after connecting.
+            if (_directSlots.Length > 0)
+                links = links.Concat(UsableDirectLinks()).ToArray();
             if (links.Length < 2)
                 return links.Length == 1 && links[0].IsUp ? links[0].Peer : null;
             ReliableLink[] usable = links.Where(l => l.IsUp && !l.Draining).ToArray();
@@ -164,7 +167,7 @@ namespace MozUtil.Clients
 
         private void UpdatePingInterval()
         {
-            int interval = _links.Length > 1 ? SeveralLinksPingMs : SingleLinkPingMs;
+            int interval = _links.Length > 1 || DirectLinks.Length > 0 ? SeveralLinksPingMs : SingleLinkPingMs;
             foreach (ReliableLink link in _links)
                 link.Socket.Manager.PingInterval = interval;
         }
@@ -290,6 +293,7 @@ namespace MozUtil.Clients
             }
         }
 
+        /// <summary>The peers of the main session, without a direct one beside it.</summary>
         private List<NetPeer> ConnectedPeers()
         {
             NetManager[] managers;
@@ -301,7 +305,7 @@ namespace MozUtil.Clients
             {
                 // Not ConnectedPeerList: it refills one shared list that the LiteNet thread also uses.
                 manager.GetPeersNonAlloc(peers, ConnectionState.Connected);
-                all.AddRange(peers);
+                all.AddRange(peers.Where(p => !IsDirect(p)));
             }
             return all;
         }

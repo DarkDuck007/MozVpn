@@ -44,7 +44,14 @@ namespace MozUtil.Types
       /// for downstream data only. A server that keeps to it answers with a Direction frame; older ones ignore the bits.
       /// </summary>
       StreamRouteUpOnly = 1 << 8,
-      StreamRouteDownOnly = 1 << 9
+      StreamRouteDownOnly = 1 << 9,
+      /// <summary>
+      /// MPRoam (advertised in the server's LiteNet protocol hello): the server tells a client its public address on the
+      /// roam ports (<see cref="MozUtil.NatUtils.MZRoamProtocol.BuildAddressQuery"/>), and opens a direct UDP session
+      /// beside the roam session on <see cref="ClientCommands.OpenDirectSession"/>. With older servers the client uses STUN
+      /// and /InitLN for the same thing.
+      /// </summary>
+      DirectUdpSession = 1 << 10
    }
 
    public static class MozProtocol
@@ -61,7 +68,8 @@ namespace MozUtil.Types
          MozProtocolCapabilities.OrphanFloodProtection;
 
       public const MozProtocolCapabilities ServerCapabilities =
-         MozProtocolCapabilities.StreamCloseAcknowledgement | MozProtocolCapabilities.StreamRouteScheduling;
+         MozProtocolCapabilities.StreamCloseAcknowledgement | MozProtocolCapabilities.StreamRouteScheduling |
+         MozProtocolCapabilities.DirectUdpSession;
 
       public static byte[] BuildHello(ushort command, MozProtocolCapabilities capabilities)
       {

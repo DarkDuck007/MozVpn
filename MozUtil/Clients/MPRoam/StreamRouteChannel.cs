@@ -221,6 +221,17 @@ namespace MozUtil.Clients.MPRoam
             throw new IOException("HTTP header line too long.");
         }
 
+        /// <summary>
+        /// Closes a connection that has stopped working, with a reset. An orderly close would leave what it still holds to the
+        /// system, which goes on resending it: a server got the mode of seconds ago that way and changed its route class.
+        /// </summary>
+        public void Abort()
+        {
+            if (System.Threading.Volatile.Read(ref _disposed) == 0)
+                try { _socket.Close(0); } catch { }
+            Dispose();
+        }
+
         public void Dispose()
         {
             if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)

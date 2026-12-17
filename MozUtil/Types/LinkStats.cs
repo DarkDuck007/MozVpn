@@ -21,6 +21,10 @@ namespace MozUtil.Types
         public bool Active;
         /// <summary>Everything known about the link, in words, for the details card; null = nothing beyond the columns.</summary>
         public (string Name, string Value)[]? Details;
+        /// <summary>Not a link but a line between two groups of rows; only <see cref="Key"/> is set.</summary>
+        public bool IsSeparator;
+
+        public static LinkStat Separator(string key) => new LinkStat(key, string.Empty, string.Empty, 0, 0, false) { IsSeparator = true };
 
         public LinkStat(string key, string label, string state, long txBytes, long rxBytes, bool active = true,
             (string Name, string Value)[]? details = null)
@@ -32,6 +36,7 @@ namespace MozUtil.Types
             RxBytes = rxBytes;
             Active = active;
             Details = details;
+            IsSeparator = false;
         }
 
         /// <summary>"wlan1 (Wi-Fi), 192.168.1.5"; who picks the interface when none is known.</summary>

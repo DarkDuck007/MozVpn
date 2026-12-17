@@ -272,6 +272,13 @@ namespace DirtySocksASP
                 return;
             }
 
+            if (MZRoamProtocol.TryAnswerAddressQuery(packet, _typeMask, _hmacKey, (IPEndPoint)AnyEndPoint.Create(from)) is { } report)
+            {
+                try { listener.Socket.SendTo(report, SocketFlags.None, from); }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+                return;
+            }
+
             long currentBucket = MZRoamProtocol.GetBucketIndex(DateTime.UtcNow.Ticks, _intervalSeconds);
             int maxSkew = Math.Max(2, (_windowSize + 1) / 2);
 
@@ -315,6 +322,8 @@ namespace DirtySocksASP
                 }
             }
         }
+
+        private static readonly IPEndPoint AnyEndPoint = new(IPAddress.Any, 0);
 
         private MZRoamSession? GetOrCreateSession(
             ulong clientNonce,
@@ -621,6 +630,7 @@ namespace DirtySocksASP
                 _loopbackSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
                 _loopbackEndPoint = (IPEndPoint)_loopbackSocket.LocalEndPoint!;
                 _loopbackSocket.ReceiveTimeout = RelayReceiveTimeoutMs;
+                lnClient.KnownClientAddresses = KnownClientAddresses;
             }
 
             public uint SessionId { get; }

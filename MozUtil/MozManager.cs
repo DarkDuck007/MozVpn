@@ -24,7 +24,7 @@ namespace MozUtil
         public int DataPadding { get; set; } = 0;
         private readonly Random RandomGen = new Random();
         private readonly string? _ProxyAddress;
-        private readonly string _StunServerAddress;
+        private string _StunServerAddress;
         private readonly bool _UseProxy;
         private readonly byte ChannelCount;
         private readonly CancellationTokenSource CTS;
@@ -39,7 +39,14 @@ namespace MozUtil
         private UdpClient? stunClient;
         private STUNQueryResult stunResult;
         private int[] SymPunchedPorts;
-        private readonly TransportMode uMode;
+        private readonly TransportMode _configuredMode;
+        /// <summary>MPRoam that reaches neither roam ports nor stream routes goes on as Reliable (see ConnectAsReliableAsync).</summary>
+        private volatile bool _asReliable;
+        /// <summary>STUN has said so, whatever the one server asked for the punch says.</summary>
+        private volatile bool _natIsSymmetric;
+        /// <summary>No STUN server answers; the Moz server takes our address from the HTTP request.</summary>
+        private volatile bool _withoutStun;
+        private TransportMode uMode => _asReliable ? TransportMode.LiteNet : _configuredMode;
         private HttpWebRequest WebReq;
         private bool _SkipStun;
         private string? _stunSpoofLocalAddr;
@@ -67,7 +74,7 @@ namespace MozUtil
             _HttpPort = HttpPort;
             HolePunchingTimeout = HolePunchTimeout;
             LocalMode = IsServerLocal;
-            uMode = ConnectionMode;
+            _configuredMode = ConnectionMode;
             _StunServerAddress = StunServerAddress;
             CTS = new CancellationTokenSource();
             _UseProxy = useProxy;
@@ -161,6 +168,7 @@ namespace MozUtil
                 return;
             MZRoamClientRelay? relay = _roamRelay;
             bool unscheduledStreams = relay is { RouteClass: MPRoamRouteClass.Stream, ServerSchedulesRoutes: false };
+            client.DirectHighJitterPath = _highJitterLink;
             client.HighJitterPath = relay?.CombinesInterfaces == true || (_highJitterLink && !unscheduledStreams);
         }
 
@@ -181,6 +189,15 @@ namespace MozUtil
                     paths.Policy = value;
             }
         }
+
+        /// <summary>
+        /// MPRoam keeps a direct UDP connection beside its roam session. MOZ_MPROAM_DIRECT=0 turns it off (tests).
+        /// </summary>
+        public bool DirectUdp { get; set; } = Environment.GetEnvironmentVariable("MOZ_MPROAM_DIRECT") != "0";
+
+        /// <summary>STUN servers for that connection, best first. Only asked when the Moz server cannot say how we look from
+        /// outside; without a list UDP counts as blocked as soon as the server's roam ports are silent.</summary>
+        public IReadOnlyList<string> StunServers { get; set; } = Array.Empty<string>();
 
         /// <summary>The connection's ping RTTs show sustained high jitter while the mode is off (once per connection).</summary>
         public event EventHandler<JitterReport>? HighJitterSuggested;
@@ -226,6 +243,8 @@ namespace MozUtil
                 {
                     snapshot.RightTitle = "TCP";
                     relay.CollectStreamStats(snapshot.Right);
+                    client?.CollectDirectPeerStats(snapshot.Left);
+                    client?.CollectDirectChannelStats(snapshot.Right);
                     return;
                 }
             }
@@ -398,6 +417,7 @@ namespace MozUtil
                 Logger.OnNewLogArrived += ForwardLog;
                 ServerCommandOverHTTP += Program_ServerCommandOverHTTP;
             }
+            _asReliable = _natIsSymmetric = _withoutStun = false; // the next attempt tries everything again
             try
             {
                 //
@@ -447,7 +467,34 @@ namespace MozUtil
                         ApplyJitterMode();
                     };
 
-                    bool handshaked = await relay.InitializeAndHandshakeAsync(HolePunchingTimeout, CTS.Token);
+                    bool mayBeReliable = DirectUdp && relay.HasStreamRoutes && !LocalMode;
+                    Task<NatObservation?>? nat = null;
+                    bool handshaked = false;
+                    try
+                    {
+                        using var giveUp = CancellationTokenSource.CreateLinkedTokenSource(CTS.Token);
+                        Task<bool> handshake = relay.InitializeAndHandshakeAsync(HolePunchingTimeout, giveUp.Token);
+                        if (mayBeReliable && await Task.WhenAny(handshake, Task.Delay(PrepareReliableAfter, CTS.Token)) != handshake)
+                        {
+                            nat = FindStunServerAsync(paths);
+                            // UDP works here, yet no roam port answers, and no stream has got through either: no need to wait
+                            // for the whole timeout. Without STUN the stream routes are the better bet and get all of it.
+                            Task wait = Task.WhenAll(nat, Task.Delay(PrepareReliableAfter, CTS.Token));
+                            if (await Task.WhenAny(handshake, wait) != handshake && wait.IsCompletedSuccessfully && nat.Result != null)
+                                giveUp.Cancel();
+                        }
+                        handshaked = await handshake;
+                    }
+                    catch (Exception ex) when (mayBeReliable && !CTS.IsCancellationRequested)
+                    {
+                        Logger.Log($"[MPRoam] {ex.Message}");
+                    }
+                    if (mayBeReliable && !handshaked && !CTS.IsCancellationRequested)
+                    {
+                        relay.Dispose();
+                        if (ReferenceEquals(_roamRelay, relay)) _roamRelay = null;
+                        return await ConnectAsReliableAsync(nat ?? FindStunServerAsync(paths));
+                    }
                     if (!handshaked || relay.LocalRelayEndPoint == null || string.IsNullOrEmpty(relay.ConnectionKey))
                     {
                         relay.Dispose();
@@ -482,14 +529,7 @@ namespace MozUtil
                 }
                 else if (uMode == TransportMode.LiteNet || uMode == TransportMode.Normal)
                 {
-                    StatusUpdated?.Invoke(this, StatusResult.SendingStun);
-                    _paths = uMode == TransportMode.LiteNet ? new MozUtil.Net.NetworkPathSet(PathPolicy) { Server = await FindServerAsync() } : null;
-                    PunchPreparation? prepared = await PreparePunchAsync(null);
-                    if (prepared == null)
-                        return false;
-                    UsePreparation(prepared);
-                    _ = RequestFirstSessionAsync(prepared);
-                    return true;
+                    return await ConnectWithPunchAsync();
                 }
                 else if (uMode == TransportMode.BaleTun)
                 {
@@ -556,6 +596,78 @@ namespace MozUtil
             return false;
         }
 
+        private async Task<bool> ConnectWithPunchAsync()
+        {
+            StatusUpdated?.Invoke(this, StatusResult.SendingStun);
+            _paths = uMode == TransportMode.LiteNet ? new MozUtil.Net.NetworkPathSet(PathPolicy) { Server = await FindServerAsync() } : null;
+            PunchPreparation? prepared = await PreparePunchAsync(null);
+            if (prepared == null)
+                return false;
+            UsePreparation(prepared);
+            _ = RequestFirstSessionAsync(prepared);
+            return true;
+        }
+
+        /// <summary>When neither a roam port nor a stream route has answered after this long, STUN is asked meanwhile; after
+        /// twice as long MPRoam goes on as Reliable if it answers.</summary>
+        private static readonly TimeSpan PrepareReliableAfter = TimeSpan.FromSeconds(3);
+
+        private string[] StunList() => new[] { _StunServerAddress }.Concat(StunServers).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToArray();
+
+        /// <summary>
+        /// MPRoam, but only the server's HTTP endpoint can be reached, for example a server behind a NAT with its HTTP side
+        /// behind a CDN. /InitLN names the server's UDP address and makes it send first, so from here on this is Reliable in
+        /// every respect: several interfaces, resuming, new sessions. The next connection starts with MPRoam again.
+        /// </summary>
+        private async Task<bool> ConnectAsReliableAsync(Task<NatObservation?> stun)
+        {
+            NatObservation? nat = await stun;
+            CTS.Token.ThrowIfCancellationRequested();
+            Logger.Log("[MPRoam] No roam port and no stream route answers; asking the server over HTTP for a direct UDP connection" +
+                       (nat == null ? ", without STUN." : "."));
+            _asReliable = true;
+            _withoutStun = nat == null;
+            _natIsSymmetric = nat is { IsSymmetric: true };
+            if (nat?.Source != null)
+                _StunServerAddress = nat.Source;
+            if (await ConnectWithPunchAsync())
+                return true;
+            StatusUpdated?.Invoke(this, StatusResult.UDPError);
+            return false;
+        }
+
+        /// <summary>A STUN server that answers here, over the first allowed interface where one does.</summary>
+        private async Task<NatObservation?> FindStunServerAsync(MozUtil.Net.NetworkPathSet paths)
+        {
+            MozUtil.Net.NetworkPathSelection selection = paths.Current;
+            MozUtil.Net.NetworkPath?[] candidates = selection.Bind ? selection.Paths.Where(p => p.CanReach4).ToArray()
+                : new[] { selection.IsSystemRouted ? null : selection.Paths.FirstOrDefault() };
+            foreach (MozUtil.Net.NetworkPath? path in candidates)
+            {
+                UdpNetworkState state = UdpNetworkState.For(path);
+                // What a Moz server has told us does not name a STUN server, but ours is as good as any then.
+                if (await state.FindNatAsync(() => NatProbe.SweepStunAsync(StunList(), path, selection.Bind, CancellationToken.None)) is { } nat)
+                    return nat;
+            }
+            return null;
+        }
+
+        /// <summary>Without STUN: the server sees our address in the HTTP request, and most NATs keep the port number.</summary>
+        private PunchPreparation PrepareBlindPunch(MozUtil.Net.NetworkPath? path, bool bind)
+        {
+            var socket = new UdpClient(AddressFamily.InterNetwork);
+            if (bind && path != null)
+                MozUtil.Net.NetworkPathBinder.Restrict(socket.Client, path);
+            socket.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+            var local = (IPEndPoint)socket.Client.LocalEndPoint!;
+            var stun = new STUNQueryResult { LocalEndPoint = local, PublicEndPoint = new IPEndPoint(IPAddress.Any, local.Port), NATType = STUNNATType.PortRestricted };
+            return new PunchPreparation
+            {
+                Socket = socket, Stun = stun, Path = path, Bound = bind && path != null,
+                Request = MozStatic.SerializePunchInfo(stun, HolePunchingTimeout)
+            };
+        }
+
         private async Task<IPAddress?> FindServerAsync()
         {
             if (LocalMode)
@@ -592,6 +704,8 @@ namespace MozUtil
                 return null;
             }
             MozUtil.Net.NetworkPath[] candidates = selection.Paths.Where(p => p.CanReach4).ToArray();
+            if (_withoutStun)
+                return PrepareBlindPunch(candidates.FirstOrDefault(), selection.Bind);
             for (int i = 0; i < candidates.Length - 1 && selection.Bind; i++)
             {
                 try
@@ -622,7 +736,7 @@ namespace MozUtil
                 stun.PublicEndPoint.Port = stun.LocalEndPoint.Port;
             }
 
-            if (_ForceSymmetric) stun.NATType = STUNNATType.Symmetric;
+            if (_ForceSymmetric || _natIsSymmetric) stun.NATType = STUNNATType.Symmetric;
             Logger.Log(
                $"Nat type: {stun.NATType} Local EP{stun.LocalEndPoint} Pub EP: {stun.PublicEndPoint}{(prepared.Bound ? " on " + path!.Name : string.Empty)}");
             if ((int)stun.NATType <= 4)
@@ -684,7 +798,7 @@ namespace MozUtil
             Interlocked.Exchange(ref _sessionRequest, answer)?.TrySetResult(null);
             using var request = CancellationTokenSource.CreateLinkedTokenSource(token);
             var http = CancellationTokenSource.CreateLinkedTokenSource(CTS.Token);
-            Task poll = Task.Run(() => PollHttpServer(punchInfo, uMode == TransportMode.BaleTun ? TransportMode.LiteNet : uMode, false, http.Token,
+            Task poll = Task.Run(() => PollHttpServer(punchInfo, uMode is TransportMode.BaleTun or TransportMode.MZRoam ? TransportMode.LiteNet : uMode, false, http.Token,
                 abortUnanswered: request.Token, additional: additional));
             // The request stays open after the answer, and ends early when it failed.
             _ = poll.ContinueWith(_ => answer.TrySetResult(null), TaskScheduler.Default);
@@ -867,6 +981,11 @@ namespace MozUtil
                             roamRelay.ServerSchedulesRoutes = (capabilities & MozProtocolCapabilities.StreamRouteScheduling) != 0;
                             ApplyJitterMode();
                         };
+                        if (DirectUdp && roamRelay.HasStreamRoutes && _paths is { } paths)
+                        {
+                            roamClient.DirectSessions = new MozUtil.Clients.MPRoam.DirectSessionSource(roamRelay, roamClient, paths, StunList(),
+                                (punch, token) => RequestSessionAsync(punch, additional: true, token));
+                        }
                     }
                     await MClient.Start(udpInfo, stunResult.NATType, prepared?.Path, prepared?.Bound == true);
                     //StatusUpdated?.Invoke(this, StatusResult.Disconnected);
@@ -920,7 +1039,7 @@ namespace MozUtil
 
         private void Program_ServerCommandOverHTTP(object? sender, byte[] e)
         {
-            if (e[0] == 255)
+            if (e[0] == 255 && uMode != TransportMode.MZRoam)
                 //Http connection Closed.
                 try
                 {

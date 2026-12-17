@@ -179,6 +179,27 @@ like `Mode`.
 Compatible both ways: older servers ignore the bits and never send the frames, so connections stay two-way and the client
 adds none; older clients never set the bits. Design: `Planning/MPRoam/DESIGN.md`.
 
+## Direct UDP sessions over the roam session (`DirectUdpSession`, bit 10)
+
+A server capability. The client may then
+
+- send an **address query** (type 0x59, padded to at least 48 bytes, HMAC) to any roam port; the server answers with the
+  address it sees (0x5A). The answer is never larger than the query.
+- send `OpenDirectSession` (client command 5: request id, then the same punch information as the body of `/InitLN`) over its
+  LiteNet roam session. The server opens a session of its own on a public port and answers `DirectSession` (server command 8:
+  request id, port, 16-byte key, the server's public address; no key = refused). When the client does not know its own address
+  (0.0.0.0 and its local port), the server punches every address it knows of that client from its roam and stream routes.
+- carry a direct session that has stopped working over the roam session (`DirectRelay`): the LiteNet packets of the direct
+  connection travel as **unreliable** messages of the roam peer, both ways: `00 00`, port of the direct session (2), packet
+  number (2), piece index << 4 | pieces (1), data. Without data it only says "use this way now". The server answers the same
+  way from the first such message on, and only for direct sessions opened over that roam session. Streams do not notice.
+
+`/InitLN` accepts 0.0.0.0 as well: the server then takes the address from the HTTP request (`CF-Connecting-IP`, `X-Real-IP`,
+`X-Forwarded-For`, then the remote address).
+
+Compatible both ways: without the bit the client uses `/InitLN` as Reliable does; older clients never send either. Design and
+results: `Planning/MPRoam/2026-12-14-direct-udp.md`.
+
 ## MZRoam route confirmation (`MZRoamRouteConfirmation`, bit 4)
 
 MZRoam carried the same LiteNet traffic as a direct session yet ran at about 60% of its speed between two VPSes and

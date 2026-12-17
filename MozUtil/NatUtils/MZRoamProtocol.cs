@@ -56,6 +56,12 @@ namespace MozUtil.NatUtils
         private const byte RawTypeRouteProbe = 0x54;
         private const byte RawTypeRouteConfirm = 0x55;
         private const byte RawTypeRouteOpen = 0x56;
+        // 0x57 and 0x58 are MPRoam stream frames.
+        private const byte RawTypeAddressQuery = 0x59;
+        private const byte RawTypeAddressReport = 0x5A;
+        private const int AddressQueryLength = 17; // 1(type) + 8(nonce) + 8(hmac), then padding
+        /// <summary>No query is shorter than the longest report, so the server cannot be used to amplify traffic.</summary>
+        private const int AddressQueryMinLength = 48;
         /// <summary>1(type) + 4(sessionId) + 4(probeId).</summary>
         public const int RouteControlLength = 9;
         private const int HelloFixedLength = 33; // 1(type) + 8(nonce) + 8(bucket) + 2(ver) + 2(minVer) + 4(caps) + 8(hmac)
@@ -366,6 +372,72 @@ namespace MozUtil.NatUtils
             sessionId = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(1, 4)) ^ sessionMask;
             probeId = BinaryPrimitives.ReadUInt32LittleEndian(packet.Slice(5, 4));
             return sessionId != 0;
+        }
+
+        /// <summary>
+        /// "From which public address do you see this socket?", sent to a roam port. Asked on two ports it also tells whether
+        /// the NAT is symmetric, for the address that matters, which takes STUN two servers elsewhere. Servers without
+        /// <see cref="MozProtocolCapabilities.DirectUdpSession"/> ignore it.
+        /// </summary>
+        public static byte[] BuildAddressQuery(string seed, ulong nonce)
+        {
+            DeriveSeedMasks(seed, out byte typeMask, out _, out byte[] hmacKey);
+            byte[] packet = new byte[RandomNumberGenerator.GetInt32(AddressQueryMinLength, 97)];
+            RandomNumberGenerator.Fill(packet);
+            packet[0] = (byte)(RawTypeAddressQuery ^ typeMask);
+            BinaryPrimitives.WriteUInt64LittleEndian(packet.AsSpan(1, 8), nonce);
+            Span<byte> mac = stackalloc byte[32];
+            HMACSHA256.HashData(hmacKey, packet.AsSpan(0, 9), mac);
+            mac.Slice(0, 8).CopyTo(packet.AsSpan(9, 8));
+            return packet;
+        }
+
+        /// <summary>The answer to an address query; null when <paramref name="packet"/> is not a valid one.</summary>
+        public static byte[]? TryAnswerAddressQuery(ReadOnlySpan<byte> packet, byte typeMask, byte[] hmacKey, IPEndPoint from)
+        {
+            if (packet.Length < AddressQueryMinLength || (byte)(packet[0] ^ typeMask) != RawTypeAddressQuery)
+                return null;
+            Span<byte> mac = stackalloc byte[32];
+            HMACSHA256.HashData(hmacKey, packet.Slice(0, 9), mac);
+            if (!CryptographicOperations.FixedTimeEquals(mac.Slice(0, 8), packet.Slice(9, 8)))
+                return null;
+
+            byte[] address = (from.Address.IsIPv4MappedToIPv6 ? from.Address.MapToIPv4() : from.Address).GetAddressBytes();
+            int bodyLength = 11 + address.Length;
+            byte[] report = new byte[bodyLength + 8];
+            report[0] = (byte)(RawTypeAddressReport ^ typeMask);
+            packet.Slice(1, 8).CopyTo(report.AsSpan(1, 8));
+            BinaryPrimitives.WriteUInt16LittleEndian(report.AsSpan(9, 2), (ushort)from.Port);
+            address.CopyTo(report, 11);
+            // Masked, because some NATs rewrite addresses they recognise inside packets.
+            for (int i = 9; i < bodyLength; i++)
+                report[i] ^= mac[8 + (i - 9)];
+            HMACSHA256.HashData(hmacKey, report.AsSpan(0, bodyLength), mac);
+            mac.Slice(0, 8).CopyTo(report.AsSpan(bodyLength, 8));
+            return report;
+        }
+
+        public static bool TryReadAddressReport(ReadOnlySpan<byte> packet, string seed, ulong nonce, out IPEndPoint seen)
+        {
+            seen = new IPEndPoint(IPAddress.Any, 0);
+            DeriveSeedMasks(seed, out byte typeMask, out _, out byte[] hmacKey);
+            int bodyLength = packet.Length - 8;
+            if (bodyLength is not (15 or 27) || (byte)(packet[0] ^ typeMask) != RawTypeAddressReport ||
+                BinaryPrimitives.ReadUInt64LittleEndian(packet.Slice(1, 8)) != nonce)
+                return false;
+            Span<byte> mac = stackalloc byte[32];
+            HMACSHA256.HashData(hmacKey, packet.Slice(0, bodyLength), mac);
+            if (!CryptographicOperations.FixedTimeEquals(mac.Slice(0, 8), packet.Slice(bodyLength, 8)))
+                return false;
+            Span<byte> query = stackalloc byte[9];
+            query[0] = (byte)(RawTypeAddressQuery ^ typeMask);
+            packet.Slice(1, 8).CopyTo(query.Slice(1));
+            HMACSHA256.HashData(hmacKey, query, mac);
+            Span<byte> body = stackalloc byte[bodyLength - 9];
+            for (int i = 0; i < body.Length; i++)
+                body[i] = (byte)(packet[9 + i] ^ mac[8 + i]);
+            seen = new IPEndPoint(new IPAddress(body.Slice(2)), BinaryPrimitives.ReadUInt16LittleEndian(body));
+            return seen.Port != 0;
         }
 
         /// <summary>
