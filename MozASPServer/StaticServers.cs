@@ -24,6 +24,37 @@ public static class StaticServers
 
    public static int Socks5ServerPort => _socks5ServerPort;
    public static int DestServerPort => Socks5ServerPort;
+
+   /// <summary>
+   /// <c>MOZ_AUTH_SOCKS=host:port</c>: a stream whose SOCKS5 greeting offers username/password (method 2) is sent here
+   /// instead of to <c>DestIP:Socks5Port</c>. This lets a SOCKS5 server that wants logins (Minerva's gate) share a host
+   /// with the open exit: Moz clients offer only "no authentication", and neither the internal exit nor the VLESS
+   /// upstream accepts logins, so no Moz client is affected. Unset (the default): every stream goes to
+   /// <c>DestIP:Socks5Port</c> as before.
+   /// </summary>
+   public static readonly (string Host, int Port)? AuthSocks = ParseEndpoint(Environment.GetEnvironmentVariable("MOZ_AUTH_SOCKS"));
+
+   /// <summary>Where a new stream goes, from the first bytes the client sent on it.</summary>
+   public static (string Host, int Port) StreamDestination(ReadOnlySpan<byte> first) =>
+      AuthSocks is { } auth && OffersSocksLogin(first) ? auth : (DestServerIP, DestServerPort);
+
+   /// <summary>A SOCKS5 greeting (<c>05 n methods…</c>) that lists username/password among its methods.</summary>
+   public static bool OffersSocksLogin(ReadOnlySpan<byte> first) =>
+      first.Length >= 3 && first[0] == 5 && first[1] > 0 && first.Length >= 2 + first[1] && first.Slice(2, first[1]).Contains((byte)2);
+
+   private static (string Host, int Port)? ParseEndpoint(string? value)
+   {
+      if (string.IsNullOrWhiteSpace(value))
+         return null;
+      string text = value.Trim().Trim('"');
+      int colon = text.LastIndexOf(':');
+      if (colon <= 0 || !int.TryParse(text[(colon + 1)..], out int port) || port is <= 0 or > 65535)
+      {
+         Logger.Log($"MOZ_AUTH_SOCKS '{text}' is not host:port; ignored.");
+         return null;
+      }
+      return (text[..colon].Trim('[', ']'), port);
+   }
    public static int MTServerPort => _mtProtoServerPort;
 
    private static readonly object Sync = new();

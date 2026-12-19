@@ -1197,7 +1197,8 @@ namespace DirtySocksASP
                 //{
                 //   DestinationPort = StaticServers.MTServerPort;
                 //}
-                TcpClient Cli = new TcpClient(StaticServers.DestServerIP, StaticServers.DestServerPort);
+                (string destHost, int destPort) = StaticServers.StreamDestination(Data);
+                TcpClient Cli = new TcpClient(destHost, destPort);
                 long StopwatchAfterTicks = Stopwatch.GetTimestamp();
                 StaticData.AddTcpClientCreationDelayTick(StopwatchAfterTicks - StopwatchTicks);
                 //ReliableConnection Con = new ReliableConnection(ConnectionID, Cli, ClientEP, RufConm, KeyHol);

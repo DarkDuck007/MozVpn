@@ -34,6 +34,8 @@ namespace DirtySocksASP
          if (!string.IsNullOrWhiteSpace(publicIp))
             StaticData.CurrentServerAddress = publicIp.Trim();
          StaticData.ServerStartDateTime = DateTime.UtcNow;
+         if (StaticServers.AuthSocks is { } authSocks)
+            Logger.Log($"Streams that offer a SOCKS5 login go to {authSocks.Host}:{authSocks.Port} (MOZ_AUTH_SOCKS).");
          ClientManager.StartReaper();
          var roamService = MZRoamServerService.TryStartFromEnvironment();
          if (roamService != null)
