@@ -201,6 +201,9 @@ namespace MozUtil.Clients.MPRoam
 
             if (StreamRouteScheduler.TrySend(ready, liteNetPacket, out carrier))
             {
+                // The first words after a silence: a NAT may have forgotten the connections meanwhile, also the one the answer takes.
+                if (_standby && Stopwatch.GetTimestamp() - Volatile.Read(ref _pingedAll) > MsToTicks(10_000))
+                    PingAll();
                 Interlocked.Add(ref _dataSent, liteNetPacket.Length);
                 return true;
             }
@@ -215,8 +218,12 @@ namespace MozUtil.Clients.MPRoam
                 connection.TrySendControl(MPRoamControlKind.Mode, (long)mode);
         }
 
+        /// <summary>Set before Start: how closely the connections are looked after.</summary>
+        public ConnectionActivity Activity { get; set; } = new ConnectionActivity();
+
         private void MaintenanceLoop()
         {
+            using ConnectionActivity.Waiter pause = Activity.CreateWaiter();
             while (Volatile.Read(ref _disposed) == 0)
             {
                 try
@@ -227,15 +234,22 @@ namespace MozUtil.Clients.MPRoam
                 {
                     Logger.Log($"[MPRoam] Pool maintenance error: {ex.Message}");
                 }
-                Thread.Sleep(100);
+                pause.Wait(100, IdleMaintenanceMs);
             }
         }
 
         private void Maintain()
         {
             long now = Stopwatch.GetTimestamp();
-            long pingTicks = MsToTicks(MPRoamProtocol.PingIntervalMs);
+            bool idle = Activity.IsIdle;
+            _standby = Activity.Standby.IsOn;
+            long newPingTicks = MsToTicks(idle ? MPRoamProtocol.IdlePingIntervalMs : MPRoamProtocol.PingIntervalMs);
+            // In standby they follow the server's pings (PingAll). An older server drops a connection that is silent for 10 s.
+            long pingTicks = !_standby ? newPingTicks
+                : Activity.Standby.KeepAlive is { IsDefault: false } agreed ? MsToTicks((agreed.PingSeconds + 10) * 1000L) : MsToTicks(6000);
             long deadTicks = MsToTicks(MPRoamProtocol.DeadAfterMs);
+            // By the ping that got no answer, not by the silence: idle connections are pinged less often.
+            long unansweredTicks = MsToTicks(_standby ? StandbyDeadAfterMs : MPRoamProtocol.DeadAfterMs - MPRoamProtocol.PingIntervalMs);
             bool readyChanged = false;
             // Read outside the lock: it may rescan the system's interfaces.
             NetworkPathSelection selection = _options.Paths?.Current ?? NetworkPathSelection.System;
@@ -245,6 +259,9 @@ namespace MozUtil.Clients.MPRoam
                 _selection = selection;
                 if (RetireMisplaced(selection, now))
                     readyChanged = true;
+                if (_wasIdle && !idle)
+                    SpreadRotation(now);
+                _wasIdle = idle;
 
                 foreach (Slot slot in _slots)
                 {
@@ -259,9 +276,11 @@ namespace MozUtil.Clients.MPRoam
 
                     if (current != null)
                     {
-                        if (now - Volatile.Read(ref current.LastReceiveTimestamp) > deadTicks)
+                        if (Volatile.Read(ref current.FirstUnansweredPing) is var asked && asked != 0 && now - asked > unansweredTicks)
                         {
                             current.Close($"nothing received for {MPRoamProtocol.DeadAfterMs} ms", abort: true);
+                            if (_standby)
+                                Activity.Standby.NotePathDied();
                             slot.Current = current = null;
                             readyChanged = true;
                         }
@@ -286,7 +305,7 @@ namespace MozUtil.Clients.MPRoam
                             if (current != null)
                                 current.ReplaceAtTimestamp = now + MsToTicks(5000);
                         }
-                        else if (now - unanswered.LastPingTimestamp >= pingTicks)
+                        else if (now - unanswered.LastPingTimestamp >= newPingTicks)
                         {
                             unanswered.LastPingTimestamp = now;
                             unanswered.TrySendControl(MPRoamControlKind.Ping, now);
@@ -294,7 +313,12 @@ namespace MozUtil.Clients.MPRoam
                     }
                     if (slot.Pending is { IsClosed: false } pending && slot.PendingReady && pending.RttMs > 0)
                     {
-                        if (current != null)
+                        if (current != null && _standby && IsDoubtful(current, now))
+                        {
+                            current.Close("no answer, and its replacement works", abort: true); // what it carried is sent again
+                            Activity.Standby.NotePathDied();
+                        }
+                        else if (current != null)
                         {
                             current.BeginDrain();
                             _draining.Add(current);
@@ -307,8 +331,9 @@ namespace MozUtil.Clients.MPRoam
                         readyChanged = true;
                     }
 
-                    bool wantsReplacement = current != null && (current.MisplacedSinceTimestamp != 0 ||
-                        current.ReplaceAtTimestamp != 0 && now >= current.ReplaceAtTimestamp);
+                    // Rotation is for connections that carry something; each one costs a handshake.
+                    bool wantsReplacement = current != null && (current.MisplacedSinceTimestamp != 0 || (_standby && IsDoubtful(current, now)) ||
+                        !idle && !_standby && current.ReplaceAtTimestamp != 0 && now >= current.ReplaceAtTimestamp);
                     if ((current == null || wantsReplacement) && slot.Pending == null && !slot.Connecting &&
                         PickDial(slot, now, out NetworkPath? path, out int route))
                         BeginConnect(slot, path, route);
@@ -343,7 +368,7 @@ namespace MozUtil.Clients.MPRoam
                         draining.Close(draining.RetireReason ?? "rotated");
                         _draining.RemoveAt(i);
                     }
-                    else if (now - draining.LastPingTimestamp >= pingTicks)
+                    else if (now - draining.LastPingTimestamp >= newPingTicks)
                     {
                         draining.LastPingTimestamp = now;
                         draining.TrySendControl(MPRoamControlKind.Ping, now);
@@ -359,6 +384,61 @@ namespace MozUtil.Clients.MPRoam
                 if (readyChanged || _readyDirty)
                     RebuildReady();
                 _readyDirty = false;
+            }
+        }
+
+        /// <summary>
+        /// The connections a direction should have per interface. In standby one for each is enough, and more would each have
+        /// to be kept alive.
+        /// </summary>
+        private int TargetOf(DirectionState direction) => _standby ? 1 : direction.Growth.Target;
+        private volatile bool _standby;
+        /// <summary>A mobile radio takes a while to come out of its rest.</summary>
+        private const int StandbyDeadAfterMs = 8000;
+        /// <summary>By then a second connection is worth trying beside it: somebody is waiting for the first one.</summary>
+        private const int StandbyDoubtfulAfterMs = 2500;
+
+        private static bool IsDoubtful(StreamRouteConnection connection, long now) =>
+            Volatile.Read(ref connection.FirstUnansweredPing) is var asked && asked != 0 && now - asked > MsToTicks(StandbyDoubtfulAfterMs);
+
+        private long _pingedAll;
+
+        /// <summary>
+        /// Pings every connection. In standby it follows the server's ping, so that the phone wakes up once for everything; its own
+        /// timers do not run while it sleeps.
+        /// </summary>
+        public void PingAll()
+        {
+            long now = Stopwatch.GetTimestamp();
+            Volatile.Write(ref _pingedAll, now);
+            foreach (StreamRouteConnection connection in _ready)
+            {
+                connection.LastPingTimestamp = now;
+                connection.TrySendControl(MPRoamControlKind.Ping, now);
+            }
+        }
+
+        /// <summary>Called for every packet of the session, over whichever route.</summary>
+        public void NoteReceived(ReadOnlySpan<byte> liteNetPacket)
+        {
+            const int LiteNetPing = 3; // its PacketProperty, in the low 5 bits
+            if (Activity.Standby.IsOn && liteNetPacket.Length > 0 && (liteNetPacket[0] & 0x1F) == LiteNetPing)
+                PingAll();
+        }
+
+        private const int IdleMaintenanceMs = 1000;
+        private bool _wasIdle;
+
+        /// <summary>After an idle time many connections are due for replacement: not all at the moment they are needed.</summary>
+        private void SpreadRotation(long now)
+        {
+            long delay = MsToTicks(5000);
+            foreach (Slot slot in _slots)
+            {
+                if (slot.Current is not { } current || current.ReplaceAtTimestamp == 0 || current.ReplaceAtTimestamp > now + delay)
+                    continue;
+                current.ReplaceAtTimestamp = now + delay;
+                delay += MsToTicks(2000 + Random.Shared.Next(2000));
             }
         }
 
@@ -442,7 +522,7 @@ namespace MozUtil.Clients.MPRoam
         private DirectionState? NeededDirection(string pathKey, Slot except, long now)
         {
             DirectionState? last = StateOf(pathKey).LastDirection;
-            return _directions.Where(d => HasRoute(pathKey, d, now)).Select(d => (Direction: d, Share: CountSlotsOn(pathKey, except, d) / (double)d.Growth.Target))
+            return _directions.Where(d => HasRoute(pathKey, d, now)).Select(d => (Direction: d, Share: CountSlotsOn(pathKey, except, d) / (double)TargetOf(d)))
                 .Where(x => x.Share < 1)
                 .OrderBy(x => x.Share).ThenBy(x => x.Direction == last)
                 .Select(x => x.Direction).FirstOrDefault();
@@ -480,7 +560,7 @@ namespace MozUtil.Clients.MPRoam
             // A replacement keeps the direction of the connection it replaces.
             DirectionState? keep = slot.Current != null ? slot.Direction : null;
             bool HasPlace(string pathKey) =>
-                keep != null ? CountSlotsOn(pathKey, slot, keep) < keep.Growth.Target && HasRoute(pathKey, keep, now) : NeededDirection(pathKey, slot, now) != null;
+                keep != null ? CountSlotsOn(pathKey, slot, keep) < TargetOf(keep) && HasRoute(pathKey, keep, now) : NeededDirection(pathKey, slot, now) != null;
             path = null;
             route = -1;
             NetworkPathSelection selection = _selection;
@@ -537,7 +617,7 @@ namespace MozUtil.Clients.MPRoam
             Slot? slot = _slots.Where(s => s.Current != null && s.Pending == null && !s.Connecting && s.Current.PathKey == crowded.Key &&
                     HasRoute(target.Key, s.Direction, now) &&
                     // With its other direction blocked, the target stays behind; more of this one would only be trimmed again.
-                    CountSlotsOn(target.Key, null, s.Direction) < s.Direction.Growth.Target)
+                    CountSlotsOn(target.Key, null, s.Direction) < TargetOf(s.Direction))
                 .OrderBy(s => CountSlotsOn(target.Key, null, s.Direction) - CountSlotsOn(crowded.Key, null, s.Direction))
                 .ThenBy(s => s.Current!.OpenedTimestamp).FirstOrDefault();
             if (slot == null)
@@ -557,7 +637,7 @@ namespace MozUtil.Clients.MPRoam
             {
                 foreach (var group in _slots.Where(s => s.Direction == direction && FuturePathKey(s) != null).GroupBy(FuturePathKey).ToList())
                 {
-                    int excess = group.Count() - direction.Growth.Target;
+                    int excess = group.Count() - TargetOf(direction);
                     if (excess <= 0)
                         continue;
                     foreach (Slot slot in group.Where(s => s.Current is { IsClosed: false } && s.Pending == null && !s.Connecting)
@@ -671,6 +751,7 @@ namespace MozUtil.Clients.MPRoam
         private void OnData(ReadOnlySpan<byte> liteNetPacket)
         {
             Interlocked.Add(ref _dataReceived, liteNetPacket.Length);
+            NoteReceived(liteNetPacket);
             _onData(liteNetPacket);
         }
 
@@ -859,7 +940,7 @@ namespace MozUtil.Clients.MPRoam
             lock (_lock)
             {
                 StreamRouteConnection[] ready = _ready;
-                int wanted = _directions.Sum(d => d.Growth.Target) * Math.Max(1, _selection.Paths.Count);
+                int wanted = _directions.Sum(TargetOf) * Math.Max(1, _selection.Paths.Count);
                 int used = _slots.Count(s => s.Current != null || s.Pending != null || s.Connecting);
                 double bestRtt = StreamRouteProbe.BestRtt(ready);
                 for (int i = 0; i < _slots.Length; i++)

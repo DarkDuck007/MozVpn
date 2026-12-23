@@ -44,5 +44,6 @@
     <ItemGroup>
         <InternalsVisibleTo Include="Moz_Avalonia" />
         <InternalsVisibleTo Include="Moz_Avalonia.Android" />
+        <InternalsVisibleTo Include="Moz.App.Core.Tests" />
     </ItemGroup>
 </Project>

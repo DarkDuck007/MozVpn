@@ -14,6 +14,8 @@ namespace MozUtil.Net
     {
         bool IsBindingSupported { get; }
         bool IsThirdPartyVpnActive { get; }
+        /// <summary>It calls <see cref="NetworkPathMonitor.Invalidate"/> after every change, so there is no need to keep asking.</summary>
+        bool ReportsChanges => false;
         IReadOnlyList<NetworkPath> Scan();
         void Bind(Socket socket, NetworkPath path);
         IPAddress[] ResolveHost(string host, NetworkPath path);

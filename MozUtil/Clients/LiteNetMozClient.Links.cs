@@ -15,12 +15,15 @@ namespace MozUtil.Clients
     public partial class LiteNetMozClient
     {
         private const int LinkCheckMs = 500;
+        private const int IdleLinkCheckMs = 1000;
         /// <summary>How long streams may go on over an interface the user has just turned off.</summary>
         private const int DrainMs = 30_000;
         /// <summary>An interface missing for this long does not come back with its connections intact.</summary>
         private const int GoneMs = 3_000;
         private const int SeveralLinksPingMs = 1000;
         private const int SingleLinkPingMs = 5000;
+        /// <summary>Several links while no program uses them.</summary>
+        private const int IdleLinksPingMs = 5000;
         private static readonly int[] JoinRetrySeconds = { 1, 5, 10, 20, 60, 120 };
 
         private readonly object _linkLock = new object();
@@ -167,14 +170,45 @@ namespace MozUtil.Clients
 
         private void UpdatePingInterval()
         {
-            int interval = _links.Length > 1 || DirectLinks.Length > 0 ? SeveralLinksPingMs : SingleLinkPingMs;
-            foreach (ReliableLink link in _links)
-                link.Socket.Manager.PingInterval = interval;
+            ReliableLink[] direct = DirectLinks;
+            bool several = _links.Length > 1 || direct.Length > 0;
+            int interval = !several ? SingleLinkPingMs : Activity.IsIdle ? IdleLinksPingMs : SeveralLinksPingMs;
+            int longest = interval;
+            foreach (ReliableLink link in _links.Concat(direct))
+            {
+                // In standby the server's pings are enough. Ours only help when those get lost, while there is time left.
+                int own = link.KeepAlive.IsDefault ? interval : link.KeepAlive.TimeoutSeconds * 1000 * 2 / 3;
+                link.Socket.Manager.PingOnlyWhenNotPinged = !link.KeepAlive.IsDefault;
+                link.Socket.Manager.PingInterval = own;
+                if (link.Relay == null)
+                    longest = Math.Max(longest, own);
+            }
+            int slack = Math.Max(0, longest - SeveralLinksPingMs);
+            // The first quick ping goes out now, so the last answer may still be an old one for a moment.
+            Volatile.Write(ref _pingSlackUntilMs, slack > 0 ? long.MaxValue : Environment.TickCount64 + PingSlackLingerMs);
+            if (slack > 0)
+                Volatile.Write(ref _pingSlackMs, slack);
+        }
+
+        private const int PingSlackLingerMs = 1500;
+        private int _pingSlackMs;
+        private long _pingSlackUntilMs;
+
+        /// <summary>How much longer than usual a working link may be silent, because it is pinged less often while idle.</summary>
+        internal int PingSlackMs => Environment.TickCount64 < Volatile.Read(ref _pingSlackUntilMs) ? Volatile.Read(ref _pingSlackMs) : 0;
+
+        /// <summary>Whether programs use this connection. Set before Start.</summary>
+        public ConnectionActivity Activity { get; set; } = new ConnectionActivity();
+
+        private void OnIdleChanged(bool idle)
+        {
+            lock (_linkLock)
+                UpdatePingInterval();
         }
 
         private void RequestServerStats()
         {
-            if (_serverStatsInterval <= 0 || _statsLink is { IsUp: true })
+            if (_serverStatsInterval <= 0 || Activity.Standby.IsOn || _statsLink is { IsUp: true })
                 return;
             ReliableLink? link = NearestLink();
             _statsLink = link;
@@ -190,6 +224,7 @@ namespace MozUtil.Clients
             ReliableLink? lost;
             ReliableLink? survivor;
             bool last;
+            int silentMs = peer.TimeSinceLastPacket;
             lock (_linkLock)
             {
                 lost = _links.FirstOrDefault(l => ReferenceEquals(l.Peer, peer));
@@ -225,7 +260,10 @@ namespace MozUtil.Clients
                 return;
             lost.Traffic?.SocketClosed();
             if (last)
+            {
+                Volatile.Write(ref _lostAfterSilenceMs, silentMs);
                 _peerLost.Release();
+            }
             else
             {
                 Logger.Log($"[Reliable] The connection over {lost.Name} is gone; {_links.Length} left.");
@@ -320,11 +358,12 @@ namespace MozUtil.Clients
 
         private async Task LinkLoopAsync()
         {
+            using ConnectionActivity.Waiter pause = Activity.CreateWaiter();
             try
             {
                 while (true)
                 {
-                    await Task.Delay(LinkCheckMs, _stop.Token);
+                    await pause.WaitAsync(LinkCheckMs, IdleLinkCheckMs, _stop.Token);
                     try { CheckLinks(Environment.TickCount64); }
                     catch (Exception ex) { Logger.LogException(ex); }
                 }
@@ -342,7 +381,7 @@ namespace MozUtil.Clients
         private void CheckLinks(long now)
         {
             NetworkPathSet paths = Paths!;
-            UpdateSecondaryDemand(paths.Policy);
+            UpdateSecondaryDemand(paths.WantsSecondary);
             ReliableLink[] links = _links;
             foreach (ReliableLink link in links)
                 link.SampleTraffic(now);
@@ -506,13 +545,12 @@ namespace MozUtil.Clients
                 if (peer == null)
                     Retire(socket.Manager);
             }
-            return peer == null ? null : new ReliableLink(session, socket, peer, ChannelsCount);
+            return peer == null ? null : new ReliableLink(session, socket, peer, ChannelsCount) { PingSlack = () => PingSlackMs };
         }
 
         /// <summary>On Android a second network (cellular beside Wi-Fi) is only kept up while somebody asks for it.</summary>
-        private void UpdateSecondaryDemand(NetworkPathPolicy policy)
+        private void UpdateSecondaryDemand(bool want)
         {
-            bool want = policy.Mode == NetworkPathMode.All && policy.AllowMeteredWithUnmetered;
             if (want && _secondaryDemand == null)
                 _secondaryDemand = NetworkPathDemand.Acquire();
             else if (!want && _secondaryDemand != null)

@@ -67,6 +67,19 @@ public class MainActivity : AvaloniaMainActivity
         }
     }
 
+    protected override void OnStart()
+    {
+        base.OnStart();
+        Moz_Avalonia.App.SetUiVisible(true);
+    }
+
+    protected override void OnStop()
+    {
+        // Another app is in front or the screen is off: the graph, counters and animations rest.
+        Moz_Avalonia.App.SetUiVisible(false);
+        base.OnStop();
+    }
+
     protected override void OnDestroy()
     {
         Moz_Avalonia.App.AndroidStartupProgress -= OnStartupProgress;

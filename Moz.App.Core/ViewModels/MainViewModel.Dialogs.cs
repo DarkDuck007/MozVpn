@@ -57,7 +57,10 @@ public partial class MainViewModel
             }
             catch (Exception dialogEx)
             {
+                // Never leave a failure visible only in the log: fall back to the status bar and a notification.
                 MozUtil.Logger.Log($"[Error] Could not show error dialog: {dialogEx.Message}");
+                StatusMessage = $"{title}: {whatHappened}";
+                _notifications.Show(title, whatHappened);
             }
             finally
             {

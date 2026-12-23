@@ -73,12 +73,14 @@ public class MarqueeTextBlock : TextBlock
     {
         base.OnAttachedToVisualTree(e);
         _attached = true;
+        UiActivity.Changed += UpdateTimer;
         UpdateTimer();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         _attached = false;
+        UiActivity.Changed -= UpdateTimer;
         UpdateTimer();
         base.OnDetachedFromVisualTree(e);
     }
@@ -97,7 +99,7 @@ public class MarqueeTextBlock : TextBlock
     // The timer runs only while the text overflows and is on screen.
     private void UpdateTimer()
     {
-        bool run = _attached && IsEffectivelyVisible && Overflowing;
+        bool run = _attached && IsEffectivelyVisible && Overflowing && !UiActivity.IsResting;
         if (run && _timer is null)
         {
             _offset = 0;

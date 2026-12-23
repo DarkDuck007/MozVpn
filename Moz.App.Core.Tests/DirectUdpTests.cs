@@ -52,7 +52,7 @@ public sealed class DirectUdpTests
     }
 
     [Fact]
-    public async Task Udp_counts_as_blocked_until_a_server_answers_or_the_network_changes()
+    public async Task Udp_counts_as_blocked_until_a_server_answers_the_network_changes_or_it_is_time_to_look_again()
     {
         long now = 1000;
         int sweeps = 0;
@@ -61,9 +61,19 @@ public sealed class DirectUdpTests
         Assert.False(state.IsBlocked);
         Assert.Null(await state.FindNatAsync(Silence));
         Assert.True(state.IsBlocked);
-        now += (long)TimeSpan.FromHours(3).TotalMilliseconds;
-        Assert.Null(await state.FindNatAsync(Silence));
-        Assert.Equal(1, sweeps);
+        // It used to stay blocked for ever when no roam port could tell that UDP is back.
+        foreach (int seconds in new[] { 30, 60, 120, 300, 300, 300 })
+        {
+            int before = sweeps;
+            now += seconds * 1000 - 1;
+            Assert.True(state.IsBlocked);
+            Assert.Null(await state.FindNatAsync(Silence));
+            Assert.Equal(before, sweeps);
+            now++;
+            Assert.False(state.IsBlocked);
+            Assert.Null(await state.FindNatAsync(Silence));
+            Assert.Equal(before + 1, sweeps);
+        }
 
         state.NoteAnswer();
         Assert.False(state.IsBlocked);
@@ -186,7 +196,7 @@ public sealed class DirectUdpTests
         Assert.Null(DirectSessionSource.RangeOf(Array.Empty<int>()));
     }
 
-    private sealed class Source : IDirectSessionSource
+    internal sealed class Source : IDirectSessionSource
     {
         public FakeServer? Server;
         public bool Blocked;
@@ -247,6 +257,86 @@ public sealed class DirectUdpTests
         Assert.Equal("hello", await HelloAsync(late));
         Assert.Equal(0, session.Count(StatusResult.UDPReconnecting));
         programs.ForEach(p => p.Dispose());
+    }
+
+    [Fact]
+    public async Task An_idle_direct_connection_stays_and_takes_the_first_streams_afterwards()
+    {
+        using var roam = new FakeServer();
+        using var other = new FakeServer();
+        var source = new Source { Server = other };
+        var activity = new ConnectionActivity(idleAfterMs: 300);
+        using var session = new Session(roam, direct: source, disconnectTimeout: 20_000, activity: activity);
+        await Until(() => session.Client.DirectLinks is [{ RttKnown: true }] && activity.IsIdle);
+        NetManager manager = session.Client.DirectLinks[0].Socket.Manager;
+        await Until(() => manager.PingInterval == 5000);
+        for (int i = 0; i < 4; i++)
+        {
+            await Task.Delay(1700 + i * 1100); // every phase of the 5 s between pings
+            var programs = new List<TcpClient>();
+            int before = other.Data.Count;
+            for (int k = 0; k < 6; k++)
+            {
+                programs.Add(await session.OpenAsync());
+                Assert.Equal("hello", await HelloAsync(programs[^1]));
+            }
+            Assert.True(other.Data.Count > before); // it did not count as silent
+            Assert.Equal(1000, manager.PingInterval);
+            programs.ForEach(p => p.Dispose());
+            if (i == 0) // and later on, while it is used, it is judged by quick pings again without being lost
+                for (int k = 0; k < 40; k++)
+                {
+                    activity.Note();
+                    await Task.Delay(50);
+                }
+            await Until(() => activity.IsIdle);
+        }
+        Assert.Equal(new[] { true }, source.Reports);
+        Assert.Equal(1, source.Opened);
+    }
+
+    [Fact]
+    public async Task An_idle_direct_connection_that_dies_is_still_noticed()
+    {
+        using var roam = new FakeServer();
+        using var other = new FakeServer();
+        var source = new Source { Server = other };
+        var activity = new ConnectionActivity(idleAfterMs: 300);
+        using var session = new Session(roam, direct: source, disconnectTimeout: 20_000, activity: activity);
+        await Until(() => session.Client.DirectLinks is [{ RttKnown: true }] && activity.IsIdle);
+        await Task.Delay(1000);
+        source.Server = null;
+        other.Manager.SendOverride = (_, _, _) => true; // nothing arrives any more
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await Until(() => session.Client.DirectLinks.Length == 0, 16);
+        Assert.InRange(clock.Elapsed.TotalSeconds, 3, 15);
+        using TcpClient program = await session.OpenAsync();
+        Assert.Equal("hello", await HelloAsync(program));
+        Assert.Equal(0, session.Count(StatusResult.UDPReconnecting));
+    }
+
+    [Fact]
+    public async Task Behind_a_symmetric_nat_the_connection_is_as_quick_as_any_other()
+    {
+        using var server = new FakeServer();
+        server.Manager.UpdateTime = 1; // as on the real server
+        using var session = new Session(server, nat: STUNNATType.Symmetric, disconnectTimeout: 20_000);
+        await Until(() => session.Count(StatusResult.UDPConnected) == 1);
+        using (TcpClient warm = await session.OpenAsync())
+            Assert.Equal("hello", await HelloAsync(warm));
+        var times = new List<double>();
+        for (int i = 0; i < 40; i++)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            using TcpClient program = await session.OpenAsync();
+            Assert.Equal("hello", await HelloAsync(program));
+            times.Add(clock.Elapsed.TotalMilliseconds);
+        }
+        times.Sort();
+        Assert.True(times[20] < 6, $"median {times[20]:0.0} ms"); // about 12 ms while it was polled every 10 ms
+        long runs = session.Client.LiteNetManager.LogicRuns;
+        await Task.Delay(2000);
+        Assert.InRange(session.Client.LiteNetManager.LogicRuns - runs, 0, 100); // it sleeps when there is nothing to do
     }
 
     [Fact]

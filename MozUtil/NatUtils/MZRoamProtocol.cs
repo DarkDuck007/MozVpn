@@ -588,7 +588,7 @@ namespace MozUtil.NatUtils
             if (IPAddress.TryParse(host, out IPAddress? parsedIp))
                 return parsedIp;
 
-            IPAddress[] addresses = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
+            IPAddress[] addresses = await MozUtil.Net.HostResolver.ResolveAsync(host).ConfigureAwait(false);
             foreach (var addr in addresses)
             {
                 if (addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)

@@ -152,7 +152,24 @@ namespace MozUtil.Clients
             }
         }
 
+        /// <summary>Set before the handshake; the loops slow down while it is idle.</summary>
+        public ConnectionActivity Activity
+        {
+            get => _activity;
+            set
+            {
+                _activity = value;
+                if (_pool != null)
+                    _pool.Activity = value;
+            }
+        }
+        private ConnectionActivity _activity = new ConnectionActivity();
+        private const int IdleControlMs = 500;
+        private static readonly long IdleStreamUdpOpenIntervalTicks = TimeSpan.FromSeconds(2).Ticks;
+
         public bool HasStreamRoutes => _pool != null;
+        public bool HasReadyStreamRoute => _pool is { HasReadyConnection: true };
+        public void PingStreamRoutes() => _pool?.PingAll();
         public MPRoamRouteClass RouteClass => (MPRoamRouteClass)Volatile.Read(ref _routeClass);
         /// <summary>Raised on the relay's control thread when upstream moves to another route class.</summary>
         public event Action<MPRoamRouteClass>? RouteClassChanged;
@@ -396,9 +413,10 @@ namespace MozUtil.Clients
         /// </summary>
         private void RouteControlLoop()
         {
+            using ConnectionActivity.Waiter pause = Activity.CreateWaiter();
             while (Volatile.Read(ref _disposed) == 0)
             {
-                Thread.Sleep(50);
+                pause.Wait(50, IdleControlMs);
                 long now = DateTime.UtcNow.Ticks;
                 try { ManageLinks(now); }
                 catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { Logger.Log($"[MZRoam] Switching interfaces failed: {ex.Message}"); }
@@ -443,6 +461,8 @@ namespace MozUtil.Clients
                     Interlocked.CompareExchange(ref _udpFailingSinceTicks, now, 0);
                 }
 
+                // In standby streams carry everything (they need a sign of life far less often than UDP), and UDP is left alone.
+                bool quiet = Activity.Standby.IsAgreed;
                 MPRoamRouteClass current = RouteClass;
                 if (_forcedClass is { } forced)
                 {
@@ -451,7 +471,9 @@ namespace MozUtil.Clients
                 }
                 else if (current == MPRoamRouteClass.Udp)
                 {
-                    if (combine)
+                    if (quiet && _pool.HasReadyConnection)
+                        SwitchRouteClass(MPRoamRouteClass.Stream, "standby");
+                    else if (combine)
                         SwitchRouteClass(MPRoamRouteClass.Stream, combineReason);
                     else if (udpFailing && _pool.HasReadyConnection)
                         SwitchRouteClass(MPRoamRouteClass.Stream, $"UDP port {Volatile.Read(ref _currentPort)} unanswered for {(now - firstUnanswered) / TimeSpan.TicksPerMillisecond} ms");
@@ -460,7 +482,7 @@ namespace MozUtil.Clients
                 {
                     SwitchRouteClass(MPRoamRouteClass.Udp, "no stream route left");
                 }
-                else if (!combine)
+                else if (!combine && !quiet)
                 {
                     long answeredSince = Volatile.Read(ref _udpAnsweredSinceTicks);
                     if (answeredSince != 0 && now - answeredSince >= _returnHoldTicks)
@@ -468,7 +490,8 @@ namespace MozUtil.Clients
                 }
 
                 // On streams no data goes to UDP, so route Opens keep testing the port (and drive port rotation).
-                if (RouteClass == MPRoamRouteClass.Stream && now - _lastStreamUdpOpenTicks >= StreamUdpOpenIntervalTicks &&
+                if (RouteClass == MPRoamRouteClass.Stream && !quiet &&
+                    now - _lastStreamUdpOpenTicks >= (Activity.IsIdle ? IdleStreamUdpOpenIntervalTicks : StreamUdpOpenIntervalTicks) &&
                     (now - _lastStreamUdpOpenTicks >= BlockedUdpOpenIntervalTicks || !UdpGivenUp))
                 {
                     _lastStreamUdpOpenTicks = now;
@@ -683,8 +706,17 @@ namespace MozUtil.Clients
                 pending = 0;
             }
 
+            // A new port would cost a sleeping phone more packets than its pings, and the server keeps the old one open.
+            bool quiet = Activity.Standby.IsAgreed;
+            if (quiet && RouteClass == MPRoamRouteClass.Stream)
+            {
+                Volatile.Write(ref _pendingPort, 0);
+                Volatile.Write(ref _firstUnansweredSendTicks, 0);
+                return;
+            }
+
             long bucketIndex = MZRoamProtocol.GetBucketIndex(nowTicks, _intervalSeconds);
-            if (bucketIndex != _currentBucket)
+            if (bucketIndex != _currentBucket && !quiet)
             {
                 _currentBucket = bucketIndex;
                 int[] ports = GetOrUpdateBucketPorts(bucketIndex);
@@ -884,6 +916,7 @@ namespace MozUtil.Clients
                     Volatile.Write(ref _lastUdpAnswerTicks, DateTime.UtcNow.Ticks);
                     if (ReferenceEquals(link, _link) && sourcePort == Volatile.Read(ref _currentPort))
                         MarkUdpAnswered();
+                    _pool?.NoteReceived(packet.Slice(headerLength));
 
                     try
                     {

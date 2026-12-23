@@ -1,4 +1,6 @@
 using System;
+using System.Linq;
+using System.Threading.Tasks;
 using MozUtil.Clients;
 using MozUtil.Net;
 
@@ -18,6 +20,12 @@ public static class ConnectionTuning
     /// <summary>Settings page: which network interfaces connections may use.</summary>
     public static NetworkPathPolicy PathPolicy { get; private set; } = NetworkPathPolicy.Default;
 
+    /// <summary>The device's screen is off: connections only do what keeps them reachable (MozUtil.Clients.Standby).</summary>
+    public static bool Standby { get; private set; }
+
+    /// <summary>A live connection's <c>MozManager.CheckAliveAsync</c>, see <see cref="CheckAliveAsync"/>.</summary>
+    public static event Func<TimeSpan, TimeSpan, Task<bool>>? AliveChecks;
+
     /// <summary>Raised on the caller's thread when a setting changes; live connections re-apply it.</summary>
     public static event Action? Changed;
 
@@ -29,6 +37,24 @@ public static class ConnectionTuning
         if (_highJitterLink == value) return;
         _highJitterLink = value;
         Changed?.Invoke();
+    }
+
+    public static void SetStandby(bool value)
+    {
+        if (Standby == value) return;
+        Standby = value;
+        Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// For a device that has woken up in standby: whether every connection works, after replacing those that do not. One whose
+    /// server was heard within <paramref name="heardWithin"/> is left alone.
+    /// </summary>
+    public static async Task<bool> CheckAliveAsync(TimeSpan timeout, TimeSpan heardWithin)
+    {
+        if (AliveChecks is not { } checks) return true;
+        bool[] alive = await Task.WhenAll(checks.GetInvocationList().Cast<Func<TimeSpan, TimeSpan, Task<bool>>>().Select(c => c(timeout, heardWithin)));
+        return alive.All(a => a);
     }
 
     public static void SetPathPolicy(NetworkPathPolicy value)

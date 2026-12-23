@@ -287,6 +287,8 @@ namespace MozUtil.NatUtils
         /// </summary>
         public const int InboundBacklogLimitBytes = 1024 * 1024;
         public const int PingIntervalMs = 1000;
+        /// <summary>While no program uses the connection. Servers close a connection they have not heard for 10 s.</summary>
+        public const int IdlePingIntervalMs = 3000;
         /// <summary>A route whose ping is unanswered longer than this and StallRttFactor x the RTT is skipped (StreamRouteProbe).</summary>
         public const double StallFloorMs = 200;
         public const double StallRttFactor = 4;

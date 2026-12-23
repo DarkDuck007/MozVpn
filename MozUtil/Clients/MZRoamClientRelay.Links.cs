@@ -92,8 +92,7 @@ namespace MozUtil.Clients
         {
             if (Volatile.Read(ref _disposed) != 0)
                 return;
-            NetworkPathPolicy policy = _paths.Policy;
-            bool want = policy.Mode == NetworkPathMode.All && policy.AllowMeteredWithUnmetered;
+            bool want = _paths.WantsSecondary;
             lock (_linksLock)
             {
                 if (Volatile.Read(ref _disposed) != 0)

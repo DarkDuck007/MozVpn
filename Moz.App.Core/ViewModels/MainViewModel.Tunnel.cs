@@ -178,6 +178,9 @@ public partial class MainViewModel
     /// <summary>Plain-language explanation and next step for a TUN start/restart failure.</summary>
     internal static (string What, string Hint) DescribeTunFailure(Exception ex)
     {
+        if (ex is Services.Vpn.TunnelStartException known)
+            return (known.WhatHappened, known.Hint);
+
         string msg = ex.Message;
         if (msg.Contains("administrator", StringComparison.OrdinalIgnoreCase))
             return ($"The system-wide tunnel needs administrator rights, and {AppIdentity.DisplayName} is not running as administrator.",

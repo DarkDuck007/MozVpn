@@ -34,7 +34,7 @@ namespace MozUtil.NatUtils
 
       public static STUNQueryResult IPDiscoverOnly(Socket SockToUse, string Address, int Timeout = 2000)
       {
-         if (!STUNUtils.TryParseHostAndPort(Address, SockToUse.AddressFamily, out IPEndPoint stunEndPoint))
+         if (!TryResolve(Address, SockToUse.AddressFamily, out IPEndPoint stunEndPoint))
             throw new Exception($"Failed to resolve a {SockToUse.AddressFamily}-compatible address for STUN server '{Address}'");
          STUNClient.ReceiveTimeout = Timeout;
          var queryResult =
@@ -46,7 +46,7 @@ namespace MozUtil.NatUtils
       {
          //string StunServerDef = "stun.schlund.de:3478";
          //string StunServerOrg = "stunserver.stunprotocol.org:3478";
-         if (!STUNUtils.TryParseHostAndPort(Address, SockToUse.AddressFamily, out IPEndPoint stunEndPoint))
+         if (!TryResolve(Address, SockToUse.AddressFamily, out IPEndPoint stunEndPoint))
             throw new Exception($"Failed to resolve a {SockToUse.AddressFamily}-compatible address for STUN server '{Address}'");
 
          STUNClient.ReceiveTimeout = Timeout;
@@ -61,6 +61,20 @@ namespace MozUtil.NatUtils
          //Console.WriteLine("LocalEndPoint: {0}", queryResult.LocalEndPoint);
          //Console.WriteLine("NAT Type: {0}", queryResult.NATType);
          return queryResult;
+      }
+
+      private static bool TryResolve(string address, AddressFamily family, out IPEndPoint endPoint)
+      {
+         try
+         {
+            endPoint = Task.Run(() => HostResolver.ResolveEndPointAsync(address, family)).GetAwaiter().GetResult()!;
+            return endPoint != null;
+         }
+         catch (SocketException)
+         {
+            endPoint = null!;
+            return false;
+         }
       }
 
       private static void EnsureMappedEndpoint(STUNQueryResult result, string serverAddress)

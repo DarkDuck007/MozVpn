@@ -51,6 +51,7 @@ namespace MozUtil.Clients
         /// <summary>MOZ_CC_DEBUG=1: the state of every link each round.</summary>
         private static readonly bool DebugLinks = Environment.GetEnvironmentVariable("MOZ_CC_DEBUG") == "1";
         private const int DirectCheckMs = 250;
+        private const int IdleDirectCheckMs = 1000;
         /// <summary>Without an answer for this long it is lost, whatever the roam session does.</summary>
         private const int DirectDisconnectMs = 10_000;
         // All of these come on top of two round trips; a ping goes out every second.
@@ -112,7 +113,7 @@ namespace MozUtil.Clients
         {
             foreach (DirectSlot slot in _directSlots)
                 if (slot.Link is { IsUp: true, RttKnown: true } link && Interlocked.Read(ref link.GoneSince) == 0 &&
-                    Environment.TickCount64 - Volatile.Read(ref link.LastPongMs) < DirectSilentMs + 2 * link.RttMs)
+                    Environment.TickCount64 - Volatile.Read(ref link.LastPongMs) < DirectSilentMs + PingSlackMs + 2 * link.RttMs)
                     yield return link;
         }
 
@@ -210,11 +211,12 @@ namespace MozUtil.Clients
         private async Task DirectLoopAsync()
         {
             IDirectSessionSource source = DirectSessions!;
+            using ConnectionActivity.Waiter pause = Activity.CreateWaiter();
             try
             {
                 while (true)
                 {
-                    await Task.Delay(DirectCheckMs, _stop.Token);
+                    await pause.WaitAsync(DirectCheckMs, IdleDirectCheckMs, _stop.Token);
                     long now = Environment.TickCount64;
                     foreach (ReliableLink link in _links)
                         link.SampleTraffic(now);
@@ -227,7 +229,7 @@ namespace MozUtil.Clients
                                 $"bw={p.CongestionBandwidthMbit:F2}Mbit srtt={p.SmoothedAckRtt:F0} rtx={p.CongestionRetransmits} reorder={p.ReorderTolerantPath} heard={p.TimeSinceLastPacket}ms pong={now - Volatile.Read(ref link.LastPongMs)}ms " +
                                 $"queues={string.Join(",", Enumerable.Range(0, ChannelsCount).Select(ch => p.GetPacketsCountInReliableQueue((byte)ch, true)))}");
                         }
-                    if (ActivePeer is not { } roam || roam.TimeSinceLastPacket >= RoamSilentMs)
+                    if (ActivePeer is not { } roam || roam.TimeSinceLastPacket >= RoamSilentMs + PingSlackMs)
                         _roamAnswersSince = 0;
                     else if (_roamAnswersSince == 0)
                         _roamAnswersSince = now;
@@ -300,7 +302,7 @@ namespace MozUtil.Clients
                 slot.NextAttempt = now + slot.RetryMs();
                 slot.Failures++;
             }
-            if (!wanted)
+            if (!wanted || Activity.Standby.IsAgreed)
                 return; // the slot goes in the next round
 
             bool blocked = source.IsUdpBlocked(slot.Path);
@@ -331,9 +333,10 @@ namespace MozUtil.Clients
                 return "the interface is gone";
             // Answers to our pings count, not just anything that arrives: the server's own pings would otherwise keep a
             // connection over which nothing of ours gets through. When everything is silent, waiting may still save the streams.
-            long silent = now - Math.Max(slot.UpSince, Volatile.Read(ref link.LastPongMs)) - 2 * link.RttMs;
+            int slack = PingSlackMs;
+            long silent = now - Math.Max(slot.UpSince, Volatile.Read(ref link.LastPongMs)) - 2 * link.RttMs - slack;
             if (roamAnswers && (silent >= DirectSurelyLostMs ||
-                                relayable && silent >= DirectLostMs && link.Peer.TimeSinceLastPacket >= DirectLostMs))
+                                relayable && silent >= DirectLostMs && link.Peer.TimeSinceLastPacket >= DirectLostMs + slack))
                 return $"no answer for {silent / 1000.0:0.0} s while the roam session goes on";
             if (silent >= DirectDisconnectMs && !relayable)
                 return "nothing of ours gets through";
@@ -400,7 +403,7 @@ namespace MozUtil.Clients
         }
 
         /// <summary>Lets the streams of a lost connection go on over the roam session. False when that is not possible.</summary>
-        private bool TryRelay(DirectSlot slot, ReliableLink link, string reason, long now)
+        private bool TryRelay(DirectSlot slot, ReliableLink link, string reason, long now, bool failed = true)
         {
             int streams = CountStreams(link);
             if (!link.Session.OpenedInBand || streams == 0 || !link.IsUp || ActivePeer == null)
@@ -419,15 +422,16 @@ namespace MozUtil.Clients
             manager.SendOverride = relay.Send;
             relay.SendEmpty(); // the server may have more to send again than we do
             link.Peer.NotePathChange();
-            if (now - slot.UpSince < DirectStableMs)
+            if (failed && now - slot.UpSince < DirectStableMs)
                 slot.Failures++;
             Logger.Log($"[MPRoam] The direct UDP connection over {link.Name} is gone ({reason}); its {streams} stream(s) go on over the roam session.");
-            DirectSessions?.Report(link.Path, worked: false);
+            if (failed)
+                DirectSessions?.Report(link.Path, worked: false);
             return true;
         }
 
         /// <summary>Its streams end with it, as in <see cref="LosePeer"/>; the roam session does not notice.</summary>
-        private void LoseDirect(NetPeer peer, string reason)
+        private void LoseDirect(NetPeer peer, string reason, bool failed = true)
         {
             DirectSlot? slot;
             ReliableLink? lost;
@@ -449,7 +453,7 @@ namespace MozUtil.Clients
             foreach (MozLiteNetReliableConnection stream in streams)
                 stream.Abort();
             lost.Traffic?.SocketClosed();
-            if (slot != null)
+            if (slot != null && failed)
             {
                 if (Environment.TickCount64 - slot.UpSince < DirectStableMs)
                     slot.Failures++;

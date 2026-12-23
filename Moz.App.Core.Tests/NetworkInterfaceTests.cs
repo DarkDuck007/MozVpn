@@ -95,6 +95,20 @@ public sealed class NetworkInterfaceTests
         Assert.True(local.Current.IsSystemRouted);
     }
 
+    /// <summary>Through the tunnel program STUN sees that program's port, not ours.</summary>
+    [Fact]
+    public void Stun_goes_around_our_own_tunnel_but_not_around_another_vpn()
+    {
+        var vpn = Path("wg0", "10.8.0.2", NetworkPathKind.Tunnel, 1);
+        var own = Path("moz-tun", "198.18.0.1", NetworkPathKind.Tunnel, 1);
+        NetworkPathSelection Of(params NetworkPath[] interfaces) => new World { Interfaces = [.. interfaces], System = Wifi }.Set(NetworkPathMode.All).Current;
+        Assert.False(Of(Wifi).BindProbes);
+        Assert.True(Of(Wifi, own).BindProbes);
+        Assert.False(Of(Wifi, own).Bind); // the connection's sockets follow the system's routing as before
+        Assert.False(Of(Wifi, own, vpn).BindProbes);
+        Assert.True(Of(Wifi, Wifi2).BindProbes);
+    }
+
     [Fact]
     public void Reads_default_routes_with_the_lowest_metric()
     {
@@ -237,6 +251,38 @@ public sealed class NetworkInterfaceTests
         set.Policy = new NetworkPathPolicy(NetworkPathMode.All, [], allowMeteredWithUnmetered: true);
         Assert.Equal("wlan0,rmnet_data0", Names(set));
         Assert.True(set.Current.Bind);
+    }
+
+    [Fact]
+    public async Task Interfaces_are_only_listed_again_after_a_change()
+    {
+        int scans = 0;
+        bool? change = false;
+        var monitor = new NetworkPathMonitor(() => { scans++; return []; }, null, maxAgeMs: 40, changed: () => { bool? was = change; if (change == true) change = false; return was; });
+        async Task Ask(int ms) { for (int i = 0; i < ms / 5; i++) { _ = monitor.Current; await Task.Delay(5); } }
+        await Ask(400);
+        Assert.Equal(1, scans);
+        change = true;
+        await Ask(400);
+        Assert.Equal(2, scans);
+        monitor.Invalidate();
+        await Ask(100);
+        Assert.Equal(3, scans);
+        change = null; // cannot tell: regularly, as before
+        await Ask(600);
+        Assert.InRange(scans, 7, 40);
+    }
+
+    [Fact]
+    public async Task A_change_during_the_listing_is_not_lost()
+    {
+        int scans = 0;
+        NetworkPathMonitor? monitor = null;
+        monitor = new NetworkPathMonitor(() => { if (++scans == 2) monitor!.Invalidate(); return []; }, null, maxAgeMs: 10, changed: () => false);
+        _ = monitor.Current;
+        monitor.Invalidate();
+        for (int i = 0; i < 20; i++) { _ = monitor.Current; await Task.Delay(5); }
+        Assert.Equal(3, scans);
     }
 
     [Fact]

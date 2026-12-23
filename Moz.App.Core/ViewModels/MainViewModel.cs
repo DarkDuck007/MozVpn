@@ -363,6 +363,8 @@ public partial class MainViewModel : ViewModelBase, IAsyncDisposable
     {
         if (IsUiVisible == visible) return;
         IsUiVisible = visible;
+        OnPropertyChanged(nameof(IsUiVisible));
+        Easy.OnUiVisibleChanged();
         if (visible)
             foreach (var connection in Connections) connection.ResumeUiUpdates();
     }

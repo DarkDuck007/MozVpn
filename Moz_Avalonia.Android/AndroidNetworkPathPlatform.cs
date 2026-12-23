@@ -92,6 +92,8 @@ internal sealed class AndroidNetworkPathPlatform : INetworkPathPlatform
         }
     }
 
+    public bool ReportsChanges => _allNetworksCallback is not null && _defaultCallback is not null;
+
     public bool IsBindingSupported => _cm is not null && _allNetworksCallback is not null;
 
     public bool IsThirdPartyVpnActive

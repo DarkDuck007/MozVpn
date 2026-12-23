@@ -44,6 +44,50 @@ public sealed class LocalRelayTests
         }
     }
 
+    /// <summary>Buffers are shared by all connections, so a mistake with one would show up as wrong bytes in another.</summary>
+    [Fact]
+    public async Task Every_program_gets_exactly_its_own_data_while_others_break_off()
+    {
+        const int Length = 3_000_000;
+        static byte At(int connection, int i) => (byte)(connection * 37 + i * 7 + i / 251);
+        await Task.WhenAll(Enumerable.Range(0, 24).Select(n => Task.Run(async () =>
+        {
+            var (near, far) = await PairAsync();
+            MozLiteNetReliableConnection connection = Connection(near);
+            bool breaksOff = n % 3 == 0;
+            var writer = Task.Run(() =>
+            {
+                var random = new Random(n);
+                byte[] packet = new byte[5000]; // one buffer for everything, as LiteNet's
+                for (int sent = 0; sent < Length;)
+                {
+                    int count = Math.Min(random.Next(1, random.Next(2, packet.Length)), Length - sent);
+                    for (int i = 0; i < count; i++) packet[i] = At(n, sent + i);
+                    connection.QueueToClient(packet.AsSpan(0, count));
+                    packet.AsSpan().Fill(0xEE);
+                    sent += count;
+                    if (random.Next(400) == 0) Thread.Sleep(1);
+                }
+                connection.CloseAfterPendingData();
+            });
+            using (far)
+            {
+                var random = new Random(100 + n);
+                byte[] buffer = new byte[20000];
+                int received = 0, read;
+                while ((read = await far.GetStream().ReadAsync(buffer.AsMemory(0, random.Next(1, buffer.Length)))) > 0)
+                {
+                    for (int i = 0; i < read; i++)
+                        if (buffer[i] != At(n, received + i)) Assert.Fail($"connection {n}: wrong byte at {received + i}");
+                    received += read;
+                    if (breaksOff && received > Length / 3) break;
+                }
+                if (!breaksOff) Assert.Equal(Length, received);
+            }
+            await writer;
+        }))).WaitAsync(TimeSpan.FromSeconds(40));
+    }
+
     [Fact]
     public async Task A_program_that_stops_reading_is_closed_and_releases_the_tunnel()
     {

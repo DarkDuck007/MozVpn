@@ -118,8 +118,8 @@ namespace MozUtil.Clients.MPRoam
             IPAddress[] addresses = IPAddress.TryParse(endpoint.ConnectHost, out IPAddress? literal)
                 ? new[] { literal }
                 : (bindTo != null && NetworkPathPlatform.Current is { } platform
-                    ? platform.ResolveHost(endpoint.ConnectHost, bindTo)
-                    : Dns.GetHostAddresses(endpoint.ConnectHost));
+                    ? HostResolver.Resolve(endpoint.ConnectHost, () => platform.ResolveHost(endpoint.ConnectHost, bindTo), bindTo.Name)
+                    : HostResolver.Resolve(endpoint.ConnectHost));
             if (bindTo != null)
                 addresses = addresses.Where(a => IPAddress.IsLoopback(a) || bindTo.CanReach(a.AddressFamily)).ToArray();
             IPAddress? address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses.FirstOrDefault();

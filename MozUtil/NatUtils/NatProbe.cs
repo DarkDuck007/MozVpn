@@ -189,8 +189,9 @@ namespace MozUtil.NatUtils
                 return null;
             if (IPAddress.TryParse(host, out IPAddress? address))
                 return address.AddressFamily == AddressFamily.InterNetwork ? new IPEndPoint(address, port) : null;
-            IPAddress[] found = await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, token).ConfigureAwait(false);
-            return found.Length == 0 ? null : new IPEndPoint(found[0], port);
+            IPAddress[] found = await HostResolver.ResolveAsync(host, token).ConfigureAwait(false);
+            address = found.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+            return address == null ? null : new IPEndPoint(address, port);
         }
 
         internal static byte[] BuildStunRequest(ReadOnlySpan<byte> transaction)

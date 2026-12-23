@@ -13,7 +13,7 @@ namespace Moz.App.Core.Tests;
 /// <summary>A lost server must reset its streams (never continue them with a gap) and come back by itself (2026-12-14).</summary>
 public sealed class ReliableReconnectTests
 {
-    internal const string Key = "key";
+    internal const string Key = "keys"; // also valid Base64, as roam servers send it
 
     /// <summary>Sends the stream id and "hello" back to every stream that says something.</summary>
     internal sealed class FakeServer : IDisposable
@@ -23,6 +23,9 @@ public sealed class ReliableReconnectTests
         public List<(ushort Stream, NetPeer Peer)> Data { get; } = new();
         public List<ushort> Closes { get; } = new();
         public Action<NetPeer, byte[]>? Unreliable;
+        /// <summary>What it says it can do; without it says nothing, like the oldest servers.</summary>
+        public MozProtocolCapabilities? Capabilities;
+        public List<(ClientCommands Command, byte[] Packet)> Commands { get; } = new();
 
         public FakeServer(int port = 0, int maxPeers = int.MaxValue)
         {
@@ -43,6 +46,13 @@ public sealed class ReliableReconnectTests
                 if (id == 0)
                 {
                     if (data.Length == 4) lock (Closes) Closes.Add(BitConverter.ToUInt16(data, 2));
+                    else if (data.Length >= 6)
+                    {
+                        var command = (ClientCommands)BitConverter.ToUInt16(data, 4);
+                        lock (Commands) Commands.Add((command, data));
+                        if (command == ClientCommands.ProtocolHello && Capabilities is { } able)
+                            peer.Send(MozProtocol.BuildHello((ushort)ServerCommands.ProtocolHello, able), DeliveryMethod.ReliableUnordered);
+                    }
                     return;
                 }
                 lock (Data) Data.Add((id, peer));
@@ -62,7 +72,8 @@ public sealed class ReliableReconnectTests
         public List<StatusResult> Statuses { get; } = new();
 
         public Session(FakeServer server, Func<NetworkPath?, CancellationToken, Task<ReliableSessionInfo?>>? renew = null,
-            NetworkPathSet? paths = null, IDirectSessionSource? direct = null, int disconnectTimeout = 1500)
+            NetworkPathSet? paths = null, IDirectSessionSource? direct = null, int disconnectTimeout = 1500,
+            ConnectionActivity? activity = null, STUNNATType nat = STUNNATType.OpenInternet)
         {
             Client = new LiteNetMozClient(new IPEndPoint(IPAddress.Any, 0), server.EndPoint, 4, FreePort(), 0)
             {
@@ -70,10 +81,11 @@ public sealed class ReliableReconnectTests
                 RenewSession = renew,
                 Paths = paths,
                 DirectSessions = direct,
+                Activity = activity ?? new ConnectionActivity(),
                 SameSessionWindow = renew == null ? ReconnectPolicy.SameSessionWindow : TimeSpan.FromSeconds(1)
             };
             Client.StatusUpdate += (_, status) => { lock (Statuses) Statuses.Add(status); };
-            _ = Client.Start(new udpConnectionInfo { ConnectionKey = Key }, STUNNATType.OpenInternet,
+            _ = Client.Start(new udpConnectionInfo { ConnectionKey = Key }, nat,
                 paths?.Current.Paths.FirstOrDefault(), paths?.Current.Bind == true);
         }
 
@@ -90,7 +102,7 @@ public sealed class ReliableReconnectTests
         public void Dispose() => Client.Dispose();
     }
 
-    private static int FreePort()
+    internal static int FreePort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -177,14 +189,16 @@ public sealed class ReliableReconnectTests
         var policy = new ReconnectPolicy(canRenew: true, new Random(1));
         double same = Enumerable.Range(0, 4).Sum(_ => policy.Next(TimeSpan.FromSeconds(1)).Delay.TotalSeconds);
         Assert.InRange(same, 7.5 * 0.8, 7.5 * 1.2); // 0.5 + 1 + 2 + 4
-        Assert.Equal(ReconnectAction.SameSession, policy.Next(TimeSpan.FromSeconds(39)).Action);
-        Assert.Equal((ReconnectAction.NewSession, TimeSpan.Zero), policy.Next(TimeSpan.FromSeconds(40)));
+        Assert.Equal(ReconnectAction.SameSession, policy.Next(TimeSpan.FromSeconds(11)).Action);
+        Assert.Equal((ReconnectAction.NewSession, TimeSpan.Zero), policy.Next(TimeSpan.FromSeconds(12)));
         for (int i = 0; i < 50; i++)
         {
-            var (action, delay) = policy.Next(TimeSpan.FromHours(1));
+            var (action, delay) = policy.Next(TimeSpan.FromMinutes(9));
             Assert.Equal(ReconnectAction.NewSession, action);
-            Assert.InRange(delay.TotalSeconds, 4, 36);
+            Assert.InRange(delay.TotalSeconds, 2.4, 12 * 1.2); // somebody is waiting
         }
+        for (int i = 0; i < 50; i++)
+            Assert.InRange(policy.Next(TimeSpan.FromHours(1)).Delay.TotalSeconds, 30 * 0.8, 30 * 1.2);
     }
 
     [Fact]
@@ -195,9 +209,37 @@ public sealed class ReliableReconnectTests
         Assert.Equal(ReconnectAction.SameSession, policy.Next(TimeSpan.FromSeconds(2)).Action);
         Assert.Equal(ReconnectAction.NewSession, policy.Next(TimeSpan.FromSeconds(6)).Action);
 
-        var roaming = new ReconnectPolicy(canRenew: false);
-        roaming.NetworkChanged(TimeSpan.FromSeconds(2));
-        Assert.Equal(ReconnectAction.SameSession, roaming.Next(TimeSpan.FromSeconds(30)).Action);
-        Assert.Equal(ReconnectAction.GiveUp, roaming.Next(TimeSpan.FromSeconds(41)).Action);
+        var single = new ReconnectPolicy(canRenew: false);
+        single.NetworkChanged(TimeSpan.FromSeconds(2));
+        Assert.Equal(ReconnectAction.SameSession, single.Next(TimeSpan.FromSeconds(11)).Action);
+        Assert.Equal(ReconnectAction.GiveUp, single.Next(TimeSpan.FromSeconds(41)).Action);
+    }
+
+    [Fact]
+    public void After_a_sleep_a_new_session_comes_at_once()
+    {
+        var policy = new ReconnectPolicy(canRenew: true, new Random(1));
+        policy.Next(TimeSpan.FromSeconds(1));
+        policy.Resumed(TimeSpan.FromHours(8));
+        Assert.Equal((ReconnectAction.NewSession, TimeSpan.Zero), policy.Next(TimeSpan.FromHours(8)));
+
+        policy = new ReconnectPolicy(canRenew: true, new Random(1)); // asleep while the renewals had long pauses
+        for (int i = 0; i < 9; i++) policy.Next(TimeSpan.FromMinutes(20));
+        policy.Resumed(TimeSpan.FromHours(8));
+        Assert.Equal((ReconnectAction.NewSession, TimeSpan.Zero), policy.Next(TimeSpan.FromHours(8)));
+    }
+
+    [Fact]
+    public void Time_goes_on_while_the_computer_sleeps()
+    {
+        long now = RealTime.NowMs, suspended = RealTime.SuspendedMs;
+        Thread.Sleep(300);
+        Assert.InRange(RealTime.NowMs - now, 295, 1500);
+        Assert.InRange(RealTime.SuspendedMs - suspended, -2, 2); // awake
+        if (OperatingSystem.IsLinux())
+        {
+            double uptime = double.Parse(File.ReadAllText("/proc/uptime").Split(' ')[0], System.Globalization.CultureInfo.InvariantCulture);
+            Assert.InRange(RealTime.NowMs / 1000.0 - uptime, -2, 2); // /proc/uptime counts suspended time, like CLOCK_BOOTTIME
+        }
     }
 }

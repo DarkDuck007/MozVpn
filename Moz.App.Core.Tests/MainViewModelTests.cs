@@ -389,13 +389,24 @@ public sealed class MainViewModelTests : IAsyncLifetime
         Assert.False(connection.DisconnectCommand.CanExecute(null));
     }
 
+    [Fact]
+    public async Task An_error_whose_dialog_cannot_open_still_reaches_the_status_bar()
+    {
+        var vm = await CreateAsync();
+        AppServices.Dialogs = new RecordingDialogs { FailToShow = true };
+        await vm.ShowErrorAsync("VPN tunnel could not start", "pkexec is not installed.");
+        Assert.Equal("VPN tunnel could not start: pkexec is not installed.", vm.StatusMessage);
+    }
+
     private sealed class RecordingDialogs : IDialogService
     {
         public List<(string Title, string What)> Errors { get; } = [];
+        public bool FailToShow { get; init; }
         public bool IsDialogOpen => false;
         public Task<bool> ShowAsync(string title, string message, string acceptText, string? cancelText) => Task.FromResult(false);
         public Task ShowErrorAsync(string title, string whatHappened, string? hint, string? technicalDetail)
         {
+            if (FailToShow) throw new InvalidOperationException("no dialog host");
             lock (Errors) Errors.Add((title, whatHappened));
             return Task.CompletedTask;
         }

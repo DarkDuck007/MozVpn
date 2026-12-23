@@ -15,9 +15,19 @@ namespace MozUtil.Clients
     /// <summary>What to try next, and when, after the server was lost. One instance per outage.</summary>
     internal sealed class ReconnectPolicy
     {
-        internal static readonly TimeSpan SameSessionWindow = TimeSpan.FromSeconds(40);
+        /// <summary>
+        /// Streams never survive the loss, so the old session is only worth the STUN and HTTP requests it saves. It works or
+        /// fails within a few attempts; after an outage longer than the server's patience it cannot work.
+        /// </summary>
+        internal static readonly TimeSpan SameSessionWindow = TimeSpan.FromSeconds(12);
+        /// <summary>The server has dropped a session after this long without a word from us (20 s for the peer, 45 for the rest).</summary>
+        internal static readonly TimeSpan SessionLifetime = TimeSpan.FromSeconds(65);
         internal const double MaxSameSessionDelay = 4;
-        internal const double MaxNewSessionDelay = 30;
+        /// <summary>The user may be waiting for it.</summary>
+        internal const double MaxNewSessionDelay = 12;
+        /// <summary>Nobody has for this long.</summary>
+        internal static readonly TimeSpan LongOutage = TimeSpan.FromMinutes(10);
+        internal const double MaxNewSessionDelayLater = 30;
 
         private readonly bool _canRenew;
         private readonly Random _random;
@@ -41,7 +51,17 @@ namespace MozUtil.Clients
                 return (ReconnectAction.GiveUp, TimeSpan.Zero);
             int renewal = _renewals++;
             return (ReconnectAction.NewSession,
-                renewal == 0 ? TimeSpan.Zero : Spread(Math.Min(5 * Math.Pow(2, renewal - 1), MaxNewSessionDelay)));
+                renewal == 0 ? TimeSpan.Zero : Spread(Math.Min(3 * Math.Pow(2, Math.Min(renewal, 10) - 1),
+                    elapsed < LongOutage ? MaxNewSessionDelay : MaxNewSessionDelayLater)));
+        }
+
+        /// <summary>The computer was asleep: whatever failed before says nothing any more, and the session is most likely gone.</summary>
+        public void Resumed(TimeSpan elapsed)
+        {
+            _sameSession = 0;
+            _renewals = 0;
+            if (_canRenew)
+                _sameSessionUntil = elapsed;
         }
 
         /// <summary>

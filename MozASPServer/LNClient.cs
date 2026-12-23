@@ -272,6 +272,27 @@ namespace DirtySocksASP
       /// <summary>A symmetric client asks for the 1000 ports around those it was given, plus 1000.</summary>
       private const int MaxPunchedPorts = 4000;
 
+      private const int DefaultPingIntervalMs = 5000;
+      private const int DefaultDisconnectTimeoutMs = 20000;
+      private long _keepAliveTimeoutMs;
+
+      /// <summary>
+      /// The client has asked to be left alone (a phone in standby): how long it may be silent; 0 as long as it has not.
+      /// Everything that ends quiet sessions, routes and ports has to respect this.
+      /// </summary>
+      public long QuietTimeoutMs => Interlocked.Read(ref _keepAliveTimeoutMs);
+
+      private void SetKeepAlive(KeepAliveTimes times)
+      {
+         NetManager? server = _Server;
+         if (server == null)
+            return;
+         Interlocked.Exchange(ref _keepAliveTimeoutMs, times.IsDefault ? 0 : times.TimeoutSeconds * 1000L);
+         // Its request has just arrived, so a shorter limit starts from now.
+         server.DisconnectTimeout = times.IsDefault ? DefaultDisconnectTimeoutMs : times.TimeoutSeconds * 1000;
+         server.PingInterval = times.IsDefault ? DefaultPingIntervalMs : times.PingSeconds * 1000;
+      }
+
       private (int LocalPort, byte[] ConnectionKeyBytes) StartSession(bool direct)
       {
          if (!HttpProtocolCompatible)
@@ -290,8 +311,8 @@ namespace DirtySocksASP
             SimulateLatency = false,
             EnableStatistics = true,
             UnsyncedEvents = true,
-            DisconnectTimeout = 20000,
-            PingInterval = 5000,
+            DisconnectTimeout = DefaultDisconnectTimeoutMs,
+            PingInterval = DefaultPingIntervalMs,
             SenderCongestionControl = StaticServers.SenderCongestionControl,
          };
          if (!(direct ? _Server.Start(0) : _Server.Start(IPAddress.Loopback, IPAddress.IPv6Loopback, 0)))
@@ -1041,6 +1062,9 @@ namespace DirtySocksASP
                      case ClientCommands.OpenDirectSession:
                         OpenDirectSession(peer, RecData);
                         break;
+                     case ClientCommands.SetKeepAlive:
+                        SetKeepAlive(KeepAliveTimes.Read(RecData, 6));
+                        break;
                      case ClientCommands.CustomUdpRelay:
                         _ = CreateNewUdpRelayAsync(RecData, peer.Id);
 
@@ -1423,12 +1447,15 @@ namespace DirtySocksASP
             return DisconnectionReason.UserDisconnected;
          }
          using var stop = CancellationTokenSource.CreateLinkedTokenSource(_context.RequestAborted, disposeToken);
+         // A phone in standby would be woken by each write, and asks for few of them.
+         int interval = int.TryParse(_context.Request.Headers[MozProtocol.HoldIntervalHeader], out int seconds)
+            ? Math.Clamp(seconds, 10, KeepAliveTimes.MaxPingSeconds) * 1000 : 30000;
          while (!stop.IsCancellationRequested)
          {
             try
             {
                await BodyWriter.WriteStringAsync(_context.Response.Body, "KAP");
-               await Task.Delay(30000, stop.Token);
+               await Task.Delay(interval, stop.Token);
             }
             catch (OperationCanceledException)
             {

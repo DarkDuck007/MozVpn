@@ -36,17 +36,18 @@ namespace MozUtil.Clients.MPRoam
         private static readonly TimeSpan Patience = TimeSpan.FromSeconds(3);
         private static readonly long RecentTicks = TimeSpan.FromSeconds(10).Ticks;
 
-        private readonly MZRoamClientRelay _relay;
+        private readonly Func<MZRoamClientRelay> _currentRelay;
+        private MZRoamClientRelay _relay => _currentRelay(); // replaced with a lost session
         private readonly LiteNetMozClient _client;
         private readonly NetworkPathSet _paths;
         private readonly IReadOnlyList<string> _stunServers;
         private readonly Func<byte[], CancellationToken, Task<udpConnectionInfo?>> _requestOverHttp;
 
         /// <param name="requestOverHttp">POSTs punch information to /InitLN, for servers without in-band sessions.</param>
-        public DirectSessionSource(MZRoamClientRelay relay, LiteNetMozClient client, NetworkPathSet paths, IReadOnlyList<string> stunServers,
+        public DirectSessionSource(Func<MZRoamClientRelay> relay, LiteNetMozClient client, NetworkPathSet paths, IReadOnlyList<string> stunServers,
             Func<byte[], CancellationToken, Task<udpConnectionInfo?>> requestOverHttp)
         {
-            _relay = relay;
+            _currentRelay = relay;
             _client = client;
             _paths = paths;
             _stunServers = stunServers;
@@ -124,7 +125,7 @@ namespace MozUtil.Clients.MPRoam
             if (nat == null && !tryWithout && Family == AddressFamily.InterNetwork && !IPAddress.IsLoopback(server))
             {
                 activity("Asking STUN servers for our public address");
-                nat = await state.FindNatAsync(() => NatProbe.SweepStunAsync(_stunServers, path, bind, CancellationToken.None)).ConfigureAwait(false);
+                nat = await state.FindNatAsync(() => NatProbe.SweepStunAsync(_stunServers, path, bind || _paths.Current.BindProbes, CancellationToken.None)).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (nat == null && state.IsBlocked)
                 {
@@ -196,7 +197,7 @@ namespace MozUtil.Clients.MPRoam
             {
                 try
                 {
-                    PortRange range = await MozStun.GetPortRangeCachedAsync(Describe(nat.Public, STUNNATType.Symmetric), RangeSockets, nat.Source, 2000, bind ? path : null).ConfigureAwait(false);
+                    PortRange range = await MozStun.GetPortRangeCachedAsync(Describe(nat.Public, STUNNATType.Symmetric), RangeSockets, nat.Source, 2000, bind || _paths.Current.BindProbes ? path : null).ConfigureAwait(false);
                     return (range.PortStart - 500, range.PortsCount + 1000);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)

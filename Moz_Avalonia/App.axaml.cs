@@ -44,7 +44,11 @@ public partial class App : Application
         // Moz.App.Core runs UI-free; give it Avalonia's UI thread, Moz's dialogs and the clipboard.
         AppIdentity.Version = typeof(App).Assembly.GetName().Version ?? AppIdentity.Version;
         UiDispatcher.Current = new AvaloniaUiDispatcher();
+#if ANDROID
         AppServices.Dialogs = new DialogHostDialogService();
+#else
+        AppServices.Dialogs = new WindowDialogService();
+#endif
         AppServices.SetClipboardTextAsync = SetClipboardTextAsync;
 #if ANDROID
         ConfigureAndroidHost();
@@ -96,6 +100,7 @@ public partial class App : Application
         var (savedTheme, savedMode) = new SettingsStore().PeekTheme();
         ApplyTheme(savedTheme, savedMode);
         _mainViewModel = new MainViewModel();
+        Moz_Avalonia.Controls.UiActivity.Follow(_mainViewModel);
         _mainViewModel.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName is nameof(MainViewModel.ThemeName) or nameof(MainViewModel.ThemeMode))
@@ -156,6 +161,9 @@ public partial class App : Application
 
         base.OnFrameworkInitializationCompleted();
     }
+
+    /// <summary>For hosts without a window of ours (Android's activity). Called on the UI thread.</summary>
+    public static void SetUiVisible(bool visible) => (Current as App)?._mainViewModel?.SetUiVisible(visible);
 
     private bool _themeApplyQueued;
 

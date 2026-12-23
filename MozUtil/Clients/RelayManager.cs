@@ -239,6 +239,7 @@ namespace MozUtil.Clients
             }
 
             session.LastActive = DateTime.UtcNow;
+            _client.Activity.Note();
 
             // Send unreliable data to server
             // Format: [ConnectionID (2 bytes)] [Payload]

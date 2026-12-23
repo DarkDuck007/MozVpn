@@ -51,7 +51,12 @@ namespace MozUtil.Types
       /// beside the roam session on <see cref="ClientCommands.OpenDirectSession"/>. With older servers the client uses STUN
       /// and /InitLN for the same thing.
       /// </summary>
-      DirectUdpSession = 1 << 10
+      DirectUdpSession = 1 << 10,
+      /// <summary>
+      /// Advertised in the server's LiteNet protocol hello: a client may ask it on <see cref="ClientCommands.SetKeepAlive"/>
+      /// to ping rarely and to put up with long silence, so that a sleeping phone is not woken every few seconds.
+      /// </summary>
+      AdjustableKeepAlive = 1 << 11
    }
 
    public static class MozProtocol
@@ -61,6 +66,8 @@ namespace MozUtil.Types
       public const ushort MinimumVersion = LegacyVersion;
       public const string VersionHeader = "X-Moz-Protocol-Version";
       public const string MinimumVersionHeader = "X-Moz-Protocol-Min-Version";
+      /// <summary>On a request that only stays open: write something every so many seconds, not every 30 s.</summary>
+      public const string HoldIntervalHeader = "X-Moz-Hold-Interval";
       public const string CapabilitiesHeader = "X-Moz-Protocol-Capabilities";
       public const int HelloPayloadLength = 8;
 
@@ -69,7 +76,7 @@ namespace MozUtil.Types
 
       public const MozProtocolCapabilities ServerCapabilities =
          MozProtocolCapabilities.StreamCloseAcknowledgement | MozProtocolCapabilities.StreamRouteScheduling |
-         MozProtocolCapabilities.DirectUdpSession;
+         MozProtocolCapabilities.DirectUdpSession | MozProtocolCapabilities.AdjustableKeepAlive;
 
       public static byte[] BuildHello(ushort command, MozProtocolCapabilities capabilities)
       {

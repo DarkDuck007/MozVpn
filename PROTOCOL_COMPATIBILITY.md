@@ -200,6 +200,25 @@ A server capability. The client may then
 Compatible both ways: without the bit the client uses `/InitLN` as Reliable does; older clients never send either. Design and
 results: `Planning/MPRoam/2026-12-14-direct-udp.md`.
 
+## Adjustable keep-alive (`AdjustableKeepAlive`, bit 11)
+
+A server capability (2026-12-23). For a phone whose screen is off, every packet costs about 10 s of full radio power, so it asks
+the server to keep quiet: `SetKeepAlive` (client command 6: ping interval and timeout in seconds, two `ushort`; `0, 0` = the
+usual 5 s and 20 s). The server keeps the ping between 5 and 600 s and the timeout between twice the ping (at least 20 s) and
+1800 s. It then
+
+- pings that seldom, and gives the session up only after that timeout (also its roam session and silent stream routes),
+- keeps retired roam ports open for such a session, because the client does not move to the new ones while it sleeps.
+
+The client answers these pings and pings its stream routes at the same moment, so the phone wakes up once for everything. It
+sends the command with the usual times when the screen comes on; a session that is replaced starts with the usual times.
+
+The HTTP request that only stays open (`isConnected: True`) gets `KAP` every 30 s. With the header `X-Moz-Hold-Interval` (seconds,
+10-600) it is that often instead. The client replaces the request when standby begins and ends. Older servers ignore the header.
+
+Without the bit nothing is sent; the client then only saves what it can on its own side. Design and results:
+`Planning/Power/2026-12-23/`.
+
 ## MZRoam route confirmation (`MZRoamRouteConfirmation`, bit 4)
 
 MZRoam carried the same LiteNet traffic as a direct session yet ran at about 60% of its speed between two VPSes and

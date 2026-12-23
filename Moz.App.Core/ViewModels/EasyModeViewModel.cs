@@ -116,7 +116,7 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
     public bool IsWindows => OperatingSystem.IsWindows();
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsIdleArt), nameof(IsConnectedArt), nameof(IsFailedArt), nameof(IsConnecting),
+    [NotifyPropertyChangedFor(nameof(IsIdleArt), nameof(IsConnectedArt), nameof(IsFailedArt), nameof(IsConnecting), nameof(IsBreathing),
         nameof(IsConnected), nameof(ButtonCaption), nameof(CanChangeServer))]
     private EasyState _state = EasyState.Idle;
 
@@ -158,6 +158,14 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
     public bool IsConnectedArt => State == EasyState.Connected;
     public bool IsFailedArt => State == EasyState.Failed;
     public bool IsConnecting => State == EasyState.Connecting;
+    /// <summary>The endless animation while connecting; not when nobody can see it.</summary>
+    public bool IsBreathing => IsConnecting && _isUiVisible();
+
+    internal void OnUiVisibleChanged()
+    {
+        OnPropertyChanged(nameof(IsBreathing));
+        if (_isUiVisible()) ActiveConnection?.ResumeUiUpdates();
+    }
     public bool IsConnected => State == EasyState.Connected;
     public bool CanChangeServer => State is EasyState.Idle or EasyState.Failed;
 
@@ -780,6 +788,8 @@ public sealed partial class EasyModeViewModel : ViewModelBase, IAsyncDisposable
             _easyTunProfileName = null;
             IsKillSwitchHoldingTun = false;
             _setVpnActive(false);
+            // Untick before the popup: a ticked box would claim the tunnel is on, and ticking it again is the retry.
+            if (!OperatingSystem.IsAndroid()) SetUseTunSilently(false);
             StatusDetail = "Connected; the system-wide tunnel is off. The proxy below still works.";
             if (_showError is not null)
             {

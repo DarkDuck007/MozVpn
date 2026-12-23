@@ -22,6 +22,14 @@ namespace MozUtil
          TcpClientToClient = _Client;
          Peer = peer;
          tcpClientToClientStream = TcpClientToClient.GetStream();
+         try
+         {
+            TcpClientToClient.Client.Blocking = false; // see TryWriteNow; the asynchronous calls do not care
+         }
+         catch (Exception ex) when (ex is ObjectDisposedException or SocketException)
+         {
+            // Already closed: noticed by the first read.
+         }
          MaxOutboundPackets = MaxOutPackets;
       }
 
@@ -130,20 +138,26 @@ namespace MozUtil
       internal static int ToClientStallMs = 5000;
 
       private readonly object _toClientLock = new object();
+      /// <summary>Rented arrays, each with the number of bytes used.</summary>
       private readonly Queue<ArraySegment<byte>> _toClient = new Queue<ArraySegment<byte>>();
       private long _toClientBytes;
       private long _toClientWritten;
       private bool _toClientPumping;
 
       /// <summary>
-      /// Queues data from the server for the local program, in order, and returns at once. The protocol has no flow control
+      /// Hands data from the server to the local program, in order, and returns at once: what its socket has no room for is
+      /// queued. Queueing everything woke a pool thread for each packet, which took two thirds of a download's CPU time.
+      /// The protocol has no flow control
       /// per connection, so when more than <see cref="ToClientLimitBytes"/> are waiting the caller (LiteNet's receive thread)
       /// is held back, which slows the whole tunnel down to this reader. If the reader then takes nothing for
       /// <see cref="ToClientStallMs"/>, the connection is closed, so that it cannot hold the tunnel forever.
       /// </summary>
-      public void QueueToClient(ArraySegment<byte> data)
+      /// <param name="data">Copied; the caller can use its buffer again at once.</param>
+      public void QueueToClient(ReadOnlySpan<byte> data)
       {
-         NoteTraffic(data.Count);
+         if (data.IsEmpty)
+            return;
+         NoteTraffic(data.Length);
          lock (_toClientLock)
          {
             long written = _toClientWritten;
@@ -163,10 +177,20 @@ namespace MozUtil
             }
             if (Volatile.Read(ref _closed) != 0)
                return;
+            if (!_toClientPumping) // so nothing is queued before it
+            {
+               int taken = TryWriteNow(data);
+               data = data.Slice(taken);
+               _toClientWritten += taken;
+               if (data.IsEmpty)
+                  return;
+            }
             if (_toClientBytes <= ToClientLimitBytes)
             {
-               _toClient.Enqueue(data);
-               _toClientBytes += data.Count;
+               byte[] copy = ArrayPool<byte>.Shared.Rent(data.Length);
+               data.CopyTo(copy);
+               _toClient.Enqueue(new ArraySegment<byte>(copy, 0, data.Length));
+               _toClientBytes += data.Length;
                if (!_toClientPumping)
                {
                   _toClientPumping = true;
@@ -179,6 +203,23 @@ namespace MozUtil
          Close();
       }
 
+      /// <summary>Never waits. Returns how much the socket took; on an error nothing, and the write from the queue reports it.</summary>
+      private int TryWriteNow(ReadOnlySpan<byte> data)
+      {
+         try
+         {
+            int sent = TcpClientToClient.Client.Send(data, SocketFlags.None, out SocketError error);
+            return error == SocketError.Success ? sent : 0;
+         }
+         catch (Exception)
+         {
+            return 0;
+         }
+      }
+
+      /// <summary>Packets that came together are written together: one call for up to this many bytes.</summary>
+      private const int WriteBatchBytes = 32 * 1024;
+
       private async Task PumpToClientAsync()
       {
          while (true)
@@ -189,14 +230,15 @@ namespace MozUtil
                if (_toClient.Count == 0 || Volatile.Read(ref _closed) != 0)
                {
                   _toClientPumping = false;
-                  _toClient.Clear();
+                  while (_toClient.Count > 0)
+                     ArrayPool<byte>.Shared.Return(_toClient.Dequeue().Array!);
                   _toClientBytes = 0;
                   Monitor.PulseAll(_toClientLock);
                   if (!_closeWhenWritten)
                      return;
                   break;
                }
-               data = _toClient.Dequeue();
+               data = TakeBatch();
             }
             try
             {
@@ -204,9 +246,10 @@ namespace MozUtil
             }
             catch (Exception)
             {
-               Close();
+               Close(); // the array is left to the garbage collector: nobody else may get it while a write could still use it
                continue;
             }
+            ArrayPool<byte>.Shared.Return(data.Array!);
             lock (_toClientLock)
             {
                _toClientBytes -= data.Count;
@@ -215,6 +258,26 @@ namespace MozUtil
             }
          }
          Close();
+      }
+
+      /// <summary>Called with the lock, and with something in the queue.</summary>
+      private ArraySegment<byte> TakeBatch()
+      {
+         ArraySegment<byte> first = _toClient.Dequeue();
+         if (_toClient.Count == 0 || first.Count + _toClient.Peek().Count > WriteBatchBytes)
+            return first;
+         byte[] batch = ArrayPool<byte>.Shared.Rent(WriteBatchBytes);
+         int length = 0;
+         ArraySegment<byte> next = first;
+         while (true)
+         {
+            next.AsSpan().CopyTo(batch.AsSpan(length));
+            length += next.Count;
+            ArrayPool<byte>.Shared.Return(next.Array!);
+            if (_toClient.Count == 0 || length + _toClient.Peek().Count > WriteBatchBytes)
+               return new ArraySegment<byte>(batch, 0, length);
+            next = _toClient.Dequeue();
+         }
       }
 
       private bool _closeWhenWritten;

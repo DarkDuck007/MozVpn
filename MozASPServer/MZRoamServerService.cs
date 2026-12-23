@@ -192,8 +192,9 @@ namespace DirtySocksASP
                     if (retiredTicks == 0)
                         continue;
 
+                    // A phone in standby does not move to newer ports: it would have to wake up for each. Its port stays.
                     bool drainExpired = nowTicks - retiredTicks > ListenerDrainGraceTicks;
-                    if (!drainExpired && _sessionsById.Values.Any(s => s.IsRoutedThrough(listener)))
+                    if (_sessionsById.Values.Any(s => (!drainExpired || s.LNClient.QuietTimeoutMs > 0) && s.IsRoutedThrough(listener)))
                         continue;
 
                     if (_listenersByPort.TryRemove(kvp.Key, out var removed))
@@ -228,7 +229,8 @@ namespace DirtySocksASP
             foreach (var kvp in _sessionsById)
             {
                 var session = kvp.Value;
-                if (session.LNClient.IsDisposed || (nowTicks - Volatile.Read(ref session.LastActivityTicks)) > maxIdleTicks)
+                long quietTicks = session.LNClient.QuietTimeoutMs * TimeSpan.TicksPerMillisecond;
+                if (session.LNClient.IsDisposed || (nowTicks - Volatile.Read(ref session.LastActivityTicks)) > maxIdleTicks + quietTicks)
                 {
                     RemoveSession(session);
                 }

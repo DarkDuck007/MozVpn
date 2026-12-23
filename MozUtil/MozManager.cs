@@ -68,6 +68,12 @@ namespace MozUtil
         {
             var descriptor = MZRoamProtocol.ParseServerLine(ServerHost);
             _descriptor = descriptor;
+            _activity.Standby.Changed += on =>
+            {
+                if (_paths is { } paths)
+                    paths.PowerSaving = on;
+            };
+            _activity.Standby.AgreedChanged += () => HoldHttpOpen(replaceOnly: true);
             ServerURL = descriptor?.Address ?? ServerHost;
             ChannelCount = MaxChannels;
             _SocksPort = SocksPort;
@@ -171,6 +177,23 @@ namespace MozUtil
             client.DirectHighJitterPath = _highJitterLink;
             client.HighJitterPath = relay?.CombinesInterfaces == true || (_highJitterLink && !unscheduledStreams);
         }
+
+        /// <summary>
+        /// The device's screen is off. Once there is little traffic the connection then only does what keeps it reachable, see
+        /// <see cref="Clients.Standby"/>. Can be changed at any time.
+        /// </summary>
+        public bool Standby
+        {
+            get => _activity.Standby.Wanted;
+            set => _activity.Standby.Wanted = value;
+        }
+
+        /// <summary>
+        /// For a device that wakes up now and then in standby: whether the connection works, after replacing it if necessary.
+        /// </summary>
+        /// <param name="heardWithin">No need to ask when the server was heard within this time.</param>
+        public Task<bool> CheckAliveAsync(TimeSpan timeout, TimeSpan heardWithin = default) =>
+            MClient?.CheckAliveAsync(timeout, heardWithin) ?? Task.FromResult(false);
 
         private volatile MozUtil.Net.NetworkPathPolicy _pathPolicy = MozUtil.Net.NetworkPathPolicy.FromEnvironment() ?? MozUtil.Net.NetworkPathPolicy.Default;
         private volatile MozUtil.Net.NetworkPathSet? _paths;
@@ -374,7 +397,7 @@ namespace MozUtil
                 STUNQueryResult result;
                 try
                 {
-                    if (bind && path != null)
+                    if ((bind || _paths?.Current.BindProbes == true) && path != null)
                         MozUtil.Net.NetworkPathBinder.Restrict(socket.Client, path);
                     result = MozStun.GetStunResult(socket.Client, _StunServerAddress, StunTimeout);
                 }
@@ -445,27 +468,10 @@ namespace MozUtil
                     StatusUpdated?.Invoke(this, StatusResult.UDPConnecting);
                     _roamRelay?.Dispose();
                     string host = LocalMode ? "127.0.0.1" : MZRoamProtocol.ExtractHost(ServerURL);
-                    var streamEndpoints = BuildStreamRouteEndpoints(host);
-                    var paths = new MozUtil.Net.NetworkPathSet(PathPolicy);
+                    var paths = new MozUtil.Net.NetworkPathSet(PathPolicy) { PowerSaving = _activity.Standby.IsOn };
                     _paths = paths;
-                    var relay = new MZRoamClientRelay(host, _roamSeed, _roamPortCount, _roamIntervalSeconds,
-                        streamEndpoints: streamEndpoints,
-                        streamOptions: new MozUtil.Clients.MPRoam.StreamRoutePoolOptions
-                        {
-                            ConnectionCount = _descriptor?.StreamConnectionCount > 0 ? _descriptor.StreamConnectionCount : MPRoamProtocol.DefaultConnectionCount,
-                            RotateMinSeconds = _streamRotateMin,
-                            RotateMaxSeconds = _streamRotateMax,
-                            Paths = paths
-                        },
-                        paths: paths);
+                    MZRoamClientRelay relay = CreateRoamRelay(host, paths);
                     _roamRelay = relay;
-                    relay.CombinesInterfacesChanged += ApplyJitterMode;
-                    relay.DeliveredBytes = () => MClient?.DeliveredBytes ?? 0;
-                    relay.RouteClassChanged += routeClass =>
-                    {
-                        MClient?.SetReorderTolerantPath(routeClass == MPRoamRouteClass.Stream);
-                        ApplyJitterMode();
-                    };
 
                     bool mayBeReliable = DirectUdp && relay.HasStreamRoutes && !LocalMode;
                     Task<NatObservation?>? nat = null;
@@ -596,10 +602,92 @@ namespace MozUtil
             return false;
         }
 
+        /// <summary>Whether programs use the connection; everything that keeps it going slows down while they do not.</summary>
+        internal readonly ConnectionActivity _activity = new ConnectionActivity();
+
+        private MZRoamClientRelay CreateRoamRelay(string host, MozUtil.Net.NetworkPathSet paths)
+        {
+            var relay = new MZRoamClientRelay(host, _roamSeed!, _roamPortCount, _roamIntervalSeconds,
+                streamEndpoints: BuildStreamRouteEndpoints(host),
+                streamOptions: new MozUtil.Clients.MPRoam.StreamRoutePoolOptions
+                {
+                    ConnectionCount = _descriptor?.StreamConnectionCount > 0 ? _descriptor.StreamConnectionCount : MPRoamProtocol.DefaultConnectionCount,
+                    RotateMinSeconds = _streamRotateMin,
+                    RotateMaxSeconds = _streamRotateMax,
+                    Paths = paths
+                },
+                paths: paths);
+            relay.Activity = _activity;
+            relay.CombinesInterfacesChanged += ApplyJitterMode;
+            relay.DeliveredBytes = () => MClient?.DeliveredBytes ?? 0;
+            relay.RouteClassChanged += routeClass =>
+            {
+                if (!ReferenceEquals(relay, _roamRelay))
+                    return; // replaced, or not in use yet
+                MClient?.SetReorderTolerantPath(routeClass == MPRoamRouteClass.Stream);
+                ApplyJitterMode();
+            };
+            return relay;
+        }
+
+        /// <summary>Lets <paramref name="client"/>'s next LiteNet socket talk through <paramref name="relay"/>.</summary>
+        private void UseRoamRelay(LiteNetMozClient client, MZRoamClientRelay relay)
+        {
+            _roamRelay = relay;
+            client.OutboundPath = relay.OutboundPath;
+            client.HasStreamRoutes = () => relay.HasReadyStreamRoute;
+            client.PingStreamRoutes = relay.PingStreamRoutes;
+            client.SetReorderTolerantPath(relay.RouteClass == MPRoamRouteClass.Stream);
+            IPEndPoint relayEndPoint = relay.LocalRelayEndPoint!;
+            relay.InjectToLiteNet = (data, start, length) =>
+                client.LiteNetManager?.InjectReceived(data, start, length, relayEndPoint) ?? false;
+            relay.LiteNetBacklog = () => client.LiteNetManager?.InjectedBacklogBytes ?? 0;
+            relay.DescribeLiteNet = () => client.LiteNetManager?.FirstPeer is { } peer
+                ? $"sent={client.LiteNetManager.Statistics.PacketsSent} resent={peer.CongestionRetransmits} (lost {peer.CongestionFastRetransmits}) srtt={peer.SmoothedAckRtt:0}ms"
+                : string.Empty;
+            relay.ServerSchedulesRoutes = (client.ServerCapabilities & MozProtocolCapabilities.StreamRouteScheduling) != 0;
+            ApplyJitterMode();
+        }
+
+        private const int RoamRenewalTimeoutMs = 8_000;
+
+        /// <summary>
+        /// A new roam session in place of one that is lost. A relay's nonce stands for one server session, which the server has
+        /// dropped after a long outage or sleep, or with a restart, so it takes a new relay. Before 2026-12-23 MZRoam and MPRoam
+        /// gave up instead and stayed disconnected until the user reconnected.
+        /// </summary>
+        private async Task<ReliableSessionInfo?> RenewRoamSessionAsync(MozUtil.Net.NetworkPath? additional, CancellationToken token)
+        {
+            if (additional != null || MClient is not { } client || _paths is not { } paths)
+                return null;
+            _roamRelay?.Dispose(); // its ports and connections belong to the lost session
+            MZRoamClientRelay relay = CreateRoamRelay(LocalMode ? "127.0.0.1" : MZRoamProtocol.ExtractHost(ServerURL), paths);
+            bool ready = false;
+            try
+            {
+                ready = await relay.InitializeAndHandshakeAsync(Math.Min(HolePunchingTimeout, RoamRenewalTimeoutMs), token) &&
+                        relay.LocalRelayEndPoint != null && !string.IsNullOrEmpty(relay.ConnectionKey) && !token.IsCancellationRequested;
+                if (!ready)
+                    return null;
+                UseRoamRelay(client, relay);
+                if (CTS.IsCancellationRequested)
+                    relay.Dispose(); // Dispose has not seen this one
+                if (relay.ServerIp != null && !IPAddress.IsLoopback(relay.ServerIp))
+                    ConnectedRemoteIp = relay.ServerIp;
+                return new ReliableSessionInfo(new IPEndPoint(IPAddress.Loopback, 0), relay.LocalRelayEndPoint!, relay.ConnectionKey!,
+                    STUNNATType.OpenInternet, null, false);
+            }
+            finally
+            {
+                if (!ready)
+                    relay.Dispose();
+            }
+        }
+
         private async Task<bool> ConnectWithPunchAsync()
         {
             StatusUpdated?.Invoke(this, StatusResult.SendingStun);
-            _paths = uMode == TransportMode.LiteNet ? new MozUtil.Net.NetworkPathSet(PathPolicy) { Server = await FindServerAsync() } : null;
+            _paths = uMode == TransportMode.LiteNet ? new MozUtil.Net.NetworkPathSet(PathPolicy) { Server = await FindServerAsync(), PowerSaving = _activity.Standby.IsOn } : null;
             PunchPreparation? prepared = await PreparePunchAsync(null);
             if (prepared == null)
                 return false;
@@ -646,7 +734,7 @@ namespace MozUtil
             {
                 UdpNetworkState state = UdpNetworkState.For(path);
                 // What a Moz server has told us does not name a STUN server, but ours is as good as any then.
-                if (await state.FindNatAsync(() => NatProbe.SweepStunAsync(StunList(), path, selection.Bind, CancellationToken.None)) is { } nat)
+                if (await state.FindNatAsync(() => NatProbe.SweepStunAsync(StunList(), path, selection.BindProbes, CancellationToken.None)) is { } nat)
                     return nat;
             }
             return null;
@@ -677,7 +765,7 @@ namespace MozUtil
                 string host = MZRoamProtocol.ExtractHost(ServerURL);
                 if (IPAddress.TryParse(host, out IPAddress? address))
                     return address;
-                IPAddress[] found = await Dns.GetHostAddressesAsync(host);
+                IPAddress[] found = await MozUtil.Net.HostResolver.ResolveAsync(host);
                 return found.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? found.FirstOrDefault();
             }
             catch (Exception ex) when (ex is SocketException or ArgumentException)
@@ -749,7 +837,7 @@ namespace MozUtil
             PortRange PRange;
             try
             {
-                PRange = await MozStun.GetPortRangeCachedAsync(stun, 10, _StunServerAddress, 2000, prepared.Bound ? path : null);
+                PRange = await MozStun.GetPortRangeCachedAsync(stun, 10, _StunServerAddress, 2000, prepared.Bound || _paths?.Current.BindProbes == true ? path : null);
             }
             catch
             {
@@ -761,6 +849,34 @@ namespace MozUtil
             prepared.Request = MozStatic.SerializePunchInfo(stun,
                PRange.PortStart - 500 * multiplyer, PRange.PortsCount + 1000 * multiplyer, HolePunchingTimeout);
             return prepared;
+        }
+
+        /// <summary>
+        /// For a new session after an outage. The first connection took its time to find the NAT type (17 s when the STUN server
+        /// is silent); now somebody is waiting, so after 2 s it goes on without STUN, and the next attempt asks another server.
+        /// </summary>
+        private async Task<PunchPreparation?> PrepareRenewalAsync()
+        {
+            if (LocalMode || _SkipStun || _withoutStun)
+                return await PreparePunchAsync(null);
+            MozUtil.Net.NetworkPathSelection selection = _paths?.Current ?? MozUtil.Net.NetworkPathSelection.System;
+            if (selection.IsBlocked)
+                return await PreparePunchAsync(null);
+            MozUtil.Net.NetworkPath? path = selection.Paths.FirstOrDefault(p => p.CanReach4);
+            try
+            {
+                if (await PreparePunchOverAsync(path, selection.Bind, quiet: true, 1400) is { } prepared)
+                    return prepared;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"STUN failed: {ex.Message}");
+            }
+            string[] others = StunServers.Where(server => !string.IsNullOrWhiteSpace(server)).ToArray();
+            if (others.Length > 0)
+                _StunServerAddress = others[(Array.IndexOf(others, _StunServerAddress) + 1) % others.Length];
+            Logger.Log("No answer from the STUN server; asking for a session without it.");
+            return PrepareBlindPunch(path, selection.Bind);
         }
 
         private void UsePreparation(PunchPreparation prepared)
@@ -841,7 +957,7 @@ namespace MozUtil
                 _renewing = true;
             try
             {
-                prepared = await PreparePunchAsync(additional);
+                prepared = additional == null ? await PrepareRenewalAsync() : await PreparePunchAsync(additional);
                 if (prepared == null)
                     return null;
                 if (additional == null)
@@ -944,7 +1060,7 @@ namespace MozUtil
                 else if ((udpInfo.udpMode == TransportMode.LiteNet && uMode == TransportMode.LiteNet) ||
                          (udpInfo.udpMode == TransportMode.MZRoam && uMode == TransportMode.MZRoam))
                 {
-                    MClient = new LiteNetMozClient(LocalEP, ServerEP, ChannelCount, SocksPort, HTTPPort);
+                    MClient = new LiteNetMozClient(LocalEP, ServerEP, ChannelCount, SocksPort, HTTPPort) { Activity = _activity };
                     //MClient.StatusUpdate += (object sender, StatusResult e) => {
                     //   StatusUpdated?.Invoke(sender, e);
                     //};
@@ -961,6 +1077,11 @@ namespace MozUtil
                         MClient.RenewSession = RenewSessionAsync;
                         MClient.Paths = _paths;
                     }
+                    else if (udpInfo.udpMode == TransportMode.MZRoam)
+                    {
+                        MClient.RenewSession = RenewRoamSessionAsync;
+                        MClient.SameSessionWindow = TimeSpan.Zero; // a new one works in every case, and costs as little
+                    }
                     MClient.symmetricConnectionClientCount = symmetricConnectionClientCount;
                     ApplyJitterMode();
                     MClient.HighJitterSuggested += (sender, e) => HighJitterSuggested?.Invoke(this, e);
@@ -968,22 +1089,16 @@ namespace MozUtil
                     if (udpInfo.udpMode == TransportMode.MZRoam && _roamRelay is { } roamRelay)
                     {
                         LiteNetMozClient roamClient = MClient;
-                        roamClient.OutboundPath = roamRelay.OutboundPath;
-                        IPEndPoint relayEndPoint = roamRelay.LocalRelayEndPoint!;
-                        roamRelay.InjectToLiteNet = (data, start, length) =>
-                            roamClient.LiteNetManager?.InjectReceived(data, start, length, relayEndPoint) ?? false;
-                        roamRelay.LiteNetBacklog = () => roamClient.LiteNetManager?.InjectedBacklogBytes ?? 0;
-                        roamRelay.DescribeLiteNet = () => roamClient.LiteNetManager?.FirstPeer is { } peer
-                            ? $"sent={roamClient.LiteNetManager.Statistics.PacketsSent} resent={peer.CongestionRetransmits} (lost {peer.CongestionFastRetransmits}) srtt={peer.SmoothedAckRtt:0}ms"
-                            : string.Empty;
+                        UseRoamRelay(roamClient, roamRelay);
                         MClient.ServerCapabilitiesReceived += (sender, capabilities) =>
                         {
-                            roamRelay.ServerSchedulesRoutes = (capabilities & MozProtocolCapabilities.StreamRouteScheduling) != 0;
+                            if (_roamRelay is { } current)
+                                current.ServerSchedulesRoutes = (capabilities & MozProtocolCapabilities.StreamRouteScheduling) != 0;
                             ApplyJitterMode();
                         };
                         if (DirectUdp && roamRelay.HasStreamRoutes && _paths is { } paths)
                         {
-                            roamClient.DirectSessions = new MozUtil.Clients.MPRoam.DirectSessionSource(roamRelay, roamClient, paths, StunList(),
+                            roamClient.DirectSessions = new MozUtil.Clients.MPRoam.DirectSessionSource(() => _roamRelay!, roamClient, paths, StunList(),
                                 (punch, token) => RequestSessionAsync(punch, additional: true, token));
                         }
                     }
@@ -995,7 +1110,7 @@ namespace MozUtil
                     GoLangBaleTunProcess.StandardInput.WriteLine(ServerEP.ToString());
                     Logger.Log(GoLangBaleTunProcess.StandardError.ReadLine());
                     MClient = new LiteNetMozClient(new IPEndPoint(IPAddress.Any, 0), new IPEndPoint(IPAddress.Any, 8185),
-                       ChannelCount, SocksPort, HTTPPort);
+                       ChannelCount, SocksPort, HTTPPort) { Activity = _activity };
                     //MClient.StatusUpdate += (object sender, StatusResult e) => {
                     //   StatusUpdated?.Invoke(sender, e);
                     //};
@@ -1019,15 +1134,35 @@ namespace MozUtil
 
         private void MClient_HttpKeepAliveRequested(object? sender, EventArgs e)
         {
-            try
-            {
-                _ = PollHttpServer(new byte[] { 0, 0, 0, 0 }, uMode, true, _sessionHttp?.Token ?? CTS.Token);
-            }
-            catch (Exception)
-            {
+            HoldHttpOpen();
+        }
 
-                throw;
+        private readonly object _heldHttpLock = new object();
+        private CancellationTokenSource? _heldHttp;
+
+        /// <summary>
+        /// Keeps a request open at the server, which writes to it every 30 s. Each of these would wake a phone in standby, so
+        /// the request is replaced by one with a long interval then (<paramref name="replaceOnly"/>: if there is one at all).
+        /// </summary>
+        internal void HoldHttpOpen(bool replaceOnly = false, byte[]? data = null)
+        {
+            CancellationTokenSource held;
+            lock (_heldHttpLock)
+            {
+                if ((replaceOnly && _heldHttp == null) || CTS.IsCancellationRequested)
+                    return;
+                held = CancellationTokenSource.CreateLinkedTokenSource(_sessionHttp?.Token ?? CTS.Token);
+                _heldHttp?.Cancel();
+                _heldHttp = held;
             }
+            _ = Task.Run(() => PollHttpServer(data ?? new byte[] { 0, 0, 0, 0 }, uMode, true, held.Token)).ContinueWith(_ =>
+            {
+                lock (_heldHttpLock)
+                {
+                    if (_heldHttp == held) _heldHttp = null;
+                    held.Dispose();
+                }
+            }, TaskScheduler.Default);
         }
 
         private void MClient_PortsChanged(object? sender, Tuple<int, int, int> e)
@@ -1045,7 +1180,7 @@ namespace MozUtil
                 {
                     if (!ReferenceEquals(MClient, null))
                         if (!CTS.IsCancellationRequested && MClient.isRunning)
-                            _ = PollHttpServer(e, uMode, true, _sessionHttp?.Token ?? CTS.Token);
+                            HoldHttpOpen(data: e);
                 }
                 catch (Exception ex)
                 {
@@ -1105,6 +1240,31 @@ namespace MozUtil
             }
         }
 
+        private bool IsOwnProxy(Uri? proxy) => proxy is { IsLoopback: true } && (proxy.Port == HTTPPort || proxy.Port == SocksPort);
+
+        /// <summary>
+        /// While DNS does not answer, the URL with the address from before in it, and the Host header it needs then
+        /// (see <see cref="MozUtil.Net.HostResolver"/>).
+        /// </summary>
+        internal static async Task<(Uri Url, string? Host)> WithoutDnsAsync(Uri url, CancellationToken token)
+        {
+            if (url.HostNameType != UriHostNameType.Dns)
+                return (url, null);
+            try
+            {
+                (IPAddress[] addresses, bool fromMemory) = await MozUtil.Net.HostResolver.FindAsync(url.DnsSafeHost, token);
+                if (!fromMemory)
+                    return (url, null);
+                IPAddress address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses[0];
+                string host = url.IsDefaultPort ? url.Host : url.Host + ":" + url.Port;
+                return (new UriBuilder(url) { Host = address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]" : address.ToString() }.Uri, host);
+            }
+            catch (SocketException)
+            {
+                return (url, null); // it will fail with the usual message, or a proxy of the system knows the name
+            }
+        }
+
         public async Task PollHttpServer(byte[] SendData, TransportMode Mode, bool isConnected = false,
            CancellationToken CT = default, bool IsReconnect = false, string ReconConnectionKey = "",
            CancellationToken abortUnanswered = default, bool additional = false)
@@ -1134,7 +1294,10 @@ namespace MozUtil
                 }
 
                 Report(StatusResult.HTTPConnecting);
-                HttpWebRequest WebReq = WebRequest.CreateHttp(url + "?" + RandomGen.Next().ToString());
+                var target = new Uri(url + "?" + RandomGen.Next().ToString());
+                (Uri reached, string? hostHeader) = _UseProxy ? (target, null) : await WithoutDnsAsync(target, CT);
+                HttpWebRequest WebReq = WebRequest.CreateHttp(reached);
+                if (hostHeader != null) WebReq.Host = hostHeader; // also the name for TLS
                 if (!additional) this.WebReq = WebReq;
                 using CancellationTokenRegistration abort = abortUnanswered.Register(WebReq.Abort);
                 ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
@@ -1146,10 +1309,14 @@ namespace MozUtil
                     else
                         Logger.Log("Proxy address was null, connecting with default proxy...");
                 }
+                else if (IsOwnProxy(WebReq.Proxy?.GetProxy(target)))
+                    WebReq.Proxy = null; // MozVPN is the system's proxy, and this is about bringing its connection back
 
                 //WebReq.Proxy = new WebProxy("127.0.0.1", 2081);
                 WebReq.Headers.Add("isConnected", isConnected.ToString());
                 WebReq.Headers.Add("KeepAlive", "false");
+                if (isConnected && _activity.Standby.IsAgreed)
+                    WebReq.Headers.Add(MozProtocol.HoldIntervalHeader, KeepAliveTimes.MaxPingSeconds.ToString());
                 WebReq.Headers.Add(MozProtocol.VersionHeader, MozProtocol.CurrentVersion.ToString());
                 WebReq.Headers.Add(MozProtocol.MinimumVersionHeader, MozProtocol.MinimumVersion.ToString());
                 WebReq.Headers.Add(MozProtocol.CapabilitiesHeader,
@@ -1225,7 +1392,8 @@ namespace MozUtil
                 }
 
                 // Another session's request has taken over, or this one brought none: nothing to report or to continue.
-                if (additional || (!CTS.IsCancellationRequested && _sessionHttp is { } current && CT != current.Token))
+                if (additional || (!CTS.IsCancellationRequested &&
+                    (isConnected ? CT.IsCancellationRequested : _sessionHttp is { } current && CT != current.Token)))
                     return;
                 Report(StatusResult.HTTPDisconnected);
                 if (CTS.IsCancellationRequested) StatusUpdated = null;

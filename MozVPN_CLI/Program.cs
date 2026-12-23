@@ -190,6 +190,10 @@ namespace MozVPN_CLI
             manager.StunServers = stunList;
             manager.HighJitterLink = Environment.GetEnvironmentVariable("MOZ_CLI_HIGH_JITTER") == "1";
             if (manager.HighJitterLink) Console.WriteLine("High-jitter link mode on.");
+            // Standby as on a phone with its screen off, while this file exists.
+            string? standbyFile = Environment.GetEnvironmentVariable("MOZ_CLI_STANDBY_FILE");
+            using var standby = string.IsNullOrWhiteSpace(standbyFile) ? null
+                : new Timer(_ => manager.Standby = File.Exists(standbyFile), null, 0, 200);
             Task.Run(async () =>
             {
                 bool result = await manager.InitiateConnection();

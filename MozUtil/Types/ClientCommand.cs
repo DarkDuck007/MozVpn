@@ -38,6 +38,15 @@ namespace MozUtil.Types
 
          return ReturnBuffer;
       }
+      public static byte[] BuildSetKeepAliveCommand(KeepAliveTimes times)
+      {
+         byte[] packet = new byte[10];
+         BitConverter.GetBytes((ushort)ClientCommands.SetKeepAlive).CopyTo(packet, 4);
+         BitConverter.GetBytes((ushort)times.PingSeconds).CopyTo(packet, 6);
+         BitConverter.GetBytes((ushort)times.TimeoutSeconds).CopyTo(packet, 8);
+         return packet;
+      }
+
       public static byte[] BuildOpenDirectSessionCommand(ushort requestId, byte[] punchInfo)
       {
          byte[] packet = new byte[8 + punchInfo.Length];
@@ -178,6 +187,9 @@ namespace MozUtil.Types
       ProtocolHello = 4,
       // MPRoam: a direct UDP session of its own beside this roam session (capability DirectUdpSession).
       // Request id (2 bytes), then the same punch information as the body of /InitLN.
-      OpenDirectSession = 5
+      OpenDirectSession = 5,
+      // How this session is kept alive (capability AdjustableKeepAlive), see KeepAliveTimes: seconds between the server's
+      // pings (2 bytes), seconds without a sign of the client until it is given up (2 bytes); 0 and 0 = the server's own times.
+      SetKeepAlive = 6
    }
 }

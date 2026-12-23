@@ -153,18 +153,20 @@ public sealed class ActivityRing : Control
     {
         base.OnAttachedToVisualTree(e);
         ThemeManager.Changed += InvalidatePens;
+        UiActivity.Changed += EnsureAnimating;
         EnsureAnimating();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         ThemeManager.Changed -= InvalidatePens;
+        UiActivity.Changed -= EnsureAnimating;
         base.OnDetachedFromVisualTree(e);
     }
 
     private void EnsureAnimating()
     {
-        if (_frameRequested || !IsSpinning || !IsEffectivelyVisible)
+        if (_frameRequested || !IsSpinning || !IsEffectivelyVisible || UiActivity.IsResting)
             return;
         var top = TopLevel.GetTopLevel(this);
         if (top is null)

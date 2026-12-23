@@ -34,10 +34,17 @@ namespace MozUtil.NatUtils
         private NatObservation? _nat;
         private long _failedAt = -1;
         private long _answeredAt = -1;
-        private bool _stunFailed;
+        /// <summary>
+        /// How long a failed sweep counts, longer after each. Without an end UDP stayed off for good when it had come back, but
+        /// no roam port could tell (a server behind a NAT, filtered ports), until the user reconnected.
+        /// </summary>
+        internal static readonly TimeSpan[] SweepAgainAfter =
+            { TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5) };
+        private long _stunFailedAt = -1;
+        private int _failedSweeps;
         private Task<NatObservation?>? _sweep;
 
-        internal UdpNetworkState(Func<long>? clock = null) => _clock = clock ?? (() => Environment.TickCount64);
+        internal UdpNetworkState(Func<long>? clock = null) => _clock = clock ?? (() => LiteNetLib.RealTime.NowMs);
 
         /// <summary>The state for sockets on <paramref name="path"/> (null = wherever the system routes them).</summary>
         public static UdpNetworkState For(NetworkPath? path) => For(path, NetworkPathMonitor.Shared.Current);
@@ -86,18 +93,21 @@ namespace MozUtil.NatUtils
 
         /// <summary>
         /// No STUN server of the whole list answered and neither does any Moz server: more attempts are pointless until the
-        /// network changes or a Moz server does answer.
+        /// network changes, a Moz server does answer, or it is time to look again (<see cref="SweepAgainAfter"/>).
         /// </summary>
         public bool IsBlocked
         {
-            get { lock (_lock) return _stunFailed && !AnsweredRecently(); }
+            get { lock (_lock) return StunFailedLocked && !AnsweredRecently(); }
         }
 
-        /// <summary>The whole STUN list was tried in vain; it is not tried again on this network.</summary>
+        /// <summary>The whole STUN list was tried in vain a short time ago.</summary>
         public bool StunFailed
         {
-            get { lock (_lock) return _stunFailed; }
+            get { lock (_lock) return StunFailedLocked; }
         }
+
+        private bool StunFailedLocked => _failedSweeps > 0 &&
+            _clock() - _stunFailedAt < (long)SweepAgainAfter[Math.Min(_failedSweeps, SweepAgainAfter.Length) - 1].TotalMilliseconds;
 
         private bool AnsweredRecently() => _answeredAt >= 0 && _clock() - _answeredAt < RecentAnswerMs;
 
@@ -106,10 +116,10 @@ namespace MozUtil.NatUtils
         {
             lock (_lock)
             {
-                if (_stunFailed && !AnsweredRecently())
+                if (_failedSweeps > 0 && !AnsweredRecently())
                 {
                     Logger.Log("[Net] UDP works on this network after all.");
-                    _stunFailed = false;
+                    _failedSweeps = 0;
                 }
                 _answeredAt = _clock();
             }
@@ -121,6 +131,7 @@ namespace MozUtil.NatUtils
             {
                 _nat = nat;
                 _failedAt = -1;
+                _failedSweeps = 0;
             }
         }
 
@@ -154,7 +165,7 @@ namespace MozUtil.NatUtils
             {
                 if (Nat is { } known)
                     return known;
-                if (_stunFailed)
+                if (StunFailedLocked)
                     return null;
                 running = _sweep ??= Task.Run(sweep);
             }
@@ -168,7 +179,10 @@ namespace MozUtil.NatUtils
                     if (found != null)
                         Learn(found);
                     else
-                        _stunFailed = true;
+                    {
+                        _failedSweeps++;
+                        _stunFailedAt = _clock();
+                    }
                 }
                 return found;
             }

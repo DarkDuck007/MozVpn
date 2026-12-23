@@ -230,7 +230,7 @@
                 ToolTip.Tip="{Binding Easy.ButtonCaption}">
           <Panel>
             <Image Source="{StaticResource MozBananaIdleImage}" IsVisible="{Binding Easy.IsIdleArt}"
-                   Classes.breathing="{Binding Easy.IsConnecting}" Stretch="Uniform">
+                   Classes.breathing="{Binding Easy.IsBreathing}" Stretch="Uniform">
               <Image.RenderTransform>
                 <ScaleTransform />
               </Image.RenderTransform>

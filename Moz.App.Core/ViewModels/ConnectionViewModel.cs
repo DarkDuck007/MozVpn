@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Concurrent;
+using System.Text;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -52,6 +53,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         _onDisconnected = onDisconnected;
         Name = string.IsNullOrWhiteSpace(profile.Name) ? $"Connection {ordinal + 1}" : profile.Name;
         ConnectionTuning.Changed += OnConnectionTuningChanged;
+        ConnectionTuning.AliveChecks += CheckAliveAsync;
         (SocksPort, HttpPort) = reservedPorts ?? PortAllocator.ReserveProfilePorts(ordinal);
         if (IsVoM)
             _mozTunnelPort = PortAllocator.FindAvailable(SocksPort + 1);
@@ -129,7 +131,11 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         if (manager is null) return;
         manager.HighJitterLink = Profile.HighJitterLink || ConnectionTuning.HighJitterLink;
         manager.PathPolicy = ConnectionTuning.PathPolicy;
+        manager.Standby = ConnectionTuning.Standby;
     }
+
+    private Task<bool> CheckAliveAsync(TimeSpan timeout, TimeSpan heardWithin) =>
+        _manager is { } manager && (IsConnected || IsReconnecting) ? manager.CheckAliveAsync(timeout, heardWithin) : Task.FromResult(true);
 
     private void OnHighJitterSuggested(object? sender, MozUtil.Clients.JitterReport report)
     {
@@ -315,6 +321,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
             _manager.symmetricConnectionClientCount = Profile.AggressivePortScan ? 3000 : 100;
             _manager.HighJitterLink = Profile.HighJitterLink || ConnectionTuning.HighJitterLink;
             _manager.PathPolicy = ConnectionTuning.PathPolicy;
+            _manager.Standby = ConnectionTuning.Standby;
             if (IsMPRoam)
             {
                 // For its direct UDP connection, and only asked when the Moz server cannot say how we look from outside.
@@ -599,7 +606,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         vpn.UpdateNotificationStatus(VpnNotificationText(connected));
     }
 
-    private void OnLog(object? sender, string message) => UiDispatcher.Post(() => AppendLog(message));
+    private void OnLog(object? sender, string message) => AppendLog(message);
     private void OnSubTunCreated(object? sender, SubTunInfo relay) => UiDispatcher.Post(() =>
     {
         if (!Relays.Contains(relay)) Relays.Add(relay);
@@ -649,16 +656,27 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            var hidden = false;
             while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
             {
-                if (!IsConnected || _manager?.LiteNetStats is null) continue;
-                var bytesIn = (ulong)_manager.LiteNetStats.BytesReceived;
-                var bytesOut = (ulong)_manager.LiteNetStats.BytesSent;
+                if (!_isUiVisible())
+                {
+                    hidden = true;
+                    continue;
+                }
+                if (!IsConnected || _manager?.LiteNetStats is not { } stats) continue;
+                var bytesIn = (ulong)stats.BytesReceived;
+                var bytesOut = (ulong)stats.BytesSent;
+                if (hidden)
+                {
+                    // The traffic of all the time it was hidden is not the rate of the last second.
+                    hidden = false;
+                    (_lastBytesIn, _lastBytesOut) = (bytesIn, bytesOut);
+                }
                 var deltaIn = bytesIn >= _lastBytesIn ? bytesIn - _lastBytesIn : 0;
                 var deltaOut = bytesOut >= _lastBytesOut ? bytesOut - _lastBytesOut : 0;
                 _lastBytesIn = bytesIn;
                 _lastBytesOut = bytesOut;
-                if (!_isUiVisible()) continue;
                 await UiDispatcher.InvokeAsync(() =>
                 {
                     InboundRate = MozStatic.HumanReadable(deltaIn) + "/s";
@@ -678,16 +696,32 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
+    private const int LogBatchMs = 500;
+    private int _logBatchPlanned;
+
+    /// <summary>
+    /// From any thread. <see cref="Log"/> is one long text, so every change copies all of it (up to 512 KB) and the log view
+    /// lays it out again; browsing through the tunnel brings dozens of lines a second. They are shown together instead.
+    /// </summary>
     private void AppendLog(string message)
     {
-        if (!_isUiVisible())
+        _deferredLogs.Enqueue(message);
+        while (_deferredLogs.Count > 4096) _deferredLogs.TryDequeue(out _);
+        if (!_isUiVisible() || Interlocked.Exchange(ref _logBatchPlanned, 1) != 0) return;
+        _ = Task.Delay(LogBatchMs).ContinueWith(_ => UiDispatcher.Post(() =>
         {
-            _deferredLogs.Enqueue(message);
-            while (_deferredLogs.Count > 4096) _deferredLogs.TryDequeue(out _);
-            return;
-        }
-        Log += Environment.NewLine + message;
-        if (Log.Length > 256 * 1024) Log = Log[^192_000..];
+            Volatile.Write(ref _logBatchPlanned, 0);
+            if (_isUiVisible()) ShowDeferredLogs(); // otherwise when it is shown again
+        }), TaskScheduler.Default);
+    }
+
+    private void ShowDeferredLogs()
+    {
+        if (_deferredLogs.IsEmpty) return;
+        var text = new StringBuilder(Log);
+        while (_deferredLogs.TryDequeue(out var message)) text.Append(Environment.NewLine).Append(message);
+        if (text.Length > 256 * 1024) text.Remove(0, text.Length - 192_000);
+        Log = text.ToString();
     }
 
     public void UpdateProfileMetadata(string name, bool autoConnectAtLaunch)
@@ -701,7 +735,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     {
         UiDispatcher.Post(() =>
         {
-            while (_deferredLogs.TryDequeue(out var message)) AppendLog(message);
+            ShowDeferredLogs();
             GraphVersion++;
         });
     }
@@ -763,6 +797,7 @@ public partial class ConnectionViewModel : ViewModelBase, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         ConnectionTuning.Changed -= OnConnectionTuningChanged;
+        ConnectionTuning.AliveChecks -= CheckAliveAsync;
         _lifetime.Cancel();
         await DisconnectCoreAsync();
         if (_telemetryTask is not null) await _telemetryTask;

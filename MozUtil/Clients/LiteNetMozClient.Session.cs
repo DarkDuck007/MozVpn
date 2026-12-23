@@ -30,12 +30,14 @@ namespace MozUtil.Clients
 
         private readonly CancellationTokenSource _stop = new CancellationTokenSource();
         private readonly SemaphoreSlim _peerLost = new SemaphoreSlim(0);
+        /// <summary>How long the server had not been heard when the last peer was lost: hours after a night's sleep.</summary>
+        private int _lostAfterSilenceMs;
         private int _ended;
         private int _serverStatsInterval;
 
         /// <summary>
         /// Asks for a new server session when the old one is gone; null means that it failed and may be tried again. Without
-        /// it (MZRoam, MPRoam) the client gives up when the old session can no longer be resumed. With a path the session is
+        /// it the client gives up when the old session can no longer be resumed. With a path the session is
         /// an additional one over that interface.
         /// </summary>
         public Func<NetworkPath?, CancellationToken, Task<ReliableSessionInfo?>>? RenewSession { get; set; }
@@ -43,6 +45,7 @@ namespace MozUtil.Clients
         /// <summary>A peer for a new stream, or the next one if it arrives within <see cref="NewStreamPatience"/>; null otherwise.</summary>
         internal async Task<NetPeer?> WaitForPeerAsync()
         {
+            Activity.Note(); // a program is waiting for it
             long deadline = Environment.TickCount64 + (long)NewStreamPatience.TotalMilliseconds;
             while (true)
             {
@@ -84,7 +87,9 @@ namespace MozUtil.Clients
                 _stop.Token.ThrowIfCancellationRequested();
                 StatusUpdate?.Invoke(this, StatusResult.UDPConnected);
                 StatusUpdate?.Invoke(this, StatusResult.InternalServerStarted);
+                Activity.IdleChanged += OnIdleChanged;
                 _ = AcceptLoopAsync();
+                _ = StandbyLoopAsync();
                 if (Paths != null)
                     _ = LinkLoopAsync();
                 if (DirectSessions != null)
@@ -110,7 +115,7 @@ namespace MozUtil.Clients
         {
             while (true)
             {
-                await _peerLost.WaitAsync(_stop.Token);
+                await WaitForLossAsync();
                 if (Volatile.Read(ref _protocolIncompatible) != 0 || Volatile.Read(ref _orphanFloodStopped) != 0)
                     return;
                 if (ActivePeer != null)
@@ -133,6 +138,32 @@ namespace MozUtil.Clients
             }
         }
 
+        /// <summary>
+        /// Returns when the last peer is lost. LiteNet measures the server's silence in real time, but only looks at it when its
+        /// thread runs; after a suspend it is woken here, so that a dead connection is replaced at once.
+        /// </summary>
+        private async Task WaitForLossAsync()
+        {
+            long suspended = RealTime.SuspendedMs;
+            while (!await _peerLost.WaitAsync(WakeCheckMs, _stop.Token))
+            {
+                long now = RealTime.SuspendedMs;
+                if (now - suspended >= SuspendNoticeMs)
+                {
+                    if (!Activity.Standby.IsOn) // a phone sleeps between any two packets
+                        Logger.Log($"[Net] The computer was asleep for {(now - suspended) / 1000} s.");
+                    NetManager[] managers;
+                    lock (_linkLock) managers = _managers.ToArray();
+                    foreach (NetManager manager in managers)
+                        manager.TriggerUpdate();
+                }
+                suspended = now;
+            }
+        }
+
+        private const int WakeCheckMs = 2000;
+        private const int SuspendNoticeMs = 5000;
+
         private int _reconnectingReported;
 
         private void ReportReconnecting()
@@ -143,15 +174,17 @@ namespace MozUtil.Clients
 
         private async Task<bool> ReconnectAsync()
         {
-            var lost = Stopwatch.StartNew();
-            var policy = new ReconnectPolicy(RenewSession != null, sameSessionWindow: SameSessionWindow);
+            long lostAt = RealTime.NowMs, suspended = RealTime.SuspendedMs;
+            TimeSpan Lost() => TimeSpan.FromMilliseconds(RealTime.NowMs - lostAt);
+            bool expired = Volatile.Read(ref _lostAfterSilenceMs) > ReconnectPolicy.SessionLifetime.TotalMilliseconds;
+            var policy = new ReconnectPolicy(RenewSession != null, sameSessionWindow: expired && RenewSession != null ? TimeSpan.Zero : SameSessionWindow);
             int networks = NetworkPathMonitor.Shared.Current.Version;
             while (true)
             {
-                (ReconnectAction action, TimeSpan delay) = policy.Next(lost.Elapsed);
+                (ReconnectAction action, TimeSpan delay) = policy.Next(Lost());
                 if (action == ReconnectAction.GiveUp)
                 {
-                    Logger.Log($"The server could not be reached again for {lost.Elapsed.TotalSeconds:0} s; giving up.");
+                    Logger.Log($"The server could not be reached again for {Lost().TotalSeconds:0} s; giving up.");
                     return false;
                 }
 
@@ -165,12 +198,20 @@ namespace MozUtil.Clients
                     int now = NetworkPathMonitor.Shared.Current.Version;
                     changed = now != networks;
                     networks = now;
+                    long asleep = RealTime.SuspendedMs - suspended;
+                    suspended += asleep;
+                    if (asleep >= SuspendNoticeMs)
+                    {
+                        policy.Resumed(Lost());
+                        (action, _) = policy.Next(Lost());
+                        break;
+                    }
                 }
                 if (changed)
                 {
                     Logger.Log("The network interfaces changed; reconnecting now.");
-                    policy.NetworkChanged(lost.Elapsed);
-                    (action, _) = policy.Next(lost.Elapsed);
+                    policy.NetworkChanged(Lost());
+                    (action, _) = policy.Next(Lost());
                     if (action == ReconnectAction.GiveUp)
                         return false;
                 }
@@ -187,7 +228,7 @@ namespace MozUtil.Clients
                     _stop.Token.ThrowIfCancellationRequested();
                     if (ActivePeer != null)
                     {
-                        Logger.Log($"Reconnected after {lost.Elapsed.TotalSeconds:0.0} s ({action}).");
+                        Logger.Log($"Reconnected after {Lost().TotalSeconds:0.0} s ({action}).");
                         return true;
                     }
                 }
@@ -228,7 +269,7 @@ namespace MozUtil.Clients
                 if (!idle.Socket.Bound)
                     idle.Socket.Path = path; // it follows the system's routing, which may have changed
                 NetPeer? peer = await ConnectAsync(idle.Socket.Manager, session.Server, session.Key, ConnectAttemptTimeout);
-                return peer != null && AddLink(new ReliableLink(session, idle.Socket, peer, ChannelsCount));
+                return peer != null && AddLink(new ReliableLink(session, idle.Socket, peer, ChannelsCount) { PingSlack = () => PingSlackMs });
             }
             ReliableLink? link = await ConnectLinkAsync(session, path, bind, ConnectAttemptTimeout);
             return link != null && AddLink(link);
@@ -294,7 +335,7 @@ namespace MozUtil.Clients
                 if (peer == null)
                     Retire(socket.Manager);
             }
-            return peer == null ? null : new ReliableLink(session, socket, peer, ChannelsCount) { IsDirect = direct };
+            return peer == null ? null : new ReliableLink(session, socket, peer, ChannelsCount) { IsDirect = direct, PingSlack = () => PingSlackMs };
         }
 
         private ReliableSocket? OpenSocket(NetworkPath? path, bool bind, int port, bool direct = false)
@@ -405,34 +446,19 @@ namespace MozUtil.Clients
             if (found == null)
                 return null;
 
+            // From here on with threads of its own, like every other connection: polling it woke the processor 100 times a
+            // second and delayed every packet by up to 10 ms.
             NetManager winner = found.Manager;
+            winner.UpdateTime = 1;
             winner.MaxConnectAttempts = MaxConnectionRetries;
             if (direct)
                 winner.PingInterval = SeveralLinksPingMs;
             Track(winner);
-            _ = Task.Run(async () =>
-            {
-                var clock = Stopwatch.StartNew();
-                while (winner.IsRunning)
-                {
-                    int elapsed = (int)clock.ElapsedMilliseconds;
-                    clock.Restart();
-                    try
-                    {
-                        winner.PollEvents();
-                        winner.ManualUpdate(elapsed);
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.LogException(ex);
-                    }
-                    await Task.Delay(10);
-                }
-            });
+            winner.LeaveManualMode();
             var peers = new List<NetPeer>(1);
             winner.GetPeersNonAlloc(peers, ConnectionState.Connected);
             if (peers.Count > 0)
-                return new ReliableLink(session, found, peers[0], ChannelsCount) { IsDirect = direct };
+                return new ReliableLink(session, found, peers[0], ChannelsCount) { IsDirect = direct, PingSlack = () => PingSlackMs };
             Retire(winner);
             return null;
         }
@@ -579,6 +605,7 @@ namespace MozUtil.Clients
         {
             if (Interlocked.Exchange(ref _ended, 1) != 0)
                 return;
+            Activity.IdleChanged -= OnIdleChanged;
             _stop.Cancel();
             ReliableLink[] links;
             lock (_linkLock)

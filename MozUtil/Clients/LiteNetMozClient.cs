@@ -386,8 +386,16 @@ namespace MozUtil.Clients
 
         private void HandleReceived(NetPeer peer, NetPacketReader reader, byte channelNumber, DeliveryMethod deliveryMethod)
         {
-            byte[] RecData = reader.RawData[reader.UserDataOffset..(reader.UserDataSize + reader.UserDataOffset)];
             ReliableLink? from = LinkOf(peer);
+            var packet = new ReadOnlySpan<byte>(reader.RawData, reader.UserDataOffset, reader.UserDataSize);
+            if (deliveryMethod != DeliveryMethod.Unreliable && packet.Length >= 2 && BitConverter.ToUInt16(packet) is var stream && stream != 0)
+            {
+                Interlocked.Add(ref (from is { IsDirect: true } ? from.ChannelRx : _channelRx)[channelNumber], packet.Length);
+                from?.AddRx(packet.Length);
+                HandleStreamData(peer, stream, channelNumber, packet.Slice(2));
+                return;
+            }
+            byte[] RecData = packet.ToArray();
             if (deliveryMethod == DeliveryMethod.Unreliable && DirectRelay.TryReadPort(RecData, out int directPort))
             {
                 from?.AddRx(RecData.Length);
@@ -410,6 +418,7 @@ namespace MozUtil.Clients
                     ushort conID = BitConverter.ToUInt16(RecData, 0);
                     if (UdpRelaySessionsByConID.TryGetValue(conID, out var relayManager))
                     {
+                        Activity.Note();
                         relayManager.HandleIncomingUnreliablePacket(conID, RecData[2..]);
                     }
                 }
@@ -523,8 +532,11 @@ namespace MozUtil.Clients
                         Logger.Log($"Connection {ConID} Closed by the server.");
                     }
                 }
-                return;
             }
+        }
+
+        private void HandleStreamData(NetPeer peer, ushort ConID, byte channelNumber, ReadOnlySpan<byte> data)
+        {
             // Only queued here: this is LiteNet's receive thread, and waiting for one local program to take its data
             // would stop every other connection, the ACKs and the pings (see MozLiteNetReliableConnection.QueueToClient).
             MozLiteNetReliableConnection? target;
@@ -535,10 +547,12 @@ namespace MozUtil.Clients
                 target = null;
             }
             if (target == null)
-                HandleOrphanedPayload(peer, ConID, channelNumber, RecData.Length - 2);
+                HandleOrphanedPayload(peer, ConID, channelNumber, data.Length);
             else
-                target.QueueToClient(new ArraySegment<byte>(RecData, 2, RecData.Length - 2));
-            //throw new NotImplementedException();
+            {
+                Activity.Note();
+                target.QueueToClient(data);
+            }
         }
 
         private void HandleOrphanedPayload(NetPeer peer, ushort connectionId, byte channelNumber, int payloadBytes)
@@ -670,7 +684,7 @@ namespace MozUtil.Clients
             if (link == null || ReferenceEquals(link, NearestLink()))
                 LatencyUpdate?.Invoke(link?.Id ?? peer.Id, latency);
             // LiteNet reports half the ping round trip.
-            if (!_highJitterPath && link?.Jitter.Add(latency * 2) is JitterReport report)
+            if (!_highJitterPath && !Activity.Standby.Wanted && link?.Jitter.Add(latency * 2) is JitterReport report)
             {
                 Logger.Log($"High jitter detected: median RTT {report.MedianRttMs} ms, spread {report.SpreadMs} ms " +
                            $"(10th-90th percentile of {report.Samples} pings).");
@@ -693,6 +707,7 @@ namespace MozUtil.Clients
             byte[]? rawData = e.RawData;
             if (rawData == null || peer == null || peer.ConnectionState != ConnectionState.Connected)
                 return;
+            Activity.Note();
             try
             {
                 // A stream-close frame is control traffic. Sending it through the ordered

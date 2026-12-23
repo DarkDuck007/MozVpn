@@ -33,11 +33,13 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
 
     private ParcelFileDescriptor? _tunInterface;
     private BoxInstance? _singBoxInstance;
+    private readonly StandbyWatcher _standby = new();
 
     public override void OnCreate()
     {
         base.OnCreate();
         _instance = this;
+        _standby.Start(this);
     }
 
     public override StartCommandResult OnStartCommand(Intent? intent, StartCommandFlags flags, int startId)
@@ -230,6 +232,7 @@ public class MozVpnService : VpnService, IBoxPlatformInterface, INB4AInterface
     public override void OnDestroy()
     {
         _instance = null;
+        _standby.Stop();
         AndroidVpnServiceManager.ForgetSession(_sessionId);
         StopForeground(StopForegroundFlags.Remove);
         QueueCoreWork(CloseTunnel);

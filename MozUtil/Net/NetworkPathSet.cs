@@ -54,8 +54,9 @@ namespace MozUtil.Net
         public static readonly NetworkPathSelection System = new(Array.Empty<NetworkPath>(), false, false);
         public static readonly NetworkPathSelection None = new(Array.Empty<NetworkPath>(), false, true);
 
-        public NetworkPathSelection(IReadOnlyList<NetworkPath> paths, bool bind, bool blocked = false)
+        public NetworkPathSelection(IReadOnlyList<NetworkPath> paths, bool bind, bool blocked = false, bool bindProbes = false)
         {
+            BindProbes = bind || bindProbes;
             Paths = paths;
             Bind = bind;
             IsBlocked = blocked;
@@ -68,6 +69,11 @@ namespace MozUtil.Net
         /// keeps following the system's routing exactly as before; the path is then only a label.
         /// </summary>
         public bool Bind { get; }
+        /// <summary>
+        /// Whether sockets that ask STUN servers are bound to their path. Also while our own tunnel is up: it leaves out the Moz
+        /// server but not them, so they would see the port of the tunnel program's socket instead of ours.
+        /// </summary>
+        public bool BindProbes { get; }
         /// <summary>There are interfaces, but the user turned all of them off.</summary>
         public bool IsBlocked { get; }
         public bool IsSystemRouted => Paths.Count == 0 && !IsBlocked;
@@ -110,6 +116,22 @@ namespace MozUtil.Net
         {
             get { lock (_lock) return _policy; }
             set { lock (_lock) { _policy = value; _selection = null; } }
+        }
+
+        /// <summary>In standby metered interfaces beside unmetered ones are not used, whatever the policy says.</summary>
+        public bool PowerSaving
+        {
+            get { lock (_lock) return _powerSaving; }
+            set { lock (_lock) { if (_powerSaving == value) return; _powerSaving = value; _selection = null; } }
+        }
+        private bool _powerSaving;
+
+        /// <summary>
+        /// A second network has to be asked for (Android switches its mobile data off beside Wi-Fi), which keeps another radio on.
+        /// </summary>
+        public bool WantsSecondary
+        {
+            get { lock (_lock) return _policy.Mode == NetworkPathMode.All && _policy.AllowMeteredWithUnmetered && !_powerSaving; }
         }
 
         /// <summary>The Moz server, used to ask the system which interface it would take.</summary>
@@ -173,7 +195,7 @@ namespace MozUtil.Net
             if (allowed.Length == 0)
                 return NetworkPathSelection.None;
 
-            if (!_policy.AllowMeteredWithUnmetered && allowed.Any(p => !p.IsMetered))
+            if ((!_policy.AllowMeteredWithUnmetered || _powerSaving) && allowed.Any(p => !p.IsMetered))
                 allowed = allowed.Where(p => !p.IsMetered).ToArray();
 
             if (_policy.Mode == NetworkPathMode.Single)
@@ -183,7 +205,9 @@ namespace MozUtil.Net
                 return new NetworkPathSelection(new[] { chosen }, bind: true);
             }
             _startedOn ??= allowed[0].Name;
-            return new NetworkPathSelection(allowed, bind: usable.Count > 1);
+            bool aroundOwnTunnel = snapshot.Interfaces.Any(p => IsOwnTunnel(p.Name)) &&
+                                   !snapshot.Interfaces.Any(p => p.Kind == NetworkPathKind.Tunnel && !IsOwnTunnel(p.Name));
+            return new NetworkPathSelection(allowed, bind: usable.Count > 1, bindProbes: aroundOwnTunnel);
         }
 
         /// <summary>The local address the system would use towards <paramref name="server"/> (a route lookup, nothing is sent).</summary>

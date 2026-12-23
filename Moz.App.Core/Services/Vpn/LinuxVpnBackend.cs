@@ -12,6 +12,8 @@ namespace Moz.App.Core.Services.Vpn;
 
 public class LinuxVpnBackend : IVpnBackend
 {
+    private const int StartTimeoutSeconds = 45;
+
     private Process? _helperProcess;
     private string? _configPath;
     private volatile bool _isRunning;
@@ -35,6 +37,8 @@ public class LinuxVpnBackend : IVpnBackend
         {
             if (_helperProcess != null)
                 await StopInternalAsync();
+
+            string? pkexecPath = IsRunningAsRoot() ? null : LinuxPrivilegeHelper.FindPkexec() ?? throw LinuxPrivilegeHelper.PkexecMissing();
 
             string singBoxPath = BinaryExtractorService.EnsureLinuxSingBoxExtracted();
             string supervisorPath = BinaryExtractorService.EnsureLinuxSupervisorScript();
@@ -75,7 +79,7 @@ public class LinuxVpnBackend : IVpnBackend
 
             var psi = new ProcessStartInfo
             {
-                FileName = IsRunningAsRoot() ? supervisorPath : "pkexec",
+                FileName = pkexecPath ?? supervisorPath,
                 UseShellExecute = false,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
@@ -83,7 +87,7 @@ public class LinuxVpnBackend : IVpnBackend
                 CreateNoWindow = true
             };
 
-            if (!IsRunningAsRoot())
+            if (pkexecPath is not null)
             {
                 psi.ArgumentList.Add(supervisorPath);
             }
@@ -128,8 +132,8 @@ public class LinuxVpnBackend : IVpnBackend
             proc.BeginErrorReadLine();
             var exitTask = proc.WaitForExitAsync();
 
-            // Wait up to 45 seconds for user pkexec auth + sing-box startup
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            // Covers the user answering the pkexec prompt and sing-box starting.
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(StartTimeoutSeconds));
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
             try
@@ -140,20 +144,22 @@ public class LinuxVpnBackend : IVpnBackend
                     await exitTask;
                     string details;
                     lock (recentOutput) details = string.Join(Environment.NewLine, recentOutput);
+                    if (pkexecPath is not null && LinuxPrivilegeHelper.ExplainPkexecFailure(proc.ExitCode, details) is { } refused)
+                        throw refused;
                     throw new InvalidOperationException(
                         string.IsNullOrWhiteSpace(details)
                             ? $"TUN failed to start (exit code {proc.ExitCode})."
                             : $"TUN failed to start: {details}");
                 }
 
-                if (!readyTcs.Task.IsCompletedSuccessfully)
-                {
-                    throw new TimeoutException("Timed out waiting for sing-box TUN authorization and setup.");
-                }
-
                 _isRunning = true;
                 MozUtil.Logger.Log("[LinuxTun] sing-box TUN interface and routes ready.");
                 _ = MonitorExitAsync(proc, exitTask);
+            }
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                await StopInternalAsync();
+                throw LinuxPrivilegeHelper.StartTimedOut(StartTimeoutSeconds);
             }
             catch
             {

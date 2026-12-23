@@ -106,6 +106,10 @@ namespace MozUtil.Clients
 
         /// <summary>Set by the first answered ping, about a second after connecting.</summary>
         public volatile bool RttKnown;
+        /// <summary>What was asked of the server for this link, see LiteNetMozClient.Standby.cs.</summary>
+        public Types.KeepAliveTimes KeepAlive;
+        /// <summary>Standby has ended, and the server has not been heard yet.</summary>
+        public volatile bool WakingUp;
         /// <summary>When the peer last answered a ping (direct connections only; they are pinged every second).</summary>
         public long LastPongMs;
         /// <summary>Set once a direct connection goes over the roam session, for the streams it still has.</summary>
@@ -114,9 +118,11 @@ namespace MozUtil.Clients
         /// <summary>A new link counts as far away until it is measured: LiteNet reports 0 before that, and a distant network
         /// then looked like the nearest one and got the small requests and UDP relays.</summary>
         public int RttMs => RttKnown ? Math.Max(1, Peer.RoundTripTime) : UnknownRttMs;
-        /// <summary>Pings go out every second while there are several links, so silence means trouble.</summary>
+        /// <summary>Pings go out every second while there are several links in use, so silence means trouble.</summary>
         public bool IsResponding => Interlocked.Read(ref GoneSince) == 0 &&
-                                    Peer.TimeSinceLastPacket < 2200 + 2 * Peer.RoundTripTime;
+                                    Peer.TimeSinceLastPacket < 2200 + (PingSlack?.Invoke() ?? 0) + 2 * Peer.RoundTripTime;
+        /// <summary>By how much its pings are further apart at the moment (idle connection).</summary>
+        public Func<int>? PingSlack { get; init; }
 
         /// <summary>When streams were sent here that are not among the open ones yet; locked on itself.</summary>
         private readonly Queue<long> _picks = new Queue<long>();

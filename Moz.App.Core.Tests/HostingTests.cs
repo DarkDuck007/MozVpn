@@ -147,4 +147,34 @@ public sealed class HostingTests : IDisposable
         public Task InvokeAsync(Func<Task> action) { Calls.Add("invoke-async"); return action(); }
         public Task<T> InvokeAsync<T>(Func<T> action) { Calls.Add("invoke<T>"); return Task.FromResult(action()); }
     }
+
+    /// <summary>The log is one long text: a change for every line would copy up to 512 KB each time.</summary>
+    [Fact]
+    public async Task Log_lines_are_shown_together_and_none_is_lost()
+    {
+        bool visible = true;
+        var vm = new ConnectionViewModel(new ConnectionProfile { Name = "x" }, 0, () => Task.FromResult("Auto"),
+            _ => Task.CompletedTask, () => visible, (_, _) => { });
+        int changes = 0;
+        vm.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(vm.Log)) Interlocked.Increment(ref changes); };
+        var append = typeof(ConnectionViewModel).GetMethod("AppendLog", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .CreateDelegate<Action<string>>(vm);
+
+        Parallel.For(0, 1000, i => append($"line {i}."));
+        for (int i = 0; i < 40 && !Enumerable.Range(0, 1000).All(n => vm.Log.Contains($"line {n}.")); i++) await Task.Delay(100);
+        Assert.All(Enumerable.Range(0, 1000), n => Assert.Contains($"line {n}.", vm.Log));
+        Assert.InRange(changes, 1, 4);
+
+        visible = false;
+        int before = changes;
+        for (int i = 0; i < 5000; i++) append($"hidden {i}. {new string('x', 100)}");
+        await Task.Delay(800);
+        Assert.Equal(before, changes);
+        visible = true;
+        vm.ResumeUiUpdates();
+        Assert.Contains("hidden 4999.", vm.Log);
+        Assert.InRange(vm.Log.Length, 100_000, 256 * 1024);
+        Assert.Equal(before + 1, changes);
+        await vm.DisposeAsync();
+    }
 }

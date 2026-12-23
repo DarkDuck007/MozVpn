@@ -406,13 +406,14 @@ namespace DirtySocksASP
                 if (LogStreamModels && ActiveStreams() != null)
                     Logger.Log($"[MPRoam] Session 0x{SessionId:X8}: {DescribeStreams()}");
                 long now = Stopwatch.GetTimestamp();
-                long limit = Stopwatch.Frequency * SilentRouteSeconds;
+                long seconds = Math.Max(SilentRouteSeconds, LNClient.QuietTimeoutMs / 1000);
+                long limit = Stopwatch.Frequency * seconds;
                 foreach (IStreamRoute route in Volatile.Read(ref _streams))
                 {
                     if (!route.IsClosed && now - route.LastReceiveTimestamp > limit)
                     {
-                        route.Close($"silent for over {SilentRouteSeconds} s");
-                        DetachStream(route, $"silent for over {SilentRouteSeconds} s");
+                        route.Close($"silent for over {seconds} s");
+                        DetachStream(route, $"silent for over {seconds} s");
                     }
                 }
             }

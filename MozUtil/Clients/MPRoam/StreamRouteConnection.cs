@@ -76,6 +76,8 @@ namespace MozUtil.Clients.MPRoam
         public long LastDataTimestamp;
         long IStreamRoute.LastReceiveTimestamp => Volatile.Read(ref LastReceiveTimestamp);
         public long LastPingTimestamp;
+        /// <summary>The first ping since something was last received; 0 when nothing is outstanding.</summary>
+        public long FirstUnansweredPing;
         public StreamRouteProbe Probe { get; } = new();
         /// <summary>Smoothed ping RTT in milliseconds (0 until the first pong).</summary>
         public double RttMs;
@@ -162,6 +164,9 @@ namespace MozUtil.Clients.MPRoam
         /// <summary>Control frames ignore the drain flag and get extra queue room so data cannot starve them.</summary>
         public bool TrySendControl(MPRoamControlKind kind, long value = 0)
         {
+            // Before it is queued: the answer can be here before this thread goes on.
+            if (kind == MPRoamControlKind.Ping)
+                Interlocked.CompareExchange(ref FirstUnansweredPing, Stopwatch.GetTimestamp(), 0);
             Span<byte> frame = stackalloc byte[16];
             int length = MPRoamProtocol.WriteControl(frame, _typeMask, kind, value);
             if (!TryEnqueue(frame.Slice(0, length), ReadOnlySpan<byte>.Empty, MPRoamProtocol.ConnectionQueueLimitBytes + 4096))
@@ -204,8 +209,7 @@ namespace MozUtil.Clients.MPRoam
             byte[] batch = new byte[reserve + StreamRouteChannel.MaxBatchBytes];
             while (!IsClosed)
             {
-                if (!_signal.Wait(500))
-                    continue;
+                _signal.Wait(); // Close signals too
 
                 int used = 0;
                 while (_queue.TryPeek(out var item))
@@ -263,6 +267,7 @@ namespace MozUtil.Clients.MPRoam
                 }
 
                 Volatile.Write(ref LastReceiveTimestamp, Stopwatch.GetTimestamp());
+                Volatile.Write(ref FirstUnansweredPing, 0);
                 Interlocked.Add(ref BytesReceived, length);
                 _traffic?.AddRx(length);
                 ReadOnlySpan<byte> span = frame.AsSpan(0, length);
@@ -277,6 +282,7 @@ namespace MozUtil.Clients.MPRoam
                     {
                         Thread.Sleep(1);
                         Volatile.Write(ref LastReceiveTimestamp, Stopwatch.GetTimestamp()); // paused by us, not silent
+                        Volatile.Write(ref FirstUnansweredPing, 0);
                     }
                     continue;
                 }
